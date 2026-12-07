@@ -1,0 +1,15 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# OS & Editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

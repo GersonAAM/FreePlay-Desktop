@@ -1,0 +1,917 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use regex::Regex;
+use serde_json::Value;
+use strsim::{jaro_winkler, normalized_levenshtein};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::UnicodeNormalization;
+use url::Url;
+
+use crate::core::database::Track;
+
+const MAX_STREAM_CACHE: usize = 24;
+
+pub fn resolve_tool_bin(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let bin_name = if name.ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    #[cfg(not(windows))]
+    let bin_name = name.to_string();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join(&bin_name);
+            if local.is_file() {
+                return local;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+pub fn configure_tokio_cmd(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn video_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap())
+}
+
+fn playlist_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{2,}$").unwrap())
+}
+
+fn youtube_host_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:https?://)?(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/").unwrap()
+    })
+}
+
+fn brackets_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|\u3010[^\u3011]*\u3011|«[^»]*»)").unwrap()
+    })
+}
+
+fn noise_tags_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:official\s+music\s+video|official\s+lyric\s+video|official\s+video|video\s+oficial|music\s+video|visual\s+video|visualizer|official\s+audio|audio\s+oficial|lyric\s+video|lyrics|lyric|letra\s+completa|con\s+letra|letra|audio|live\s+session|sessions|session|en\s+vivo|unplugged|acustico|acoustic|videoclip|oficial|remastered|remaster|old\s+version|new\s+version|version|hd|4k|8k|hq|1080p|720p|mv)\b"
+        ).unwrap()
+    })
+}
+
+fn channel_noise_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b(?:topic|vevo|official|oficial|music|records)\b").unwrap())
+}
+
+fn non_alnum_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[^a-z0-9\s]+").unwrap())
+}
+
+fn multi_space_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+}
+
+fn scheme_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]*://").unwrap())
+}
+
+pub fn default_offline_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/termusic/offline")
+}
+
+fn strip_accents(text: &str) -> String {
+    text.nfkd().filter(|c| !is_combining_mark(*c)).collect()
+}
+
+pub fn limpiar_titulo(titulo: &str) -> String {
+    let lowered = strip_accents(&titulo.to_lowercase());
+    let without_brackets = brackets_re().replace_all(&lowered, " ");
+    let without_tags = noise_tags_re().replace_all(&without_brackets, " ");
+    let alnum = non_alnum_re().replace_all(&without_tags, " ");
+    let cleaned = multi_space_re().replace_all(&alnum, " ").trim().to_string();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    let fallback_alnum = non_alnum_re().replace_all(&lowered, " ");
+    multi_space_re()
+        .replace_all(&fallback_alnum, " ")
+        .trim()
+        .to_string()
+}
+
+fn limpiar_canal(canal: &str) -> String {
+    let lowered = strip_accents(&canal.to_lowercase());
+    let no_noise = channel_noise_re().replace_all(&lowered, " ");
+    let alnum = non_alnum_re().replace_all(&no_noise, " ");
+    multi_space_re().replace_all(&alnum, " ").trim().to_string()
+}
+
+fn split_artist_song(raw_title: &str) -> Option<(String, String)> {
+    let no_brackets = brackets_re().replace_all(raw_title, " ");
+    for sep in [" - ", " – ", " — ", " | "] {
+        if let Some((left, right)) = no_brackets.split_once(sep) {
+            let c_left = limpiar_titulo(left);
+            let c_right = limpiar_titulo(right);
+            if !c_left.is_empty() && !c_right.is_empty() {
+                return Some((c_left, c_right));
+            }
+        }
+    }
+    None
+}
+
+fn sorted_tokens(clean_text: &str) -> String {
+    let mut tokens: Vec<&str> = clean_text.split_whitespace().collect();
+    tokens.sort_unstable();
+    tokens.join(" ")
+}
+
+fn sim_ratio(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let jw = jaro_winkler(a, b);
+    let lv = normalized_levenshtein(a, b);
+    jw.max(lv)
+}
+
+pub fn calcular_similitud_pistas(a: &Track, b: &Track) -> f64 {
+    if a.youtube_id == b.youtube_id {
+        return 1.0;
+    }
+    let clean_a = limpiar_titulo(&a.titulo);
+    let clean_b = limpiar_titulo(&b.titulo);
+    if clean_a.is_empty() || clean_b.is_empty() {
+        return 0.0;
+    }
+    if clean_a == clean_b {
+        return 1.0;
+    }
+
+    let split_a = split_artist_song(&a.titulo);
+    let split_b = split_artist_song(&b.titulo);
+
+    if let (Some((p1_a, p2_a)), Some((p1_b, p2_b))) = (&split_a, &split_b) {
+        let same_artist = sim_ratio(p1_a, p1_b);
+        let swapped = sim_ratio(p1_a, p2_b).min(sim_ratio(p2_a, p1_b));
+        if swapped > 0.78 {
+            return swapped;
+        }
+        if same_artist > 0.80 {
+            return sim_ratio(p2_a, p2_b);
+        }
+    }
+
+    let chan_a = limpiar_canal(&a.canal);
+    let chan_b = limpiar_canal(&b.canal);
+    if let (Some((p1_a, p2_a)), None) = (&split_a, &split_b) {
+        if !chan_b.is_empty() && (sim_ratio(p1_a, &chan_b) > 0.75 || chan_b.contains(p1_a.as_str()))
+        {
+            return sim_ratio(p2_a, &clean_b);
+        }
+    }
+    if let (None, Some((p1_b, p2_b))) = (&split_a, &split_b) {
+        if !chan_a.is_empty() && (sim_ratio(p1_b, &chan_a) > 0.75 || chan_a.contains(p1_b.as_str()))
+        {
+            return sim_ratio(&clean_a, p2_b);
+        }
+    }
+
+    let direct = sim_ratio(&clean_a, &clean_b);
+    let sorted = sim_ratio(&sorted_tokens(&clean_a), &sorted_tokens(&clean_b));
+    direct.max(sorted)
+}
+
+pub fn es_pista_clon(candidata: &Track, referencias: &[Track], umbral: f64) -> bool {
+    referencias
+        .iter()
+        .any(|r| calcular_similitud_pistas(candidata, r) > umbral)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Video,
+    Playlist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTarget {
+    pub kind: TargetKind,
+    pub resource_id: String,
+    pub canonical_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub youtube_id: String,
+    pub stream_url: String,
+    pub http_headers: HashMap<String, String>,
+    pub duration: u64,
+    pub expires_at: f64,
+}
+
+impl ResolvedStream {
+    pub fn is_expired(&self) -> bool {
+        now_unix_secs() >= self.expires_at
+    }
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn canonical_video_url(video_id: &str) -> Result<String> {
+    if !video_id_re().is_match(video_id) {
+        bail!("ID de video de YouTube invalido: {video_id:?}");
+    }
+    Ok(format!("https://www.youtube.com/watch?v={video_id}"))
+}
+
+pub fn canonical_playlist_url(playlist_id: &str) -> Result<String> {
+    if !playlist_id_re().is_match(playlist_id) {
+        bail!("ID de playlist de YouTube invalido: {playlist_id:?}");
+    }
+    Ok(format!("https://www.youtube.com/playlist?list={playlist_id}"))
+}
+
+pub fn is_youtube_url(text: &str) -> bool {
+    let candidate = text.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    if candidate.to_lowercase().contains("googlevideo.com") {
+        return true;
+    }
+    youtube_host_re().is_match(candidate)
+}
+
+pub fn normalize_youtube_url(raw_url: &str) -> Result<NormalizedTarget> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("La URL proporcionada esta vacia.");
+    }
+    let cleaned = if scheme_re().is_match(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let parsed = Url::parse(&cleaned).context("URL invalida")?;
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+
+    if host.contains("googlevideo.com") {
+        bail!("Las URLs temporales de stream (googlevideo.com) no se pueden guardar ni normalizar.");
+    }
+
+    const VALID_HOSTS: &[&str] = &[
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be",
+    ];
+    if !VALID_HOSTS.contains(&host.as_str()) {
+        bail!("Dominio no soportado: {host}");
+    }
+
+    let path_parts: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    let mut video_id: Option<String> = None;
+    let mut list_id: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "v" && video_id.is_none() && !v.is_empty() {
+            video_id = Some(v.into_owned());
+        } else if k == "list" && list_id.is_none() && !v.is_empty() {
+            list_id = Some(v.into_owned());
+        }
+    }
+
+    if host == "youtu.be" || host == "www.youtu.be" {
+        let vid = path_parts
+            .first()
+            .copied()
+            .context("Enlace corto youtu.be sin identificador de video.")?;
+        return Ok(NormalizedTarget {
+            kind: TargetKind::Video,
+            resource_id: vid.to_string(),
+            canonical_url: canonical_video_url(vid)?,
+        });
+    }
+
+    if path_parts.first().copied() == Some("playlist") {
+        let pid = list_id.context("Enlace de playlist sin parametro 'list'.")?;
+        let canonical = canonical_playlist_url(&pid)?;
+        return Ok(NormalizedTarget {
+            kind: TargetKind::Playlist,
+            resource_id: pid,
+            canonical_url: canonical,
+        });
+    }
+
+    if path_parts.len() >= 2 && matches!(path_parts[0], "shorts" | "live" | "embed" | "v") {
+        let vid = path_parts[1];
+        return Ok(NormalizedTarget {
+            kind: TargetKind::Video,
+            resource_id: vid.to_string(),
+            canonical_url: canonical_video_url(vid)?,
+        });
+    }
+
+    if let Some(vid) = video_id {
+        let canonical = canonical_video_url(&vid)?;
+        return Ok(NormalizedTarget {
+            kind: TargetKind::Video,
+            resource_id: vid,
+            canonical_url: canonical,
+        });
+    }
+
+    if let Some(pid) = list_id {
+        let canonical = canonical_playlist_url(&pid)?;
+        return Ok(NormalizedTarget {
+            kind: TargetKind::Playlist,
+            resource_id: pid,
+            canonical_url: canonical,
+        });
+    }
+
+    bail!("No se encontro un ID de video o playlist valido en: {raw_url}")
+}
+
+fn parse_stream_expiry(stream_url: &str) -> f64 {
+    if let Ok(parsed) = Url::parse(stream_url) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "expire" {
+                if let Ok(exp) = v.parse::<f64>() {
+                    return (now_unix_secs() + 30.0).max(exp - 90.0);
+                }
+            }
+        }
+    }
+    now_unix_secs() + 1500.0
+}
+
+#[derive(Default)]
+struct StreamCache {
+    map: HashMap<String, ResolvedStream>,
+    order: VecDeque<String>,
+}
+
+impl StreamCache {
+    fn get(&mut self, vid: &str) -> Option<ResolvedStream> {
+        let hit = self.map.get(vid)?.clone();
+        if hit.is_expired() {
+            self.map.remove(vid);
+            self.order.retain(|id| id != vid);
+            return None;
+        }
+        self.order.retain(|id| id != vid);
+        self.order.push_back(vid.to_string());
+        Some(hit)
+    }
+
+    fn insert(&mut self, resolved: ResolvedStream) {
+        let vid = resolved.youtube_id.clone();
+        self.map.insert(vid.clone(), resolved);
+        self.order.retain(|id| id != &vid);
+        self.order.push_back(vid);
+        while self.order.len() > MAX_STREAM_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct YouTubeService {
+    offline_dir: PathBuf,
+    cache: Arc<Mutex<StreamCache>>,
+    inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+impl YouTubeService {
+    pub fn new(offline_dir: PathBuf) -> Self {
+        Self {
+            offline_dir,
+            cache: Arc::new(Mutex::new(StreamCache::default())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn default_service() -> Self {
+        Self::new(default_offline_dir())
+    }
+
+    async fn track_lock(&self, vid: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.inflight.lock().await;
+        guard
+            .entry(vid.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn run_ytdlp_json(&self, args: &[&str]) -> Result<Value> {
+        let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
+        cmd.args(args);
+        configure_tokio_cmd(&mut cmd);
+        let output = cmd
+            .output()
+            .await
+            .context("No se pudo ejecutar 'yt-dlp'. Asegurate de tenerlo instalado en PATH.")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.trim();
+            if msg.is_empty() {
+                bail!("yt-dlp fallo con codigo {:?}", output.status.code());
+            } else {
+                bail!("yt-dlp error: {msg}");
+            }
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: Value = serde_json::from_str(stdout.trim())
+            .context("No se pudo parsear la salida JSON de yt-dlp")?;
+        Ok(parsed)
+    }
+
+    fn entry_to_track(entry: &Value) -> Option<Track> {
+        let obj = entry.as_object()?;
+        let mut vid = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !video_id_re().is_match(&vid) {
+            let url_candidate = obj
+                .get("url")
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("webpage_url").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if !url_candidate.is_empty() && is_youtube_url(url_candidate) {
+                if let Ok(norm) = normalize_youtube_url(url_candidate) {
+                    if norm.kind == TargetKind::Video {
+                        vid = norm.resource_id;
+                    }
+                }
+            }
+        }
+        if !video_id_re().is_match(&vid) {
+            return None;
+        }
+
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() || title == "[Private video]" || title == "[Deleted video]" {
+            return None;
+        }
+
+        let channel = obj
+            .get("channel")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                obj.get("uploader")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                obj.get("artist")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("Desconocido")
+            .trim()
+            .to_string();
+
+        let duration = obj
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|d| d.max(0.0) as u64)
+            .unwrap_or(0);
+
+        let canonical = canonical_video_url(&vid).ok()?;
+        Some(Track::new(vid, title, channel, duration, canonical))
+    }
+
+    pub async fn search_or_extract(
+        &self,
+        query_or_url: &str,
+        max_results: usize,
+    ) -> Result<(String, Vec<Track>)> {
+        let raw = query_or_url.trim();
+        if raw.is_empty() {
+            return Ok(("Vacio".to_string(), Vec::new()));
+        }
+
+        if is_youtube_url(raw) {
+            let target = normalize_youtube_url(raw)?;
+            if target.kind == TargetKind::Playlist {
+                let info = self
+                    .run_ytdlp_json(&[
+                        "--flat-playlist",
+                        "--dump-single-json",
+                        "--quiet",
+                        "--no-warnings",
+                        "--ignore-errors",
+                        &target.canonical_url,
+                    ])
+                    .await?;
+                let pl_title = info
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Playlist {}", target.resource_id));
+                let tracks = info
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(Self::entry_to_track).collect())
+                    .unwrap_or_default();
+                return Ok((format!("Playlist YT: {pl_title}"), tracks));
+            }
+
+            let mut info = self
+                .run_ytdlp_json(&[
+                    "--flat-playlist",
+                    "--no-playlist",
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    &target.canonical_url,
+                ])
+                .await?;
+            if let Some(obj) = info.as_object_mut() {
+                obj.insert("id".to_string(), Value::String(target.resource_id.clone()));
+            }
+            let track = Self::entry_to_track(&info)
+                .context("El video es privado, fue eliminado o no esta disponible.")?;
+            return Ok(("Enlace directo de YouTube".to_string(), vec![track]));
+        }
+
+        let search_target = format!("ytsearch{max_results}:{raw}");
+        let info = self
+            .run_ytdlp_json(&[
+                "--flat-playlist",
+                "--dump-single-json",
+                "--quiet",
+                "--no-warnings",
+                "--ignore-errors",
+                &search_target,
+            ])
+            .await?;
+        let tracks = info
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(Self::entry_to_track).collect())
+            .unwrap_or_default();
+        Ok((format!("YouTube: '{raw}'"), tracks))
+    }
+
+    pub async fn obtener_recomendaciones(
+        &self,
+        video_id: &str,
+        pista_actual: Option<&Track>,
+        historial_reciente: &[Track],
+        cola_actual: &[Track],
+        max_extract: usize,
+        similarity_threshold: f64,
+    ) -> Vec<Track> {
+        if !video_id_re().is_match(video_id) {
+            return Vec::new();
+        }
+        let mix_url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}");
+        let max_str = max_extract.to_string();
+        let mut raw_entries: Vec<Value> = self
+            .run_ytdlp_json(&[
+                "--flat-playlist",
+                "--yes-playlist",
+                "--playlist-end",
+                &max_str,
+                "--dump-single-json",
+                "--quiet",
+                "--no-warnings",
+                "--ignore-errors",
+                &mix_url,
+            ])
+            .await
+            .ok()
+            .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
+            .unwrap_or_default();
+
+        if raw_entries.is_empty() {
+            if let Some(cur) = pista_actual {
+                let seed_query = limpiar_titulo(&format!("{} mix", cur.canal));
+                if !seed_query.is_empty() {
+                    let target = format!("ytsearch15:{seed_query}");
+                    raw_entries = self
+                        .run_ytdlp_json(&[
+                            "--flat-playlist",
+                            "--dump-single-json",
+                            "--quiet",
+                            "--no-warnings",
+                            "--ignore-errors",
+                            &target,
+                        ])
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
+                        .unwrap_or_default();
+                }
+            }
+        }
+
+        let mut referencias: Vec<Track> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        seen_ids.insert(video_id.to_string());
+
+        if let Some(cur) = pista_actual {
+            seen_ids.insert(cur.youtube_id.clone());
+            referencias.push(cur.clone());
+        }
+        for item in historial_reciente.iter().rev().take(15) {
+            seen_ids.insert(item.youtube_id.clone());
+            referencias.push(item.clone());
+        }
+        for item in cola_actual {
+            seen_ids.insert(item.youtube_id.clone());
+            referencias.push(item.clone());
+        }
+
+        let mut recomendadas = Vec::new();
+        for entry in &raw_entries {
+            let Some(candidata) = Self::entry_to_track(entry) else {
+                continue;
+            };
+            if seen_ids.contains(&candidata.youtube_id) {
+                continue;
+            }
+            if candidata.duracion > 1080 {
+                continue;
+            }
+            if es_pista_clon(&candidata, &referencias, similarity_threshold) {
+                continue;
+            }
+            seen_ids.insert(candidata.youtube_id.clone());
+            referencias.push(candidata.clone());
+            recomendadas.push(candidata);
+        }
+        recomendadas
+    }
+
+    pub fn find_existing_offline_file(&self, youtube_id: &str) -> Option<PathBuf> {
+        if !self.offline_dir.is_dir() {
+            return None;
+        }
+        for ext in ["opus", "m4a", "ogg", "webm", "mp3"] {
+            let cand = self.offline_dir.join(format!("{youtube_id}.{ext}"));
+            if cand.is_file() {
+                if let Ok(meta) = cand.metadata() {
+                    if meta.len() > 0 {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn download_track_offline(&self, track: &Track) -> Result<PathBuf> {
+        if let Some(local) = &track.ruta_local {
+            let p = PathBuf::from(local);
+            if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                return Ok(p);
+            }
+        }
+        let norm = normalize_youtube_url(&track.url_permanente)?;
+        let vid = norm.resource_id;
+        std::fs::create_dir_all(&self.offline_dir)?;
+
+        if let Some(existing) = self.find_existing_offline_file(&vid) {
+            return Ok(existing);
+        }
+
+        let has_ffmpeg = which_exists("ffmpeg").await;
+        let outtmpl = self.offline_dir.join(format!("{vid}.%(ext)s"));
+        let outtmpl_str = outtmpl.to_string_lossy().to_string();
+
+        let mut args = vec![
+            "--no-playlist",
+            "--quiet",
+            "--no-warnings",
+            "-o",
+            &outtmpl_str,
+        ];
+        if has_ffmpeg {
+            args.extend_from_slice(&["-f", "bestaudio/best", "-x", "--audio-format", "best"]);
+        } else {
+            args.extend_from_slice(&["-f", "bestaudio[ext=m4a]/bestaudio/best"]);
+        }
+        args.push(&norm.canonical_url);
+
+        let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
+        cmd.args(&args);
+        configure_tokio_cmd(&mut cmd);
+        let status = cmd
+            .status()
+            .await
+            .context("No se pudo ejecutar yt-dlp para descarga offline")?;
+        if !status.success() {
+            bail!("Fallo la descarga offline de '{}'", track.titulo);
+        }
+
+        if let Some(downloaded) = self.find_existing_offline_file(&vid) {
+            return Ok(downloaded);
+        }
+        bail!(
+            "No se pudo guardar el archivo offline para '{}'.",
+            track.titulo
+        )
+    }
+
+    pub async fn resolve_audio_stream(
+        &self,
+        track: &Track,
+        force_refresh: bool,
+    ) -> Result<ResolvedStream> {
+        let norm = normalize_youtube_url(&track.url_permanente)?;
+        let vid = norm.resource_id;
+
+        let lock = self.track_lock(&vid).await;
+        let _guard = lock.lock().await;
+
+        if !force_refresh {
+            let mut cache = self.cache.lock().await;
+            if let Some(hit) = cache.get(&vid) {
+                return Ok(hit);
+            }
+        }
+
+        let info = self
+            .run_ytdlp_json(&[
+                "-f",
+                "bestaudio/best",
+                "--dump-single-json",
+                "--no-playlist",
+                "--quiet",
+                "--no-warnings",
+                &norm.canonical_url,
+            ])
+            .await?;
+
+        let stream_url = info
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .with_context(|| {
+                format!(
+                    "No fue posible resolver el stream de audio para '{}'.",
+                    track.titulo
+                )
+            })?;
+
+        let mut headers = HashMap::new();
+        if let Some(obj) = info.get("http_headers").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+
+        let duration = info
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|d| d.max(0.0) as u64)
+            .filter(|&d| d > 0)
+            .unwrap_or(track.duracion);
+
+        let resolved = ResolvedStream {
+            youtube_id: vid,
+            expires_at: parse_stream_expiry(&stream_url),
+            stream_url,
+            http_headers: headers,
+            duration,
+        };
+
+        let mut cache = self.cache.lock().await;
+        cache.insert(resolved.clone());
+        Ok(resolved)
+    }
+
+    pub async fn preload_stream(&self, track: &Track) -> Result<ResolvedStream> {
+        self.resolve_audio_stream(track, false).await
+    }
+
+    pub async fn has_valid_preload(&self, youtube_id: &str) -> bool {
+        let mut cache = self.cache.lock().await;
+        cache.get(youtube_id).is_some()
+    }
+}
+
+async fn which_exists(bin: &str) -> bool {
+    let resolved = resolve_tool_bin(bin);
+    if resolved.is_file() {
+        return true;
+    }
+    #[cfg(windows)]
+    let check_bin = "where";
+    #[cfg(not(windows))]
+    let check_bin = "which";
+    let mut cmd = Command::new(check_bin);
+    cmd.arg(bin);
+    configure_tokio_cmd(&mut cmd);
+    cmd.output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_youtube_urls() {
+        let v1 = normalize_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=10").unwrap();
+        assert_eq!(v1.kind, TargetKind::Video);
+        assert_eq!(v1.resource_id, "dQw4w9WgXcQ");
+        assert_eq!(v1.canonical_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let v2 = normalize_youtube_url("music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ").unwrap();
+        assert_eq!(v2.kind, TargetKind::Video);
+        assert_eq!(v2.resource_id, "dQw4w9WgXcQ");
+
+        let pl = normalize_youtube_url("https://www.youtube.com/playlist?list=PL12345").unwrap();
+        assert_eq!(pl.kind, TargetKind::Playlist);
+        assert_eq!(pl.resource_id, "PL12345");
+
+        assert!(normalize_youtube_url("https://rr1---sn.googlevideo.com/videoplayback").is_err());
+    }
+
+    #[test]
+    fn test_anti_clones_similarity() {
+        let orig = Track::new(
+            "abc12345678",
+            "Daft Punk - Instant Crush (Official Video)",
+            "Daft Punk",
+            337,
+            "https://www.youtube.com/watch?v=abc12345678",
+        );
+        let clone = Track::new(
+            "xyz98765432",
+            "Instant Crush - Daft Punk (Lyrics / Audio Oficial)",
+            "LyricsChannel",
+            335,
+            "https://www.youtube.com/watch?v=xyz98765432",
+        );
+        let other = Track::new(
+            "def11122233",
+            "Tame Impala - Let It Happen",
+            "Tame Impala",
+            467,
+            "https://www.youtube.com/watch?v=def11122233",
+        );
+        assert!(es_pista_clon(&clone, &[orig.clone()], 0.72));
+        assert!(!es_pista_clon(&other, &[orig], 0.72));
+    }
+}

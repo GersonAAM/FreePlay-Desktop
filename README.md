@@ -1,0 +1,155 @@
+# FreePlay Desktop
+
+Cliente de escritorio nativo, ligero y multiplataforma (Linux y Windows) para escuchar música de YouTube, escrito en Rust puro con `eframe` / `egui`. Reproduce en streaming o sin conexión, mantiene una biblioteca local en SQLite, muestra letras sincronizadas y ofrece un ecualizador y un visualizador de audio en tiempo real, con una interfaz oscura inspirada en Apple Music y Spotify.
+
+La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. No hace falta iniciar sesión ni tener API keys de Google.
+
+## Capturas de pantalla
+
+| Vista | Descripción |
+| --- | --- |
+| ![Vista Principal y Biblioteca](assets/screenshots/main-view.png) | **Vista principal y biblioteca:** inicio con tus playlists, biblioteca, cola de reproducción y barra inferior con portada, controles y progreso. |
+| ![Modo Inmersivo y Letras Sincronizadas](assets/screenshots/lyrics-view.png) | **Modo inmersivo y letras sincronizadas:** dos columnas con la portada en grande sobre un degradado ambiental tomado de sus colores, y letras en estilo karaoke a la derecha. |
+| ![Visualizador de Audio en Tiempo Real](assets/screenshots/visualizer.png) | **Visualizador de audio en tiempo real:** espectro FFT en barras simétricas y círculo de onda 1:1. |
+| ![Configuración de Audio y Portadas](assets/screenshots/settings.png) | **Configuración de audio y portadas:** controles de graves, medios y agudos, presets, ecualizador de 5 bandas y gestión de carátulas offline. |
+
+> Las imágenes van en `assets/screenshots/` con los nombres indicados arriba.
+
+## Características principales
+
+- **Sin cuentas ni claves:** búsqueda y reproducción mediante `yt-dlp`, sin inicio de sesión ni API keys de Google.
+- **Búsqueda flexible:** busca en YouTube, filtra tu biblioteca local o pega enlaces directos de videos y playlists (`youtube.com`, `youtu.be`, `music.youtube.com`).
+- **Radio automática sin duplicados:** al reproducir un resultado de búsqueda, la cola se llena sola con el mix de YouTube (`RD{id}`). Las versiones repetidas (en vivo, remix, lyric video, etc.) se descartan comparando títulos con similitud Jaro-Winkler / Levenshtein.
+- **Biblioteca y playlists en SQLite:** canciones, playlists y letras se guardan en una base local (`musica.db`). La sesión (cola, posición, volumen, ecualizador) se restaura al abrir la app.
+- **Modo offline:** descarga playlists completas en segundo plano. Las pistas descargadas se reproducen desde el disco sin conexión.
+- **Portadas:** las miniaturas de YouTube se descargan, se recortan en cuadrado y se guardan en caché local para verlas también sin conexión. Puedes asignar portadas propias (`.jpg`, `.png`, `.webp`) a canciones y playlists con el selector de archivos del sistema. La portada personalizada siempre tiene prioridad.
+- **Letras sincronizadas:** letras LRC de [LRCLIB](https://lrclib.net) con respaldo en los subtítulos de YouTube. El verso activo se resalta palabra por palabra, se puede ajustar el desfase (±0.5 s) y un clic en un verso salta a ese momento. Las letras verificadas se guardan para usarlas sin conexión.
+- **Ecualizador en tiempo real:** 5 bandas (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`, de `-12 dB` a `+12 dB`) aplicadas al vuelo con el filtro `lavfi` de `mpv`. Incluye controles simplificados de graves, medios y agudos, y los presets `Plano`, `Bass Boost`, `Vocal` y `Agudos`.
+- **Visualizador FFT a 60 FPS:** barras simétricas y círculo de onda dibujados con `egui::Painter`. En Linux analiza el audio real del sistema con `parec` + `rustfft`; si `parec` no está disponible, muestra una animación aproximada basada en la actividad del reproductor.
+- **Controles de reproducción:** aleatorio, repetir (cola o una canción), cola de usuario, precarga de la siguiente pista y menú contextual por canción (agregar a la cola, guardar en playlist, cambiar portada, quitar de la playlist).
+
+### Atajos
+
+| Acción | Atajo |
+| --- | --- |
+| Reproducir / pausar | `Espacio` (fuera de los campos de texto) |
+| Buscar | `Enter` en la barra de búsqueda |
+| Menú de una canción | Clic derecho sobre la fila |
+| Abrir la vista inmersiva | Clic en la portada o el título de la barra inferior |
+
+## Requisitos del sistema
+
+### Tiempo de ejecución
+
+| Herramienta | Uso | Obligatorio |
+| --- | --- | --- |
+| [`mpv`](https://mpv.io) | Motor de reproducción y ecualizador | Sí |
+| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | Búsqueda, streaming, descargas y subtítulos | Sí |
+| `ffmpeg` | Extracción de audio en las descargas offline | Recomendado |
+| `parec` / `pactl` (PulseAudio o PipeWire-Pulse) | Captura de audio para el visualizador (solo Linux) | Opcional |
+| `xdg-desktop-portal` | Selector de archivos para portadas (solo Linux) | Recomendado |
+
+En Windows, `mpv.exe` y `yt-dlp.exe` (y `ffmpeg.exe` si se usa) deben estar en el `PATH` o en la misma carpeta que `freeplay-desktop.exe`.
+
+**Fedora:**
+
+```bash
+sudo dnf install mpv yt-dlp ffmpeg pulseaudio-utils
+```
+
+> En Fedora, `ffmpeg` completo se obtiene desde RPM Fusion.
+
+**Debian / Ubuntu:**
+
+```bash
+sudo apt install mpv yt-dlp ffmpeg pulseaudio-utils
+```
+
+> La versión de `yt-dlp` de los repositorios suele quedarse atrás. Si fallan las búsquedas o la reproducción, actualízalo con `pipx install yt-dlp` o desde su página oficial.
+
+### Compilación
+
+- Rust estable (edición 2021) instalado con [rustup](https://rustup.rs).
+- Un compilador de C para la versión de SQLite que se compila junto al proyecto (`rusqlite` con `bundled`).
+
+No hacen falta librerías de desarrollo de GTK ni OpenSSL: la interfaz usa OpenGL (`glow`) con soporte X11/Wayland, HTTPS usa `rustls` y el selector de archivos usa el portal de escritorio.
+
+**Fedora:**
+
+```bash
+sudo dnf install gcc
+```
+
+**Debian / Ubuntu:**
+
+```bash
+sudo apt install build-essential pkg-config
+```
+
+**Windows:** Visual Studio Build Tools con la carga de trabajo "Desarrollo para el escritorio con C++" (toolchain MSVC), o MinGW-w64 para el toolchain GNU.
+
+## Instalación y compilación
+
+### Linux
+
+```bash
+git clone https://github.com/GersonAAM/freeplay-desktop.git
+cd freeplay-desktop
+cargo build --release
+```
+
+El binario queda en `target/release/freeplay-desktop`. Se puede abrir con una búsqueda inicial:
+
+```bash
+./target/release/freeplay-desktop "nombre de la canción"
+```
+
+### Windows (nativo)
+
+En PowerShell, con Rust y las Build Tools instalados:
+
+```powershell
+cargo build --release
+```
+
+El ejecutable queda en `target\release\freeplay-desktop.exe`. En las compilaciones release no se abre ventana de consola.
+
+### Windows (compilación cruzada desde Linux)
+
+Instala MinGW-w64 y el target de Rust:
+
+```bash
+# Fedora
+sudo dnf install mingw64-gcc mingw64-winpthreads-static
+
+# Debian / Ubuntu
+sudo apt install gcc-mingw-w64-x86-64
+
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+El ejecutable queda en `target/x86_64-pc-windows-gnu/release/freeplay-desktop.exe`.
+
+### Pruebas
+
+```bash
+cargo test
+```
+
+## Rutas de datos
+
+| Contenido | Linux | Windows |
+| --- | --- | --- |
+| Base de datos (`musica.db`) y sesión (`session_cache.json`) | `~/.local/share/freeplay/` | `%APPDATA%\freeplay\` |
+| Portadas personalizadas | `~/.local/share/freeplay/custom_covers/` | `%APPDATA%\freeplay\custom_covers\` |
+| Caché de miniaturas de YouTube | `~/.cache/freeplay/covers/` | `%LOCALAPPDATA%\freeplay\covers\` |
+| Pistas descargadas offline | `~/.local/share/termusic/offline/` | `%USERPROFILE%\.local\share\termusic\offline\` |
+
+Los cambios en el esquema de `musica.db` se aplican como migraciones aditivas (columnas nuevas con valor por defecto `NULL`), así que la base sigue siendo compatible con otras aplicaciones que la compartan.
+
+## Autoría y licencia
+
+Desarrollado por **Gerson Aaron Arjona May** ([GersonAAM](https://github.com/GersonAAM)).
+
+Distribuido bajo la licencia MIT. Consulta el archivo [LICENSE](LICENSE) para más detalles.

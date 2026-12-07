@@ -1,0 +1,2936 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense,
+    Stroke, UiBuilder, Vec2,
+};
+use tokio::sync::mpsc;
+
+use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
+use crate::core::covers::{build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file};
+use crate::core::database::{
+    format_seconds, MusicDatabase, Playlist, SessionState, SessionTrackEntry, Track,
+};
+use crate::core::lyrics::{
+    find_active_line_index, is_verified_lyrics_payload, parse_lyrics_payload, tag_verified_lyrics,
+    LyricsDocument, LyricsService,
+};
+use crate::core::player::{
+    AudioPlayer, LoopMode, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS, EQ_MAX_DB,
+    EQ_MIN_DB, EQ_PRESETS,
+};
+use crate::core::youtube::{ResolvedStream, YouTubeService};
+use crate::gui::covers::{CoverArt, CoverCache};
+use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
+use crate::gui::widgets::{
+    darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_playing_bars,
+    paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button, soft_shadow,
+    thin_slider, trunc_galley, Icon,
+};
+
+// Paleta oscura inspirada en Apple Music / Spotify
+const BG_BASE: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x11);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(0x08, 0x08, 0x0a);
+const BG_BAR: Color32 = Color32::from_rgb(0x15, 0x15, 0x19);
+const BG_CARD: Color32 = Color32::from_rgb(0x18, 0x18, 0x1d);
+const BG_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x23, 0x2a);
+const BG_HOVER: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x26);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x22, 0x22, 0x2a);
+const ACCENT_PRIMARY: Color32 = Color32::from_rgb(0xfa, 0x2d, 0x48); // Rosa Apple Music
+const ACCENT_CYAN: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
+const ACCENT_GREEN: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54); // Verde Spotify
+const ACCENT_RED: Color32 = Color32::from_rgb(0xf4, 0x3f, 0x5e);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x71, 0x71, 0x7a);
+
+const ROW_H: f32 = 58.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Local,
+    Youtube,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    Explore,
+    Library,
+    Queue,
+    /// Vista inmersiva "Ahora Suena / Letras".
+    Lyrics,
+    Visualizer,
+    Playlist,
+    SearchResults,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+enum CoverTarget {
+    Song(Track),
+    Playlist(i64),
+}
+
+impl CoverTarget {
+    fn file_key(&self) -> String {
+        match self {
+            CoverTarget::Song(t) => format!("song_{}", t.youtube_id),
+            CoverTarget::Playlist(id) => format!("playlist_{id}"),
+        }
+    }
+}
+
+enum RowAction {
+    Play(usize),
+    Enqueue(Track),
+    Save(Track),
+    ChangeCover(Track),
+    ResetCover(Track),
+    RemoveFromPlaylist(i64),
+}
+
+enum GuiEvent {
+    TrackFinished,
+    SearchDone {
+        label: String,
+        tracks: Vec<Track>,
+        is_playlist: bool,
+    },
+    SearchError(String),
+    StreamResolved {
+        token: u64,
+        track: Track,
+        resolved: ResolvedStream,
+        start_at_sec: f64,
+    },
+    StreamError {
+        token: u64,
+        track_title: String,
+        err: String,
+    },
+    RadioDone {
+        token: u64,
+        recs: Vec<Track>,
+        auto_play: bool,
+    },
+    LyricsDone {
+        token: u64,
+        doc: LyricsDocument,
+    },
+    OfflineProgress {
+        done: usize,
+        total: usize,
+    },
+    OfflineComplete {
+        playlist_id: i64,
+        ok_count: usize,
+        total: usize,
+    },
+    CoverPicked {
+        target: CoverTarget,
+        result: Option<std::result::Result<PathBuf, String>>,
+    },
+}
+
+struct FreePlayGui {
+    rt: tokio::runtime::Handle,
+    db: MusicDatabase,
+    yt: YouTubeService,
+    lyrics_service: LyricsService,
+    player: Arc<AudioPlayer>,
+    audio_engine: AudioCaptureEngine,
+    viz_state: GuiVisualizerState,
+    covers: CoverCache,
+
+    tx: mpsc::UnboundedSender<GuiEvent>,
+    rx: mpsc::UnboundedReceiver<GuiEvent>,
+
+    search_mode: SearchMode,
+    search_input: String,
+    active_view: ViewKind,
+    view_before_immersive: ViewKind,
+
+    show_new_playlist_modal: bool,
+    new_playlist_name: String,
+    save_modal_track: Option<Track>,
+    save_modal_new_pl: String,
+
+    playlists: Vec<Playlist>,
+    playlist_first_track: HashMap<i64, Track>,
+    custom_song_covers: HashMap<String, String>,
+    active_playlist_id: Option<i64>,
+    active_playlist_name: String,
+    displayed_tracks: Vec<Track>,
+    last_search_tracks: Vec<Track>,
+    last_search_label: String,
+    search_is_playlist: bool,
+
+    play_token: u64,
+    radio_token: u64,
+    auto_radio_enabled: bool,
+    radio_fetching: bool,
+    preloaded_target_id: Option<String>,
+    consecutive_errors: usize,
+
+    lyrics_token: u64,
+    current_lyrics: Option<LyricsDocument>,
+    lyrics_loading: bool,
+    lyrics_offset_sec: f64,
+
+    downloading_playlists: HashSet<i64>,
+    status_banner: Option<(String, Color32, Instant)>,
+    last_session_save: Instant,
+    start_instant: Instant,
+    cached_status: PlayerStatus,
+
+    seek_drag: Option<f32>,
+    header_tint: Color32,
+    ambient: [Color32; 2],
+    show_eq_detail: bool,
+    cover_dialog_open: bool,
+    settings_offline_songs: Vec<Track>,
+}
+
+impl FreePlayGui {
+    fn new(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<Self> {
+        let db = MusicDatabase::open_default()?;
+        let yt = YouTubeService::default_service();
+        let lyrics_service = LyricsService::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let eof_tx = tx.clone();
+        let player = Arc::new(AudioPlayer::new(Arc::new(move || {
+            let _ = eof_tx.send(GuiEvent::TrackFinished);
+        }))?);
+
+        let act_player = player.clone();
+        let audio_engine = AudioCaptureEngine::new(Arc::new(move || {
+            act_player.get_audio_activity()
+        }));
+
+        let cached_status = player.get_status();
+        let covers = CoverCache::new(rt.clone());
+
+        let mut app = Self {
+            rt,
+            db,
+            yt,
+            lyrics_service,
+            player,
+            audio_engine,
+            viz_state: GuiVisualizerState::default(),
+            covers,
+            tx,
+            rx,
+            search_mode: SearchMode::Youtube,
+            search_input: String::new(),
+            active_view: ViewKind::Explore,
+            view_before_immersive: ViewKind::Explore,
+            show_new_playlist_modal: false,
+            new_playlist_name: String::new(),
+            save_modal_track: None,
+            save_modal_new_pl: String::new(),
+            playlists: Vec::new(),
+            playlist_first_track: HashMap::new(),
+            custom_song_covers: HashMap::new(),
+            active_playlist_id: None,
+            active_playlist_name: String::new(),
+            displayed_tracks: Vec::new(),
+            last_search_tracks: Vec::new(),
+            last_search_label: String::new(),
+            search_is_playlist: false,
+            play_token: 0,
+            radio_token: 0,
+            auto_radio_enabled: false,
+            radio_fetching: false,
+            preloaded_target_id: None,
+            consecutive_errors: 0,
+            lyrics_token: 0,
+            current_lyrics: None,
+            lyrics_loading: false,
+            lyrics_offset_sec: 0.0,
+            downloading_playlists: HashSet::new(),
+            status_banner: None,
+            last_session_save: Instant::now(),
+            start_instant: Instant::now(),
+            cached_status,
+            seek_drag: None,
+            header_tint: darken(ACCENT_PRIMARY, 0.35),
+            ambient: [Color32::from_rgb(0x3a, 0x22, 0x40), Color32::from_rgb(0x12, 0x10, 0x22)],
+            show_eq_detail: false,
+            cover_dialog_open: false,
+            settings_offline_songs: Vec::new(),
+        };
+
+        app.refresh_playlists();
+        app.reload_custom_covers();
+        app.load_library_tracks("");
+        app.active_view = ViewKind::Explore;
+        app.restore_session();
+
+        if let Some(q) = initial_query {
+            let trimmed = q.trim().to_string();
+            if !trimmed.is_empty() {
+                app.search_input = trimmed.clone();
+                app.trigger_youtube_search(trimmed);
+            }
+        }
+
+        Ok(app)
+    }
+
+    fn notify(&mut self, msg: &str, color: Color32) {
+        self.status_banner = Some((
+            msg.to_string(),
+            color,
+            Instant::now() + Duration::from_secs(4),
+        ));
+    }
+
+    fn sync_capture_engine(&self) {
+        let viz_on =
+            self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke;
+        if viz_on {
+            self.audio_engine.start();
+        } else {
+            self.audio_engine.stop();
+        }
+    }
+
+    fn refresh_playlists(&mut self) {
+        if let Ok(pls) = self.db.list_playlists() {
+            self.playlist_first_track = pls
+                .iter()
+                .filter_map(|pl| {
+                    let first = self.db.get_playlist_songs(pl.id, "").ok()?.into_iter().next()?;
+                    Some((pl.id, first))
+                })
+                .collect();
+            self.playlists = pls;
+        }
+    }
+
+    fn load_library_tracks(&mut self, filter: &str) {
+        let mut tracks = self.db.get_all_songs(filter).unwrap_or_default();
+        let _ = self.db.hydrate_local_paths(&mut tracks);
+        self.displayed_tracks = tracks;
+    }
+
+    fn load_library(&mut self, filter: &str) {
+        self.active_view = ViewKind::Library;
+        self.active_playlist_id = None;
+        self.active_playlist_name.clear();
+        self.load_library_tracks(filter);
+        self.sync_capture_engine();
+    }
+
+    fn load_playlist(&mut self, pl: &Playlist, filter: &str) {
+        self.active_view = ViewKind::Playlist;
+        self.active_playlist_id = Some(pl.id);
+        self.active_playlist_name = pl.nombre.clone();
+        let mut tracks = self.db.get_playlist_songs(pl.id, filter).unwrap_or_default();
+        let _ = self.db.hydrate_local_paths(&mut tracks);
+        self.displayed_tracks = tracks;
+        self.sync_capture_engine();
+    }
+
+    fn load_queue(&mut self) {
+        self.active_view = ViewKind::Queue;
+        self.displayed_tracks = self.player.queue();
+        self.sync_capture_engine();
+    }
+
+    fn save_session(&mut self) {
+        let items = self.player.queue_items();
+        let queue_entries: Vec<SessionTrackEntry> = items
+            .iter()
+            .map(|i| SessionTrackEntry::from_track(&i.track, Some(i.source.as_str())))
+            .collect();
+        let ctx_entries: Vec<SessionTrackEntry> = self
+            .player
+            .unshuffled_context()
+            .iter()
+            .map(|t| SessionTrackEntry::from_track(t, None))
+            .collect();
+        let (_, pos, _, _) = self.player.get_smooth_playback_state();
+        let state = SessionState {
+            queue: queue_entries,
+            unshuffled_context: ctx_entries,
+            current_index: self
+                .player
+                .current_index()
+                .map(|i| i as i64)
+                .unwrap_or(-1),
+            position_sec: pos,
+            volume: self.player.volume(),
+            muted: self.player.is_muted(),
+            shuffle: self.player.shuffle_enabled(),
+            loop_mode: self.player.loop_mode().as_str().to_string(),
+            auto_radio: self.auto_radio_enabled,
+            eq_gains: self.player.eq_gains().to_vec(),
+            eq_preset: self.player.eq_preset_name(),
+            origin: String::new(),
+            origin_playlist_id: None,
+            origin_playlist_name: String::new(),
+            last_search_query: String::new(),
+        };
+        self.db.save_session_state(&state);
+        self.last_session_save = Instant::now();
+    }
+
+    fn restore_session(&mut self) {
+        let Some(data) = self.db.load_session_state() else {
+            return;
+        };
+        self.player.set_volume_and_mute(data.volume, data.muted);
+        self.player.set_shuffle_and_loop(
+            data.shuffle,
+            LoopMode::from_str_lossy(&data.loop_mode),
+        );
+        if data.eq_gains.len() == 5 {
+            let gains = [
+                data.eq_gains[0],
+                data.eq_gains[1],
+                data.eq_gains[2],
+                data.eq_gains[3],
+                data.eq_gains[4],
+            ];
+            let preset = if data.eq_preset.is_empty() {
+                "Personalizado"
+            } else {
+                &data.eq_preset
+            };
+            self.player.set_eq_gains(gains, preset);
+        }
+        self.auto_radio_enabled = data.auto_radio;
+        let items: Vec<QueueItem> = data
+            .queue
+            .into_iter()
+            .filter_map(|e| e.into_track())
+            .map(|(tr, src)| QueueItem {
+                track: tr,
+                source: QueueSource::from_str_lossy(&src),
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let ctx_tracks: Vec<Track> = data
+            .unshuffled_context
+            .into_iter()
+            .filter_map(|e| e.into_track().map(|(t, _)| t))
+            .collect();
+        let idx = if data.current_index >= 0 {
+            data.current_index as usize
+        } else {
+            0
+        };
+        if let Some(chosen) =
+            self.player
+                .restore_session_queue(items, idx, ctx_tracks, data.position_sec)
+        {
+            if let Ok(Some(raw)) = self.db.get_song_lyrics(&chosen.youtube_id) {
+                if is_verified_lyrics_payload(Some(&raw)) {
+                    self.current_lyrics = Some(parse_lyrics_payload(
+                        &chosen.youtube_id,
+                        &raw,
+                        chosen.duracion as f64,
+                        "Offline",
+                    ));
+                }
+            }
+            self.cached_status = self.player.get_status();
+        }
+    }
+
+    fn trigger_youtube_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.notify(&format!("Buscando en YouTube: {q}..."), ACCENT_CYAN);
+        let yt = self.yt.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match yt.search_or_extract(&q, 10).await {
+                Ok((label, mut tracks)) => {
+                    let _ = db.hydrate_local_paths(&mut tracks);
+                    let is_pl = label.starts_with("Playlist YT:");
+                    let _ = tx.send(GuiEvent::SearchDone {
+                        label,
+                        tracks,
+                        is_playlist: is_pl,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::SearchError(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn start_playback(&mut self, mut track: Track, start_at_sec: f64) {
+        self.play_token += 1;
+        let token = self.play_token;
+        self.preloaded_target_id = None;
+        self.player.prepare_track_switch(&track, start_at_sec);
+        self.load_lyrics_for_track(&track, false);
+        self.covers.ensure_youtube(&track.youtube_id);
+
+        if track.ruta_local.is_none() {
+            if let Ok(Some(db_track)) = self.db.get_song_by_youtube_id(&track.youtube_id) {
+                if db_track.tiene_archivo_local() {
+                    track.ruta_local = db_track.ruta_local;
+                }
+            }
+            if track.ruta_local.is_none() {
+                if let Some(hit) = self.yt.find_existing_offline_file(&track.youtube_id) {
+                    let p = hit.to_string_lossy().to_string();
+                    let _ = self.db.set_song_local_path(&track.youtube_id, Some(&p));
+                    track.ruta_local = Some(p);
+                }
+            }
+        }
+
+        if self.player.play_local_if_available(&track, start_at_sec) {
+            self.consecutive_errors = 0;
+            self.maybe_replenish_radio();
+            self.save_session();
+            return;
+        }
+
+        let yt = self.yt.clone();
+        let tx = self.tx.clone();
+        let tr = track.clone();
+        self.rt.spawn(async move {
+            match yt.resolve_audio_stream(&tr, false).await {
+                Ok(resolved) => {
+                    let _ = tx.send(GuiEvent::StreamResolved {
+                        token,
+                        track: tr,
+                        resolved,
+                        start_at_sec,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::StreamError {
+                        token,
+                        track_title: tr.titulo,
+                        err: e.to_string(),
+                    });
+                }
+            }
+        });
+        self.save_session();
+    }
+
+    fn maybe_replenish_radio(&mut self) {
+        if !self.auto_radio_enabled || self.radio_fetching {
+            return;
+        }
+        if self.player.non_radio_remaining() > 0 {
+            return;
+        }
+        if self.player.radio_remaining() <= 2 {
+            if let Some(seed) = self
+                .player
+                .current_track()
+                .or_else(|| self.player.queue().last().cloned())
+            {
+                self.trigger_radio(seed, self.radio_token, false);
+            }
+        }
+    }
+
+    fn trigger_radio(&mut self, seed: Track, session_token: u64, auto_play: bool) {
+        if !self.auto_radio_enabled || self.radio_fetching {
+            return;
+        }
+        self.radio_fetching = true;
+        let yt = self.yt.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        let cur = self.player.current_track();
+        let hist = self.player.recent_history();
+        let cola = self.player.queue();
+        self.rt.spawn(async move {
+            let mut recs = yt
+                .obtener_recomendaciones(&seed.youtube_id, cur.as_ref(), &hist, &cola, 25, 0.72)
+                .await;
+            let _ = db.hydrate_local_paths(&mut recs);
+            let _ = tx.send(GuiEvent::RadioDone {
+                token: session_token,
+                recs,
+                auto_play,
+            });
+        });
+    }
+
+    fn load_lyrics_for_track(&mut self, track: &Track, force_refresh: bool) {
+        self.lyrics_token += 1;
+        let token = self.lyrics_token;
+        self.lyrics_offset_sec = 0.0;
+
+        if !force_refresh {
+            if let Ok(Some(raw)) = self.db.get_song_lyrics(&track.youtube_id) {
+                if is_verified_lyrics_payload(Some(&raw)) {
+                    self.current_lyrics = Some(parse_lyrics_payload(
+                        &track.youtube_id,
+                        &raw,
+                        track.duracion as f64,
+                        "Offline",
+                    ));
+                    self.lyrics_loading = false;
+                    return;
+                }
+            }
+        }
+
+        self.current_lyrics = None;
+        self.lyrics_loading = true;
+        let ls = self.lyrics_service.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        let tr = track.clone();
+        self.rt.spawn(async move {
+            let doc = ls
+                .fetch_lyrics(&tr, tr.duracion as f64, force_refresh)
+                .await;
+            if doc.network_verified && !doc.raw_text.is_empty() {
+                let tagged = tag_verified_lyrics(&doc.raw_text);
+                let _ = db.save_song_lyrics_if_exists(&tr.youtube_id, &tagged);
+            }
+            let _ = tx.send(GuiEvent::LyricsDone { token, doc });
+        });
+    }
+
+    fn play_track_at_row(&mut self, row: usize) {
+        let Some(track) = self.displayed_tracks.get(row).cloned() else {
+            return;
+        };
+        match self.active_view {
+            ViewKind::Queue => {
+                if let Some(chosen) = self.player.select_queue_index(row) {
+                    self.start_playback(chosen, 0.0);
+                }
+            }
+            ViewKind::SearchResults => {
+                if self.search_is_playlist {
+                    self.auto_radio_enabled = false;
+                    self.radio_token += 1;
+                    let tracks = self.displayed_tracks.clone();
+                    if let Some(chosen) = self.player.set_queue_and_select(tracks, row) {
+                        self.start_playback(chosen, 0.0);
+                    }
+                } else {
+                    self.auto_radio_enabled = true;
+                    self.radio_token += 1;
+                    let rtok = self.radio_token;
+                    let chosen = self.player.start_single_track(track);
+                    self.start_playback(chosen.clone(), 0.0);
+                    self.trigger_radio(chosen, rtok, false);
+                }
+            }
+            ViewKind::Explore | ViewKind::Library | ViewKind::Playlist => {
+                self.auto_radio_enabled = false;
+                self.radio_token += 1;
+                let tracks = self.displayed_tracks.clone();
+                if let Some(chosen) = self.player.set_queue_and_select(tracks, row) {
+                    self.start_playback(chosen, 0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn next_track(&mut self) {
+        if let Some(nxt) = self.player.step_next(true) {
+            self.start_playback(nxt, 0.0);
+            self.maybe_replenish_radio();
+        } else if self.auto_radio_enabled {
+            if let Some(seed) = self.player.queue().last().cloned() {
+                self.trigger_radio(seed, self.radio_token, true);
+            }
+        }
+        if self.active_view == ViewKind::Queue {
+            self.load_queue();
+        }
+    }
+
+    fn prev_track(&mut self) {
+        if let Some(prev) = self.player.step_previous() {
+            self.start_playback(prev, 0.0);
+        }
+        if self.active_view == ViewKind::Queue {
+            self.load_queue();
+        }
+    }
+
+    fn toggle_pause_or_resume(&mut self) {
+        if self.player.has_pending_resume() {
+            let pos = self.player.consume_pending_resume();
+            if let Some(tr) = self.player.current_track() {
+                self.start_playback(tr, pos);
+            }
+            return;
+        }
+        if self.player.current_track().is_some() {
+            self.player.toggle_pause();
+        }
+    }
+
+    fn download_active_playlist_offline(&mut self) {
+        let Some(pl_id) = self.active_playlist_id else {
+            return;
+        };
+        if self.downloading_playlists.contains(&pl_id) {
+            return;
+        }
+        let tracks = self.db.get_playlist_songs(pl_id, "").unwrap_or_default();
+        if tracks.is_empty() {
+            return;
+        }
+        self.downloading_playlists.insert(pl_id);
+        let total = tracks.len();
+        self.notify(&format!("Descargando {total} pistas offline..."), ACCENT_CYAN);
+        let yt = self.yt.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let http = build_http_client();
+            let mut ok_count = 0usize;
+            for (idx, tr) in tracks.iter().enumerate() {
+                // La portada se guarda en cache para que este disponible sin conexion.
+                let _ = fetch_youtube_cover(&http, &tr.youtube_id).await;
+                if let Ok(path) = yt.download_track_offline(tr).await {
+                    let p = path.to_string_lossy().to_string();
+                    let _ = db.set_song_local_path(&tr.youtube_id, Some(&p));
+                    ok_count += 1;
+                }
+                let _ = tx.send(GuiEvent::OfflineProgress {
+                    done: idx + 1,
+                    total,
+                });
+            }
+            let _ = db.set_playlist_offline(pl_id, ok_count == total);
+            let _ = tx.send(GuiEvent::OfflineComplete {
+                playlist_id: pl_id,
+                ok_count,
+                total,
+            });
+        });
+    }
+
+    fn process_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                GuiEvent::TrackFinished => {
+                    if let Some(nxt) = self.player.step_next(false) {
+                        self.start_playback(nxt, 0.0);
+                        self.maybe_replenish_radio();
+                    } else if self.auto_radio_enabled {
+                        if let Some(seed) = self.player.queue().last().cloned() {
+                            self.trigger_radio(seed, self.radio_token, true);
+                        }
+                    }
+                    if self.active_view == ViewKind::Queue {
+                        self.load_queue();
+                    }
+                }
+                GuiEvent::SearchDone {
+                    label,
+                    tracks,
+                    is_playlist,
+                } => {
+                    let count = tracks.len();
+                    self.last_search_label = label;
+                    self.last_search_tracks = tracks.clone();
+                    self.search_is_playlist = is_playlist;
+                    self.displayed_tracks = tracks;
+                    self.active_view = ViewKind::SearchResults;
+                    self.sync_capture_engine();
+                    self.notify(&format!("{count} resultados encontrados"), ACCENT_GREEN);
+                }
+                GuiEvent::SearchError(e) => {
+                    self.notify(&format!("Error de busqueda: {e}"), ACCENT_RED);
+                }
+                GuiEvent::StreamResolved {
+                    token,
+                    mut track,
+                    resolved,
+                    start_at_sec,
+                } => {
+                    if token == self.play_token {
+                        self.consecutive_errors = 0;
+                        self.player
+                            .start_resolved_stream(&mut track, &resolved, start_at_sec);
+                        self.maybe_replenish_radio();
+                    }
+                }
+                GuiEvent::StreamError {
+                    token,
+                    track_title,
+                    err,
+                } => {
+                    if token == self.play_token {
+                        self.consecutive_errors += 1;
+                        self.notify(&format!("Error '{track_title}': {err}"), ACCENT_RED);
+                        if self.consecutive_errors < 3 {
+                            self.next_track();
+                        }
+                    }
+                }
+                GuiEvent::RadioDone {
+                    token,
+                    recs,
+                    auto_play,
+                } => {
+                    self.radio_fetching = false;
+                    if token == self.radio_token && self.auto_radio_enabled {
+                        let added = self.player.enqueue_radio(&recs);
+                        if auto_play && added > 0 {
+                            if let Some(nxt) = self.player.step_next(false) {
+                                self.start_playback(nxt, 0.0);
+                            }
+                        }
+                        if self.active_view == ViewKind::Queue {
+                            self.load_queue();
+                        }
+                    }
+                }
+                GuiEvent::LyricsDone { token, doc } => {
+                    if token == self.lyrics_token {
+                        self.lyrics_loading = false;
+                        self.current_lyrics = Some(doc);
+                    }
+                }
+                GuiEvent::OfflineProgress { done, total } => {
+                    self.notify(&format!("Offline: {done}/{total}"), ACCENT_CYAN);
+                }
+                GuiEvent::OfflineComplete {
+                    playlist_id,
+                    ok_count,
+                    total,
+                } => {
+                    self.downloading_playlists.remove(&playlist_id);
+                    self.refresh_playlists();
+                    if self.active_view == ViewKind::Playlist
+                        && self.active_playlist_id == Some(playlist_id)
+                    {
+                        if let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() {
+                            self.load_playlist(&pl, "");
+                        }
+                    }
+                    self.notify(
+                        &format!("Offline completado: {ok_count}/{total}"),
+                        ACCENT_GREEN,
+                    );
+                    if self.active_view == ViewKind::Settings {
+                        self.reload_settings_lists();
+                    }
+                }
+                GuiEvent::CoverPicked { target, result } => {
+                    self.cover_dialog_open = false;
+                    match result {
+                        None => {}
+                        Some(Ok(path)) => self.apply_custom_cover(target, &path),
+                        Some(Err(e)) => {
+                            self.notify(&format!("No se pudo usar la imagen: {e}"), ACCENT_RED)
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, _, exp)) = &self.status_banner {
+            if Instant::now() >= *exp {
+                self.status_banner = None;
+            }
+        }
+
+        let snap = self.audio_engine.get_snapshot();
+        self.viz_state.physics.step(&snap);
+
+        let status = self.player.get_status();
+        if status.is_playing && self.last_session_save.elapsed() >= Duration::from_secs(15) {
+            self.save_session();
+        }
+        if status.is_playing && status.progress_ratio >= 0.80 {
+            if let Some(nxt) = self.player.peek_next_track(false) {
+                if self.preloaded_target_id.as_deref() != Some(&nxt.youtube_id) {
+                    self.preloaded_target_id = Some(nxt.youtube_id.clone());
+                    let yt = self.yt.clone();
+                    self.rt.spawn(async move {
+                        let _ = yt.preload_stream(&nxt).await;
+                    });
+                }
+            }
+        }
+        self.cached_status = status;
+    }
+
+    // ------------------------------------------------------------------
+    // Portadas
+    // ------------------------------------------------------------------
+
+    fn reload_custom_covers(&mut self) {
+        self.custom_song_covers = self.db.custom_song_covers().unwrap_or_default();
+    }
+
+    fn reload_settings_lists(&mut self) {
+        self.settings_offline_songs = self.db.offline_songs().unwrap_or_default();
+        self.refresh_playlists();
+    }
+
+    fn cover_for(&mut self, track: &Track) -> Option<CoverArt> {
+        let custom = self.custom_song_covers.get(&track.youtube_id).cloned();
+        self.covers.for_track(track, custom.as_deref())
+    }
+
+    fn playlist_art(&mut self, playlist_id: i64) -> Option<CoverArt> {
+        let custom = self
+            .playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .and_then(|p| p.cover_path.clone());
+        if let Some(path) = custom {
+            if let Some(art) = self.covers.from_path(&path) {
+                return Some(art);
+            }
+        }
+        let first = self.playlist_first_track.get(&playlist_id).cloned()?;
+        self.cover_for(&first)
+    }
+
+    fn has_custom_cover(&self, target: &CoverTarget) -> bool {
+        match target {
+            CoverTarget::Song(t) => self.custom_song_covers.contains_key(&t.youtube_id),
+            CoverTarget::Playlist(id) => self
+                .playlists
+                .iter()
+                .any(|p| p.id == *id && p.cover_path.is_some()),
+        }
+    }
+
+    fn pick_cover(&mut self, target: CoverTarget) {
+        if self.cover_dialog_open {
+            return;
+        }
+        self.cover_dialog_open = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Elegir portada")
+                .add_filter("Imagenes", &["jpg", "jpeg", "png", "webp"])
+                .pick_file()
+                .await;
+            let result = match picked {
+                None => None,
+                Some(handle) => {
+                    let src = handle.path().to_path_buf();
+                    let key = target.file_key();
+                    let res = tokio::task::spawn_blocking(move || import_custom_cover(&src, &key))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    Some(res)
+                }
+            };
+            let _ = tx.send(GuiEvent::CoverPicked { target, result });
+        });
+    }
+
+    fn apply_custom_cover(&mut self, target: CoverTarget, path: &std::path::Path) {
+        let new_path = path.to_string_lossy().to_string();
+        let result = match &target {
+            CoverTarget::Song(track) => {
+                self.forget_custom_cover(&target);
+                self.db
+                    .upsert_song(track)
+                    .and_then(|_| self.db.set_song_cover(&track.youtube_id, Some(&new_path)))
+            }
+            CoverTarget::Playlist(id) => {
+                self.forget_custom_cover(&target);
+                self.db.set_playlist_cover(*id, Some(&new_path))
+            }
+        };
+        match result {
+            Ok(()) => self.notify("Portada actualizada", ACCENT_GREEN),
+            Err(e) => {
+                remove_custom_cover_file(&new_path);
+                self.notify(&format!("No se pudo guardar la portada: {e}"), ACCENT_RED);
+            }
+        }
+        self.reload_custom_covers();
+        self.refresh_playlists();
+    }
+
+    /// Borra del disco y de la cache la portada personalizada anterior.
+    fn forget_custom_cover(&mut self, target: &CoverTarget) {
+        let old = match target {
+            CoverTarget::Song(t) => self.custom_song_covers.get(&t.youtube_id).cloned(),
+            CoverTarget::Playlist(id) => self
+                .playlists
+                .iter()
+                .find(|p| p.id == *id)
+                .and_then(|p| p.cover_path.clone()),
+        };
+        if let Some(old) = old {
+            self.covers.invalidate(&old);
+            remove_custom_cover_file(&old);
+        }
+    }
+
+    fn reset_cover(&mut self, target: CoverTarget) {
+        self.forget_custom_cover(&target);
+        let res = match &target {
+            CoverTarget::Song(t) => self.db.set_song_cover(&t.youtube_id, None),
+            CoverTarget::Playlist(id) => self.db.set_playlist_cover(*id, None),
+        };
+        self.reload_custom_covers();
+        self.refresh_playlists();
+        match res {
+            Ok(()) => self.notify("Portada restaurada", ACCENT_GREEN),
+            Err(e) => self.notify(&format!("Error al restaurar: {e}"), ACCENT_RED),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Navegacion
+    // ------------------------------------------------------------------
+
+    fn open_settings(&mut self) {
+        if self.active_view == ViewKind::Lyrics {
+            self.view_before_immersive = ViewKind::Settings;
+        }
+        self.active_view = ViewKind::Settings;
+        self.reload_settings_lists();
+        self.sync_capture_engine();
+    }
+
+    fn open_now_playing(&mut self) {
+        if self.active_view != ViewKind::Lyrics {
+            self.view_before_immersive = self.active_view;
+        }
+        self.active_view = ViewKind::Lyrics;
+        self.sync_capture_engine();
+    }
+
+    fn close_now_playing(&mut self) {
+        let back = match self.view_before_immersive {
+            ViewKind::Lyrics => ViewKind::Explore,
+            v => v,
+        };
+        self.active_view = back;
+        if back == ViewKind::Queue {
+            self.load_queue();
+        }
+        self.sync_capture_engine();
+    }
+
+    fn play_tracks_from_start(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.auto_radio_enabled = false;
+        self.radio_token += 1;
+        if let Some(chosen) = self.player.set_queue_and_select(tracks, 0) {
+            self.start_playback(chosen, 0.0);
+        }
+    }
+
+    fn run_search(&mut self) {
+        let q = self.search_input.clone();
+        match self.search_mode {
+            SearchMode::Youtube => self.trigger_youtube_search(q),
+            SearchMode::Local => {
+                if let Some(pl_id) = self.active_playlist_id.filter(|_| self.active_view == ViewKind::Playlist) {
+                    if let Some(pl) = self.db.get_playlist(pl_id).ok().flatten() {
+                        self.load_playlist(&pl, &q);
+                    }
+                } else {
+                    self.load_library(&q);
+                }
+            }
+        }
+    }
+
+    fn apply_row_action(&mut self, action: RowAction) {
+        match action {
+            RowAction::Play(i) => self.play_track_at_row(i),
+            RowAction::Enqueue(tr) => {
+                let (ahead, started) = self.player.enqueue_user(tr.clone());
+                if started {
+                    self.start_playback(tr, 0.0);
+                } else {
+                    self.notify(&format!("Encolada (#{ahead}): {}", tr.titulo), ACCENT_CYAN);
+                }
+                if self.active_view == ViewKind::Queue {
+                    self.load_queue();
+                }
+            }
+            RowAction::Save(tr) => {
+                self.save_modal_track = Some(tr);
+                self.save_modal_new_pl.clear();
+            }
+            RowAction::ChangeCover(tr) => self.pick_cover(CoverTarget::Song(tr)),
+            RowAction::ResetCover(tr) => self.reset_cover(CoverTarget::Song(tr)),
+            RowAction::RemoveFromPlaylist(song_id) => {
+                if let Some(pl_id) = self.active_playlist_id {
+                    if self.db.remove_song_from_playlist(pl_id, song_id).is_ok() {
+                        self.refresh_playlists();
+                        if let Some(pl) = self.db.get_playlist(pl_id).ok().flatten() {
+                            self.load_playlist(&pl, "");
+                        }
+                        self.notify("Quitada de la playlist", ACCENT_CYAN);
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Barra lateral
+    // ------------------------------------------------------------------
+
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("sidebar")
+            .exact_width(244.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(12, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(8), ACCENT_PRIMARY);
+                    crate::gui::widgets::paint_icon(ui.painter(), r.shrink(7.0), Icon::Play, Color32::WHITE);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("FreePlay").color(TEXT_PRIMARY).size(20.0).strong());
+                });
+                ui.add_space(18.0);
+
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    if nav_item(ui, "Configuración", self.active_view == ViewKind::Settings) {
+                        self.open_settings();
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        section_label(ui, "MENÚ");
+                        if nav_item(ui, "Inicio", self.active_view == ViewKind::Explore) {
+                            self.active_view = ViewKind::Explore;
+                            self.active_playlist_id = None;
+                            self.load_library_tracks("");
+                            self.sync_capture_engine();
+                        }
+                        if nav_item(ui, "Biblioteca", self.active_view == ViewKind::Library) {
+                            self.load_library("");
+                        }
+                        let q_lbl = format!("Cola  ·  {}", self.player.queue().len());
+                        if nav_item(ui, &q_lbl, self.active_view == ViewKind::Queue) {
+                            self.load_queue();
+                        }
+                        if nav_item(ui, "Ahora suena / Letras", self.active_view == ViewKind::Lyrics) {
+                            self.open_now_playing();
+                        }
+                        if nav_item(ui, "Visualizador", self.active_view == ViewKind::Visualizer) {
+                            self.active_view = ViewKind::Visualizer;
+                            self.sync_capture_engine();
+                        }
+
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            section_label(ui, "PLAYLISTS");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let add = egui::Button::new(RichText::new("+ Nueva").size(12.0).color(TEXT_SECONDARY))
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(CornerRadius::same(12));
+                                if ui.add(add).on_hover_text("Crear playlist").clicked() {
+                                    self.new_playlist_name.clear();
+                                    self.show_new_playlist_modal = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_playlists")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if self.playlists.is_empty() {
+                                    ui.label(
+                                        RichText::new("Crea tu primera playlist con «+ Nueva».")
+                                            .color(TEXT_MUTED)
+                                            .size(12.0),
+                                    );
+                                }
+                                for pl in self.playlists.clone() {
+                                    if self.sidebar_playlist_row(ui, &pl) {
+                                        self.load_playlist(&pl, "");
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+    }
+
+    fn sidebar_playlist_row(&mut self, ui: &mut egui::Ui, pl: &Playlist) -> bool {
+        let active =
+            self.active_view == ViewKind::Playlist && self.active_playlist_id == Some(pl.id);
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
+        let painter = ui.painter().clone();
+        if active || resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(8), if active { BG_ELEVATED } else { BG_HOVER });
+        }
+        let cover = Rect::from_min_size(rect.min + vec2(6.0, 7.0), Vec2::splat(36.0));
+        let art = self.playlist_art(pl.id);
+        paint_cover(ui, cover, art.as_ref(), 6, &pl.nombre);
+
+        let tx = cover.right() + 10.0;
+        let max_w = rect.right() - tx - 6.0;
+        let name_col = if active { ACCENT_PRIMARY } else { TEXT_PRIMARY };
+        painter.galley(pos2(tx, rect.top() + 8.0), trunc_galley(ui, &pl.nombre, 13.5, name_col, max_w), name_col);
+        let sub = if self.downloading_playlists.contains(&pl.id) {
+            "Descargando…".to_string()
+        } else {
+            format!(
+                "Playlist · {}{}",
+                pl.total_canciones,
+                if pl.offline { " · Offline" } else { "" }
+            )
+        };
+        painter.galley(pos2(tx, rect.top() + 28.0), trunc_galley(ui, &sub, 11.5, TEXT_MUTED, max_w), TEXT_MUTED);
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
+    // ------------------------------------------------------------------
+    // Barra inferior de reproduccion
+    // ------------------------------------------------------------------
+
+    fn render_player_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("player_bar")
+            .exact_height(90.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_BAR)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                let left_w = (full.width() * 0.27).clamp(190.0, 330.0);
+                let right_w = (full.width() * 0.32).clamp(240.0, 440.0);
+                let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
+                let right = Rect::from_min_max(pos2(full.right() - right_w, full.top()), full.max);
+                let center = Rect::from_min_max(
+                    pos2(left.right() + 16.0, full.top()),
+                    pos2(right.left() - 16.0, full.bottom()),
+                );
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)),
+                    |ui| self.bar_now_playing(ui),
+                );
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(center).layout(Layout::top_down(Align::Center)),
+                    |ui| self.bar_transport(ui),
+                );
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)),
+                    |ui| self.bar_actions(ui, right_w),
+                );
+            });
+    }
+
+    fn bar_now_playing(&mut self, ui: &mut egui::Ui) {
+        let Some(tr) = self.cached_status.current_track.clone() else {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(8), BG_ELEVATED);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add_space(16.0);
+                ui.label(RichText::new("Sin reproducción").color(TEXT_SECONDARY).size(14.0));
+                ui.label(RichText::new("Busca o elige una canción").color(TEXT_MUTED).size(12.0));
+            });
+            return;
+        };
+        let art = self.cover_for(&tr);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+        soft_shadow(ui.painter(), rect, 8, 12, 120);
+        paint_cover(ui, rect, art.as_ref(), 8, &tr.titulo);
+        let mut open = resp
+            .on_hover_text("Abrir «Ahora suena»")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
+        ui.add_space(10.0);
+        let text_w = ui.available_width();
+        ui.vertical(|ui| {
+            ui.set_max_width(text_w);
+            ui.add_space(16.0);
+            let title = ui.add(
+                egui::Label::new(RichText::new(&tr.titulo).color(TEXT_PRIMARY).size(14.0).strong())
+                    .truncate()
+                    .sense(Sense::click()),
+            );
+            if title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = true;
+            }
+            let tag = if tr.tiene_archivo_local() {
+                "Offline"
+            } else if self.auto_radio_enabled {
+                "Radio"
+            } else {
+                "Stream"
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}  ·  {tag}", tr.canal))
+                        .color(TEXT_SECONDARY)
+                        .size(12.0),
+                )
+                .truncate(),
+            );
+        });
+        if open {
+            self.open_now_playing();
+        }
+    }
+
+    fn bar_transport(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width();
+        ui.add_space(2.0);
+        ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
+            let gap = 14.0;
+            let total = 32.0 * 4.0 + 40.0 + gap * 4.0;
+            ui.add_space(((w - total) / 2.0).max(0.0));
+            ui.spacing_mut().item_spacing.x = gap;
+            self.transport_buttons(ui, 32.0, 40.0, Color32::WHITE, Color32::from_rgb(0x10, 0x10, 0x14), TEXT_SECONDARY);
+        });
+        ui.add_space(4.0);
+        self.progress_row(ui, w.min(620.0), false);
+    }
+
+    fn transport_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        small: f32,
+        big: f32,
+        play_fill: Color32,
+        play_fg: Color32,
+        idle: Color32,
+    ) {
+        let shuffle = self.cached_status.shuffle;
+        let loop_mode = self.cached_status.loop_mode;
+        let playing = self.cached_status.is_playing;
+
+        let shuffle_col = if shuffle { ACCENT_PRIMARY } else { idle };
+        if icon_button(ui, Icon::Shuffle, small, shuffle_col, if shuffle { ACCENT_PRIMARY } else { TEXT_PRIMARY })
+            .on_hover_text(if shuffle { "Aleatorio: activado" } else { "Aleatorio" })
+            .clicked()
+        {
+            self.player.toggle_shuffle();
+        }
+        if icon_button(ui, Icon::Prev, small, TEXT_PRIMARY, Color32::WHITE)
+            .on_hover_text("Anterior")
+            .clicked()
+        {
+            self.prev_track();
+        }
+        let play_icon = if playing { Icon::Pause } else { Icon::Play };
+        if round_fill_button(ui, play_icon, big, play_fill, play_fg)
+            .on_hover_text(if playing { "Pausar" } else { "Reproducir" })
+            .clicked()
+        {
+            self.toggle_pause_or_resume();
+        }
+        if icon_button(ui, Icon::Next, small, TEXT_PRIMARY, Color32::WHITE)
+            .on_hover_text("Siguiente")
+            .clicked()
+        {
+            self.next_track();
+        }
+        let (rep_icon, rep_col, rep_tip) = match loop_mode {
+            LoopMode::Off => (Icon::Repeat, idle, "Repetir: desactivado"),
+            LoopMode::Queue => (Icon::Repeat, ACCENT_PRIMARY, "Repetir: cola"),
+            LoopMode::One => (Icon::RepeatOne, ACCENT_PRIMARY, "Repetir: una"),
+        };
+        if icon_button(ui, rep_icon, small, rep_col, if loop_mode == LoopMode::Off { TEXT_PRIMARY } else { ACCENT_PRIMARY })
+            .on_hover_text(rep_tip)
+            .clicked()
+        {
+            self.player.cycle_loop();
+        }
+    }
+
+    fn progress_row(&mut self, ui: &mut egui::Ui, width: f32, immersive: bool) {
+        let dur = self.cached_status.duration;
+        let has_dur = dur.is_finite() && dur > 0.0;
+        let ratio = self
+            .seek_drag
+            .unwrap_or(self.cached_status.progress_ratio as f32);
+        let shown_pos = if has_dur && self.seek_drag.is_some() {
+            ratio as f64 * dur
+        } else {
+            self.cached_status.time_pos
+        };
+        let time_w = 48.0;
+        let lbl_col = if immersive {
+            Color32::from_white_alpha(170)
+        } else {
+            TEXT_SECONDARY
+        };
+        ui.allocate_ui_with_layout(vec2(width, 18.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_sized(
+                [time_w, 16.0],
+                egui::Label::new(RichText::new(format_seconds(shown_pos)).monospace().size(11.0).color(lbl_col)),
+            );
+            let bar_w = (width - 2.0 * time_w - 16.0).max(60.0);
+            let track_col = Color32::from_white_alpha(if immersive { 55 } else { 40 });
+            let fill = if immersive { Color32::WHITE } else { Color32::from_rgb(0xe8, 0xe8, 0xec) };
+            let (resp, picked) = thin_slider(ui, bar_w, ratio, fill, track_col);
+            if has_dur {
+                if let Some(v) = picked {
+                    if resp.drag_stopped() || resp.clicked() {
+                        self.player.seek_ratio(v as f64);
+                        self.seek_drag = None;
+                    } else {
+                        self.seek_drag = Some(v);
+                    }
+                } else if resp.drag_stopped() {
+                    if let Some(v) = self.seek_drag.take() {
+                        self.player.seek_ratio(v as f64);
+                    }
+                } else if self.seek_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
+                    self.seek_drag = None;
+                }
+            }
+            let remaining = if has_dur {
+                format!("-{}", format_seconds((dur - shown_pos).max(0.0)))
+            } else {
+                "--:--".to_string()
+            };
+            ui.add_sized(
+                [time_w, 16.0],
+                egui::Label::new(RichText::new(remaining).monospace().size(11.0).color(lbl_col)),
+            );
+        });
+    }
+
+    fn bar_actions(&mut self, ui: &mut egui::Ui, right_w: f32) {
+        let compact = right_w < 400.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let muted = self.cached_status.muted;
+        let vol = self.cached_status.volume as f32 / 100.0;
+        let (vresp, picked) = thin_slider(
+            ui,
+            if compact { 72.0 } else { 96.0 },
+            if muted { 0.0 } else { vol },
+            Color32::from_rgb(0xe8, 0xe8, 0xec),
+            Color32::from_white_alpha(40),
+        );
+        vresp.on_hover_text(format!("Volumen {}%", self.cached_status.volume));
+        if let Some(v) = picked {
+            self.player.set_volume_and_mute((v * 100.0).round() as i32, false);
+        }
+        let vol_icon = if muted || self.cached_status.volume == 0 { Icon::Mute } else { Icon::Volume };
+        if icon_button(ui, vol_icon, 30.0, if muted { ACCENT_RED } else { TEXT_SECONDARY }, TEXT_PRIMARY)
+            .on_hover_text(if muted { "Activar sonido" } else { "Silenciar" })
+            .clicked()
+        {
+            self.player.toggle_mute();
+        }
+        ui.add_space(4.0);
+        let settings_lbl = if compact { "Ajustes" } else { "Configuración" };
+        if soft_button(ui, settings_lbl, self.active_view == ViewKind::Settings, ACCENT_PRIMARY).clicked() {
+            self.open_settings();
+        }
+        let viz_lbl = if compact { "Visual" } else { "Visualizador" };
+        if soft_button(ui, viz_lbl, self.active_view == ViewKind::Visualizer, ACCENT_PRIMARY).clicked() {
+            self.active_view = ViewKind::Visualizer;
+            self.sync_capture_engine();
+        }
+        if soft_button(ui, "Letras", self.active_view == ViewKind::Lyrics, ACCENT_PRIMARY).clicked() {
+            if self.active_view == ViewKind::Lyrics {
+                self.close_now_playing();
+            } else {
+                self.open_now_playing();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Area central
+    // ------------------------------------------------------------------
+
+    fn view_tint(&mut self) -> Color32 {
+        let art = match self.active_view {
+            ViewKind::Playlist => self.active_playlist_id.and_then(|id| self.playlist_art(id)),
+            ViewKind::Library => self
+                .displayed_tracks
+                .first()
+                .cloned()
+                .and_then(|t| self.cover_for(&t)),
+            _ => None,
+        };
+        match (self.active_view, art) {
+            (_, Some(a)) => darken(a.primary, 0.55),
+            (ViewKind::Explore, None) => darken(Color32::from_rgb(0x7c, 0x3a, 0xed), 0.42),
+            (ViewKind::Library, None) => darken(ACCENT_PRIMARY, 0.40),
+            (ViewKind::Playlist, None) => darken(seed_color(&self.active_playlist_name), 0.55),
+            _ => Color32::from_rgb(0x1b, 0x1b, 0x22),
+        }
+    }
+
+    fn render_central(
+        &mut self,
+        ctx: &egui::Context,
+        now_t: f32,
+        smooth_track: Option<&Track>,
+        smooth_pos: f64,
+    ) {
+        let immersive = self.active_view == ViewKind::Lyrics;
+        let margin = if immersive {
+            egui::Margin::same(0)
+        } else {
+            egui::Margin::symmetric(26, 18)
+        };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_BASE).inner_margin(margin))
+            .show(ctx, |ui| {
+                if immersive {
+                    self.render_now_playing(ui, now_t, smooth_track, smooth_pos);
+                    return;
+                }
+
+                let target = self.view_tint();
+                self.header_tint = lerp_color(self.header_tint, target, 0.10);
+                let panel = ui.max_rect().expand2(vec2(26.0, 18.0));
+                let grad_h = 380.0_f32.min(panel.height());
+                paint_vertical_gradient(
+                    ui.painter(),
+                    Rect::from_min_size(panel.min, vec2(panel.width(), grad_h)),
+                    self.header_tint,
+                    BG_BASE,
+                );
+
+                self.render_top_bar(ui);
+                ui.add_space(20.0);
+
+                match self.active_view {
+                    ViewKind::Explore => {
+                        self.render_explore(ui);
+                        self.render_track_list(ui);
+                    }
+                    ViewKind::Library => {
+                        self.render_collection_header(ui, None);
+                        ui.add_space(18.0);
+                        self.render_track_list(ui);
+                    }
+                    ViewKind::Playlist => {
+                        self.render_collection_header(ui, self.active_playlist_id);
+                        ui.add_space(18.0);
+                        self.render_track_list(ui);
+                    }
+                    ViewKind::SearchResults => {
+                        let title = self.last_search_label.clone();
+                        let sub = format!("{} resultados de YouTube", self.displayed_tracks.len());
+                        self.render_simple_header(ui, &title, &sub, true);
+                        ui.add_space(12.0);
+                        self.render_track_list(ui);
+                    }
+                    ViewKind::Queue => {
+                        let sub = if self.auto_radio_enabled {
+                            format!("{} pistas · Radio Anti-Clones activa", self.displayed_tracks.len())
+                        } else {
+                            format!("{} pistas", self.displayed_tracks.len())
+                        };
+                        self.render_simple_header(ui, "Cola de reproducción", &sub, false);
+                        ui.add_space(12.0);
+                        self.render_track_list(ui);
+                    }
+                    ViewKind::Visualizer => {
+                        self.render_visualizer_view(ui, now_t, smooth_track, smooth_pos)
+                    }
+                    ViewKind::Settings => self.render_settings(ui),
+                    ViewKind::Lyrics => {}
+                }
+            });
+    }
+
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let input_w = (ui.available_width() - 270.0).clamp(180.0, 560.0);
+            let mut enter = false;
+            egui::Frame::new()
+                .fill(Color32::from_white_alpha(16))
+                .corner_radius(CornerRadius::same(20))
+                .inner_margin(egui::Margin::symmetric(16, 8))
+                .show(ui, |ui| {
+                    ui.set_width(input_w);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_input)
+                            .frame(false)
+                            .desired_width(input_w)
+                            .font(FontId::proportional(14.0))
+                            .text_color(TEXT_PRIMARY)
+                            .hint_text("Buscar en YouTube, tu biblioteca o pegar un enlace…"),
+                    );
+                    enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+
+            egui::Frame::new()
+                .fill(Color32::from_white_alpha(12))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (mode, label) in [(SearchMode::Youtube, "YouTube"), (SearchMode::Local, "Local")] {
+                        let active = self.search_mode == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.5)
+                                .color(if active { Color32::BLACK } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if active { Color32::WHITE } else { Color32::TRANSPARENT })
+                        .corner_radius(CornerRadius::same(15))
+                        .min_size(vec2(64.0, 28.0));
+                        if ui.add(btn).clicked() {
+                            self.search_mode = mode;
+                        }
+                    }
+                });
+
+            let search = egui::Button::new(RichText::new("Buscar").color(Color32::WHITE).size(13.0).strong())
+                .fill(ACCENT_PRIMARY)
+                .corner_radius(CornerRadius::same(18))
+                .min_size(vec2(84.0, 34.0));
+            if ui.add(search).clicked() || enter {
+                self.run_search();
+            }
+        });
+    }
+
+    fn render_explore(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Inicio").size(34.0).color(TEXT_PRIMARY).strong());
+        ui.label(
+            RichText::new("Tu música, sin límites: busca en YouTube, activa la Radio Anti-Clones o escucha tus playlists offline.")
+                .color(TEXT_SECONDARY)
+                .size(13.5),
+        );
+        ui.add_space(18.0);
+
+        if !self.playlists.is_empty() {
+            ui.label(RichText::new("Tus playlists").size(19.0).color(TEXT_PRIMARY).strong());
+            ui.add_space(8.0);
+            let mut open: Option<Playlist> = None;
+            let mut play: Option<i64> = None;
+            egui::ScrollArea::horizontal()
+                .id_salt("explore_playlists")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        for pl in self.playlists.clone() {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::click());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(12));
+                            }
+                            let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
+                            soft_shadow(ui.painter(), cover, 10, 20, 120);
+                            let art = self.playlist_art(pl.id);
+                            paint_cover(ui, cover, art.as_ref(), 10, &pl.nombre);
+                            let painter = ui.painter();
+                            painter.galley(
+                                pos2(cover.left(), cover.bottom() + 9.0),
+                                trunc_galley(ui, &pl.nombre, 13.5, TEXT_PRIMARY, cover.width()),
+                                TEXT_PRIMARY,
+                            );
+                            painter.galley(
+                                pos2(cover.left(), cover.bottom() + 28.0),
+                                trunc_galley(ui, &format!("{} canciones", pl.total_canciones), 11.5, TEXT_MUTED, cover.width()),
+                                TEXT_MUTED,
+                            );
+                            let mut play_hit = false;
+                            if hovered {
+                                let btn = Rect::from_center_size(cover.right_bottom() - vec2(26.0, 26.0), Vec2::splat(40.0));
+                                let mut child = ui.new_child(
+                                    UiBuilder::new().max_rect(btn).id_salt(("pl_card_play", pl.id)),
+                                );
+                                play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE).clicked();
+                            }
+                            if play_hit {
+                                play = Some(pl.id);
+                            } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                open = Some(pl.clone());
+                            }
+                        }
+                    });
+                });
+            if let Some(pl) = open {
+                self.load_playlist(&pl, "");
+                return;
+            }
+            if let Some(id) = play {
+                let tracks = self.db.get_playlist_songs(id, "").unwrap_or_default();
+                self.play_tracks_from_start(tracks);
+            }
+            ui.add_space(14.0);
+        }
+        ui.label(RichText::new("Agregadas recientemente").size(19.0).color(TEXT_PRIMARY).strong());
+        ui.add_space(6.0);
+    }
+
+    fn render_collection_header(&mut self, ui: &mut egui::Ui, playlist_id: Option<i64>) {
+        let (kind_label, title) = match playlist_id {
+            Some(_) => ("PLAYLIST", self.active_playlist_name.clone()),
+            None => ("COLECCIÓN", "Biblioteca".to_string()),
+        };
+        let count = self.displayed_tracks.len();
+        let total_secs: u64 = self.displayed_tracks.iter().map(|t| t.duracion).sum();
+        let playlist = playlist_id.and_then(|id| self.playlists.iter().find(|p| p.id == id).cloned());
+        let art = playlist_id.and_then(|id| self.playlist_art(id));
+
+        let mut play_all = false;
+        let mut download = false;
+        let mut change_cover = false;
+        ui.horizontal(|ui| {
+            let side = 148.0;
+            let (rect, cover_resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+            soft_shadow(ui.painter(), rect, 12, 36, 160);
+            if playlist_id.is_some() {
+                paint_cover(ui, rect, art.as_ref(), 12, &title);
+                if cover_resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(12), Color32::from_black_alpha(120));
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Cambiar portada",
+                        FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                }
+                if cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    change_cover = true;
+                }
+            } else {
+                self.paint_library_mosaic(ui, rect);
+            }
+
+            ui.add_space(22.0);
+            ui.vertical(|ui| {
+                ui.add_space(18.0);
+                ui.label(RichText::new(kind_label).size(11.5).color(TEXT_SECONDARY).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(&title).size(38.0).color(TEXT_PRIMARY).strong())
+                        .truncate(),
+                );
+                let mut sub = format!("{count} canciones · {}", human_duration(total_secs));
+                if playlist.as_ref().map(|p| p.offline).unwrap_or(false) {
+                    sub.push_str(" · Disponible offline");
+                }
+                ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if round_fill_button(ui, Icon::Play, 50.0, ACCENT_PRIMARY, Color32::WHITE)
+                        .on_hover_text("Reproducir")
+                        .clicked()
+                    {
+                        play_all = true;
+                    }
+                    if let Some(pl) = &playlist {
+                        let downloading = self.downloading_playlists.contains(&pl.id);
+                        let label = if downloading {
+                            "Descargando…"
+                        } else if pl.offline {
+                            "Descargada · Actualizar"
+                        } else {
+                            "Descargar Offline"
+                        };
+                        if outline_button(ui, label).clicked() && !downloading {
+                            download = true;
+                        }
+                        if outline_button(ui, "Cambiar portada…").clicked() {
+                            change_cover = true;
+                        }
+                    }
+                });
+            });
+        });
+
+        if play_all {
+            let tracks = self.displayed_tracks.clone();
+            self.play_tracks_from_start(tracks);
+        }
+        if download {
+            self.download_active_playlist_offline();
+        }
+        if change_cover {
+            if let Some(id) = playlist_id {
+                self.pick_cover(CoverTarget::Playlist(id));
+            }
+        }
+    }
+
+    fn paint_library_mosaic(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let firsts: Vec<Track> = self.displayed_tracks.iter().take(4).cloned().collect();
+        let arts: Vec<Option<CoverArt>> = firsts.iter().map(|t| self.cover_for(t)).collect();
+        if arts.len() == 4 && arts.iter().all(Option::is_some) {
+            let half = rect.width() / 2.0;
+            let r = 12u8;
+            let radii = [
+                CornerRadius { nw: r, ne: 0, sw: 0, se: 0 },
+                CornerRadius { nw: 0, ne: r, sw: 0, se: 0 },
+                CornerRadius { nw: 0, ne: 0, sw: r, se: 0 },
+                CornerRadius { nw: 0, ne: 0, sw: 0, se: r },
+            ];
+            for (i, art) in arts.iter().enumerate() {
+                let Some(art) = art else { continue };
+                let q = Rect::from_min_size(
+                    rect.min + vec2((i % 2) as f32 * half, (i / 2) as f32 * half),
+                    Vec2::splat(half),
+                );
+                egui::Image::from_texture(egui::load::SizedTexture::from_handle(&art.texture))
+                    .corner_radius(radii[i])
+                    .paint_at(ui, q);
+            }
+        } else {
+            let first = arts.into_iter().next().flatten();
+            paint_cover(ui, rect, first.as_ref(), 12, "Biblioteca");
+        }
+    }
+
+    fn render_simple_header(&mut self, ui: &mut egui::Ui, title: &str, subtitle: &str, show_play: bool) {
+        let mut play = false;
+        ui.horizontal(|ui| {
+            let text_w = (ui.available_width() - 70.0).max(120.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_w);
+                ui.add(egui::Label::new(RichText::new(title).size(30.0).color(TEXT_PRIMARY).strong()).truncate());
+                ui.label(RichText::new(subtitle).size(13.0).color(TEXT_SECONDARY));
+            });
+            if show_play && !self.displayed_tracks.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if round_fill_button(ui, Icon::Play, 46.0, ACCENT_PRIMARY, Color32::WHITE)
+                        .on_hover_text("Reproducir")
+                        .clicked()
+                    {
+                        play = true;
+                    }
+                });
+            }
+        });
+        if play {
+            if self.search_is_playlist {
+                let tracks = self.displayed_tracks.clone();
+                self.play_tracks_from_start(tracks);
+            } else {
+                self.play_track_at_row(0);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Lista de canciones
+    // ------------------------------------------------------------------
+
+    fn render_track_list(&mut self, ui: &mut egui::Ui) {
+        if self.displayed_tracks.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No hay canciones en esta vista todavía").color(TEXT_SECONDARY).size(16.0));
+                ui.label(
+                    RichText::new("Busca en YouTube y guarda tus favoritas para verlas aquí.")
+                        .color(TEXT_MUTED)
+                        .size(13.0),
+                );
+            });
+            return;
+        }
+        let tracks = std::mem::take(&mut self.displayed_tracks);
+        let cur_vid = self
+            .cached_status
+            .current_track
+            .as_ref()
+            .map(|t| t.youtube_id.clone())
+            .unwrap_or_default();
+        let playing = self.cached_status.is_playing;
+        let queue_items = (self.active_view == ViewKind::Queue).then(|| self.player.queue_items());
+        let in_playlist = (self.active_view == ViewKind::Playlist)
+            .then_some(self.active_playlist_id)
+            .flatten();
+        let now_t = self.start_instant.elapsed().as_secs_f32();
+        let mut actions: Vec<RowAction> = Vec::new();
+
+        // Cabecera de columnas
+        let w = ui.available_width();
+        let (hdr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+        let p = ui.painter();
+        p.text(pos2(hdr.left() + 22.0, hdr.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(12.0), TEXT_MUTED);
+        p.text(pos2(hdr.left() + 44.0, hdr.center().y), Align2::LEFT_CENTER, "Título", FontId::proportional(12.0), TEXT_MUTED);
+        p.text(pos2(hdr.right() - 14.0, hdr.center().y), Align2::RIGHT_CENTER, "Duración", FontId::proportional(12.0), TEXT_MUTED);
+        p.hline(hdr.x_range(), hdr.bottom(), Stroke::new(1.0_f32, BORDER_SUBTLE));
+        ui.add_space(4.0);
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("track_list")
+                .auto_shrink([false, false])
+                .show_rows(ui, ROW_H, tracks.len(), |ui, range| {
+                    for i in range {
+                        let tr = &tracks[i];
+                        let source = queue_items.as_ref().and_then(|q| q.get(i).map(|qi| qi.source));
+                        self.track_row(ui, i, tr, tr.youtube_id == cur_vid, playing, now_t, source, in_playlist, &mut actions);
+                    }
+                });
+        });
+
+        self.displayed_tracks = tracks;
+        for a in actions {
+            self.apply_row_action(a);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn track_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        tr: &Track,
+        is_cur: bool,
+        playing: bool,
+        now_t: f32,
+        source: Option<QueueSource>,
+        in_playlist: Option<i64>,
+        actions: &mut Vec<RowAction>,
+    ) {
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click());
+        let hovered = ui.rect_contains_pointer(rect);
+        let painter = ui.painter().clone();
+        let row = rect.shrink2(vec2(0.0, 2.0));
+        if is_cur {
+            painter.rect_filled(row, CornerRadius::same(8), Color32::from_white_alpha(16));
+        } else if hovered {
+            painter.rect_filled(row, CornerRadius::same(8), Color32::from_white_alpha(9));
+        }
+
+        // Indice / indicador animado
+        let idx_c = pos2(row.left() + 22.0, row.center().y);
+        if is_cur {
+            paint_playing_bars(&painter, Rect::from_center_size(idx_c, vec2(14.0, 14.0)), now_t, playing, ACCENT_PRIMARY);
+        } else if hovered {
+            crate::gui::widgets::paint_icon(&painter, Rect::from_center_size(idx_c, Vec2::splat(18.0)), Icon::Play, TEXT_PRIMARY);
+        } else {
+            painter.text(idx_c, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(13.0), TEXT_MUTED);
+        }
+
+        // Miniatura
+        let thumb = Rect::from_min_size(pos2(row.left() + 44.0, row.center().y - 20.0), Vec2::splat(40.0));
+        let art = self.cover_for(tr);
+        paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
+
+        // Duracion + badge
+        let dur_right = row.right() - 14.0;
+        painter.text(
+            pos2(dur_right, row.center().y),
+            Align2::RIGHT_CENTER,
+            tr.duracion_formateada(),
+            FontId::monospace(12.0),
+            TEXT_MUTED,
+        );
+        let wide = w > 620.0;
+        let mut right_edge = dur_right - 60.0;
+        if wide {
+            let (badge_txt, badge_fg) = match source {
+                Some(QueueSource::User) => ("Cola", ACCENT_CYAN),
+                Some(QueueSource::Radio) => ("Radio", Color32::from_rgb(0xa7, 0x8b, 0xfa)),
+                _ if tr.tiene_archivo_local() => ("Offline", ACCENT_GREEN),
+                _ => ("Stream", TEXT_MUTED),
+            };
+            let badge = pill(&painter, pos2(right_edge, row.center().y), badge_txt, badge_fg, badge_fg.gamma_multiply(0.14));
+            right_edge = badge.left() - 10.0;
+        }
+
+        // Botones al pasar el raton
+        let btn_h = 26.0;
+        let btn_w = [64.0, 70.0];
+        let reserved = btn_w[0] + btn_w[1] + 12.0;
+        if hovered {
+            let r_save = Rect::from_min_size(pos2(right_edge - btn_w[1], row.center().y - btn_h / 2.0), vec2(btn_w[1], btn_h));
+            let r_queue = Rect::from_min_size(pos2(r_save.left() - 6.0 - btn_w[0], r_save.top()), vec2(btn_w[0], btn_h));
+            if overlay_button(ui, r_queue, ("q", i), "+ Cola").clicked() {
+                actions.push(RowAction::Enqueue(tr.clone()));
+            }
+            if overlay_button(ui, r_save, ("s", i), "Guardar").clicked() {
+                actions.push(RowAction::Save(tr.clone()));
+            }
+        }
+
+        // Titulo + artista
+        let tx = thumb.right() + 12.0;
+        let max_w = (right_edge - reserved - tx).max(60.0);
+        let title_col = if is_cur { ACCENT_PRIMARY } else { TEXT_PRIMARY };
+        painter.galley(pos2(tx, row.center().y - 18.0), trunc_galley(ui, &tr.titulo, 14.5, title_col, max_w), title_col);
+        painter.galley(pos2(tx, row.center().y + 3.0), trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w), TEXT_SECONDARY);
+
+        if resp.clicked() {
+            actions.push(RowAction::Play(i));
+        }
+        let has_custom = self.custom_song_covers.contains_key(&tr.youtube_id);
+        resp.context_menu(|ui| {
+            if ui.button("Reproducir").clicked() {
+                actions.push(RowAction::Play(i));
+                ui.close_menu();
+            }
+            if ui.button("Agregar a la cola").clicked() {
+                actions.push(RowAction::Enqueue(tr.clone()));
+                ui.close_menu();
+            }
+            if ui.button("Guardar en playlist…").clicked() {
+                actions.push(RowAction::Save(tr.clone()));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Cambiar portada…").clicked() {
+                actions.push(RowAction::ChangeCover(tr.clone()));
+                ui.close_menu();
+            }
+            if has_custom && ui.button("Restaurar portada").clicked() {
+                actions.push(RowAction::ResetCover(tr.clone()));
+                ui.close_menu();
+            }
+            if let (Some(_), Some(song_id)) = (in_playlist, tr.id) {
+                ui.separator();
+                if ui.button("Quitar de esta playlist").clicked() {
+                    actions.push(RowAction::RemoveFromPlaylist(song_id));
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Vista inmersiva "Ahora suena / Letras"
+    // ------------------------------------------------------------------
+
+    fn render_now_playing(
+        &mut self,
+        ui: &mut egui::Ui,
+        now_t: f32,
+        smooth_track: Option<&Track>,
+        smooth_pos: f64,
+    ) {
+        let full = ui.max_rect();
+        let cur = self.cached_status.current_track.clone();
+        let art = cur.as_ref().and_then(|t| self.cover_for(t));
+        let (tp, ts) = match &art {
+            Some(a) => (a.primary, a.secondary),
+            None => (Color32::from_rgb(0x3a, 0x22, 0x40), Color32::from_rgb(0x12, 0x10, 0x22)),
+        };
+        self.ambient[0] = lerp_color(self.ambient[0], tp, 0.06);
+        self.ambient[1] = lerp_color(self.ambient[1], ts, 0.06);
+        let [a0, a1] = self.ambient;
+
+        // Fondo ambiental
+        {
+            let p = ui.painter();
+            paint_gradient(p, full, darken(a0, 0.78), darken(a1, 0.55), darken(a1, 0.38), darken(a0, 0.28));
+            paint_vertical_gradient(
+                p,
+                Rect::from_min_max(pos2(full.left(), full.center().y), full.max),
+                Color32::TRANSPARENT,
+                Color32::from_black_alpha(120),
+            );
+        }
+
+        // Barra superior
+        let top = Rect::from_min_size(full.min + vec2(20.0, 14.0), vec2(full.width() - 40.0, 36.0));
+        let mut close = false;
+        let mut resync = false;
+        ui.scope_builder(
+            UiBuilder::new().max_rect(top).layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                if icon_button(ui, Icon::Back, 32.0, Color32::from_white_alpha(200), Color32::WHITE)
+                    .on_hover_text("Volver")
+                    .clicked()
+                {
+                    close = true;
+                }
+                ui.label(RichText::new("Ahora suena").color(Color32::from_white_alpha(200)).size(13.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if soft_button(ui, "Re-sincronizar", false, Color32::WHITE).clicked() {
+                        resync = true;
+                    }
+                    if soft_button(ui, "+0.5 s", false, Color32::WHITE).clicked() {
+                        self.lyrics_offset_sec += 0.5;
+                    }
+                    ui.label(
+                        RichText::new(format!("Desfase {:+.1} s", self.lyrics_offset_sec))
+                            .color(Color32::from_white_alpha(150))
+                            .size(12.0),
+                    );
+                    if soft_button(ui, "-0.5 s", false, Color32::WHITE).clicked() {
+                        self.lyrics_offset_sec -= 0.5;
+                    }
+                });
+            },
+        );
+        if close {
+            self.close_now_playing();
+            return;
+        }
+        if resync {
+            if let Some(tr) = self.player.current_track() {
+                let _ = self.db.clear_song_lyrics(&tr.youtube_id);
+                self.load_lyrics_for_track(&tr, true);
+            }
+        }
+
+        // Dos columnas
+        let body = Rect::from_min_max(
+            pos2(full.left() + 36.0, top.bottom() + 8.0),
+            pos2(full.right() - 36.0, full.bottom() - 20.0),
+        );
+        let gap = 40.0;
+        let left_w = ((body.width() - gap) * 0.5).max(300.0);
+        let left = Rect::from_min_size(body.min, vec2(left_w, body.height()));
+        let right = Rect::from_min_max(pos2(left.right() + gap, body.top()), body.max);
+
+        let side = 280.0_f32.min(left.width() - 20.0).min(left.height() - 190.0).max(120.0);
+        let block_h = side + 180.0;
+        let y0 = (left.center().y - block_h / 2.0).max(left.top());
+        let cover_rect = Rect::from_center_size(pos2(left.center().x, y0 + side / 2.0), Vec2::splat(side));
+        {
+            let p = ui.painter();
+            // Halo suave que "respira" detras de la portada.
+            let pulse = 0.5 + 0.5 * (now_t * 0.6).sin();
+            for k in 0..10 {
+                let r = side * (0.55 + k as f32 * 0.07) + pulse * 6.0;
+                p.circle_filled(cover_rect.center(), r, a0.gamma_multiply(0.035));
+            }
+            soft_shadow(p, cover_rect, 14, 56, 180);
+        }
+        let seed = cur.as_ref().map(|t| t.titulo.clone()).unwrap_or_else(|| "FreePlay".into());
+        paint_cover(ui, cover_rect, art.as_ref(), 14, &seed);
+
+        let ctrl_w = side.max(320.0).min(left.width());
+        let ctrl = Rect::from_min_size(
+            pos2(left.center().x - ctrl_w / 2.0, cover_rect.bottom() + 22.0),
+            vec2(ctrl_w, 170.0),
+        );
+        ui.scope_builder(
+            UiBuilder::new().max_rect(ctrl).layout(Layout::top_down(Align::Center)),
+            |ui| {
+                let (title, artist) = match &cur {
+                    Some(t) => (t.titulo.clone(), t.canal.clone()),
+                    None => ("Nada reproduciéndose".to_string(), "Elige una canción para empezar".to_string()),
+                };
+                ui.add(egui::Label::new(RichText::new(title).size(22.0).color(Color32::WHITE).strong()).truncate());
+                ui.add(egui::Label::new(RichText::new(artist).size(15.0).color(Color32::from_white_alpha(170))).truncate());
+                ui.add_space(14.0);
+                self.progress_row(ui, ctrl_w, true);
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(vec2(ctrl_w, 56.0), Layout::left_to_right(Align::Center), |ui| {
+                    let gap = 18.0;
+                    let total = 34.0 * 4.0 + 56.0 + gap * 4.0;
+                    ui.add_space(((ctrl_w - total) / 2.0).max(0.0));
+                    ui.spacing_mut().item_spacing.x = gap;
+                    self.transport_buttons(ui, 34.0, 56.0, Color32::WHITE, Color32::from_rgb(0x10, 0x10, 0x14), Color32::from_white_alpha(150));
+                });
+            },
+        );
+
+        let lyrics_time = smooth_pos + self.lyrics_offset_sec;
+        if let Some(seek_to) = self.paint_immersive_lyrics(ui, right, smooth_track, lyrics_time) {
+            self.player.seek_to_seconds((seek_to - self.lyrics_offset_sec).max(0.0));
+        }
+    }
+
+    /// Letras sincronizadas estilo Apple Music. Devuelve un instante al que
+    /// saltar si el usuario hizo clic en una linea.
+    fn paint_immersive_lyrics(
+        &self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        track: Option<&Track>,
+        t: f64,
+    ) -> Option<f64> {
+        let painter = ui.painter_at(rect);
+        let msg = |text: &str| {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(18.0),
+                Color32::from_white_alpha(150),
+            );
+        };
+        let Some(track) = track else {
+            msg("Reproduce una canción para ver la letra");
+            return None;
+        };
+        let doc = self
+            .current_lyrics
+            .as_ref()
+            .filter(|d| d.youtube_id == track.youtube_id);
+        if self.lyrics_loading || (self.current_lyrics.is_some() && doc.is_none()) {
+            msg("Buscando letra…");
+            return None;
+        }
+        let Some(doc) = doc.filter(|d| !d.lines.is_empty()) else {
+            msg("Letra no disponible para esta canción");
+            return None;
+        };
+
+        let font_size = if rect.width() < 440.0 { 22.0 } else { 28.0 };
+        let wrap_w = (rect.width() - 24.0).max(100.0);
+
+        if !doc.synced {
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("plain_lyrics")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(rect.height() * 0.15);
+                        for line in &doc.lines {
+                            ui.label(
+                                RichText::new(&line.text)
+                                    .size(font_size * 0.8)
+                                    .color(Color32::from_white_alpha(215)),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(rect.height() * 0.3);
+                    });
+            });
+            return None;
+        }
+
+        let active = find_active_line_index(doc, t);
+        let gap = font_size * 0.6;
+        let mut galleys = Vec::with_capacity(doc.lines.len());
+        let mut ys = Vec::with_capacity(doc.lines.len());
+        let mut y = 0.0;
+        for (i, line) in doc.lines.iter().enumerate() {
+            let is_active = i as isize == active;
+            let dist = (i as isize - active).unsigned_abs();
+            let base_alpha = if is_active {
+                255
+            } else {
+                match dist {
+                    1 => 110,
+                    2 => 80,
+                    _ => 58,
+                }
+            };
+            let font = FontId::proportional(font_size);
+            let text = if line.text.trim().is_empty() { "• • •" } else { line.text.as_str() };
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = wrap_w;
+            if is_active && !line.words.is_empty() {
+                for (wi, w) in line.words.iter().enumerate() {
+                    let sung = t >= w.start_sec;
+                    let col = if sung { Color32::WHITE } else { Color32::from_white_alpha(140) };
+                    let txt = if wi + 1 < line.words.len() { format!("{} ", w.text.trim()) } else { w.text.trim().to_string() };
+                    job.append(&txt, 0.0, egui::TextFormat::simple(font.clone(), col));
+                }
+            } else {
+                job.append(text, 0.0, egui::TextFormat::simple(font, Color32::from_white_alpha(base_alpha)));
+            }
+            let galley = ui.fonts(|f| f.layout_job(job));
+            ys.push(y);
+            y += galley.size().y + gap;
+            galleys.push(galley);
+        }
+
+        let target = if active >= 0 {
+            let a = active as usize;
+            ys[a] + galleys[a].size().y / 2.0
+        } else {
+            0.0
+        };
+        let anim = ui
+            .ctx()
+            .animate_value_with_time(egui::Id::new("immersive_lyrics_scroll"), target, 0.45);
+        let anchor = rect.top() + rect.height() * 0.40;
+
+        let mut seek = None;
+        for (i, galley) in galleys.into_iter().enumerate() {
+            let size = galley.size();
+            let top = anchor - anim + ys[i];
+            if top + size.y < rect.top() - 40.0 || top > rect.bottom() + 40.0 {
+                continue;
+            }
+            let mid = top + size.y / 2.0;
+            let edge = ((mid - rect.top()) / 90.0)
+                .min((rect.bottom() - mid) / 90.0)
+                .clamp(0.0, 1.0);
+            let pos = pos2(rect.left() + 12.0, top);
+            let line_rect = Rect::from_min_size(pos, size).expand(6.0);
+            let hit = line_rect.intersect(rect);
+            if hit.is_positive() {
+                let resp = ui.interact(hit, egui::Id::new(("lyric_line", i)), Sense::click());
+                if resp.hovered() {
+                    painter.rect_filled(line_rect, CornerRadius::same(8), Color32::from_white_alpha(10));
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    seek = Some(doc.lines[i].start_sec);
+                }
+            }
+            painter.add(
+                egui::epaint::TextShape::new(pos, galley, Color32::WHITE).with_opacity_factor(edge),
+            );
+        }
+        seek
+    }
+
+    // ------------------------------------------------------------------
+    // Visualizador
+    // ------------------------------------------------------------------
+
+    fn render_visualizer_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        now_t: f32,
+        smooth_track: Option<&Track>,
+        smooth_pos: f64,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Visualizador").size(30.0).color(TEXT_PRIMARY).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if outline_button(ui, &format!("Color: {}", self.viz_state.color_mode.as_str())).clicked() {
+                    self.viz_state.color_mode = self.viz_state.color_mode.cycle();
+                }
+                if outline_button(ui, &format!("Forma: {}", self.viz_state.shape_mode.as_str())).clicked() {
+                    self.viz_state.shape_mode = self.viz_state.shape_mode.cycle();
+                    self.sync_capture_engine();
+                }
+            });
+        });
+        ui.add_space(12.0);
+        let rect = ui.available_rect_before_wrap();
+        let snap = self.audio_engine.get_snapshot();
+        paint_visualizer(
+            ui,
+            rect,
+            &self.viz_state,
+            &snap,
+            now_t,
+            smooth_track,
+            self.current_lyrics.as_ref(),
+            self.lyrics_loading,
+            smooth_pos + self.lyrics_offset_sec,
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Configuracion
+    // ------------------------------------------------------------------
+
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Configuración").size(34.0).color(TEXT_PRIMARY).strong());
+                ui.label(
+                    RichText::new("Ajusta el sonido y personaliza las portadas de tu música offline.")
+                        .color(TEXT_SECONDARY)
+                        .size(13.5),
+                );
+                ui.add_space(20.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.settings_sound(ui);
+                });
+                ui.add_space(18.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.settings_covers(ui);
+                });
+                ui.add_space(28.0);
+            });
+    }
+
+    fn settings_sound(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "Sonido y ecualización",
+            "Los cambios se aplican en tiempo real al filtro lavfi de mpv.",
+        );
+        ui.add_space(16.0);
+
+        let gains = self.player.eq_gains();
+        let preset = self.player.eq_preset_name();
+        let mut new_gains = gains;
+        let mut changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Preset").color(TEXT_SECONDARY).size(12.5));
+            ui.add_space(6.0);
+            for (name, _) in EQ_PRESETS {
+                if chip(ui, name, preset == name).clicked() {
+                    self.player.apply_eq_preset(name);
+                    self.save_session();
+                }
+            }
+            if !EQ_PRESETS.iter().any(|(n, _)| *n == preset) {
+                chip(ui, "Personalizado", true);
+            }
+        });
+        ui.add_space(16.0);
+
+        // Controles de tono: Graves = 60/230 Hz, Medios = 910 Hz, Agudos = 3.6/14 kHz.
+        // Mover un control desplaza sus bandas manteniendo la forma del preset.
+        let bass = ((gains[0] + gains[1]) as f32 / 2.0).round() as i32;
+        let mid = gains[2];
+        let treble = ((gains[3] + gains[4]) as f32 / 2.0).round() as i32;
+        ui.columns(3, |cols| {
+            if let Some(v) = tone_card(&mut cols[0], "Graves", "60 – 230 Hz", bass) {
+                let d = v - bass;
+                new_gains[0] = (gains[0] + d).clamp(EQ_MIN_DB, EQ_MAX_DB);
+                new_gains[1] = (gains[1] + d).clamp(EQ_MIN_DB, EQ_MAX_DB);
+                changed = true;
+            }
+            if let Some(v) = tone_card(&mut cols[1], "Medios", "910 Hz", mid) {
+                new_gains[2] = v;
+                changed = true;
+            }
+            if let Some(v) = tone_card(&mut cols[2], "Agudos", "3.6 – 14 kHz", treble) {
+                let d = v - treble;
+                new_gains[3] = (gains[3] + d).clamp(EQ_MIN_DB, EQ_MAX_DB);
+                new_gains[4] = (gains[4] + d).clamp(EQ_MIN_DB, EQ_MAX_DB);
+                changed = true;
+            }
+        });
+
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let lbl = if self.show_eq_detail {
+                "Ocultar ecualizador detallado"
+            } else {
+                "Ecualizador detallado (5 bandas)"
+            };
+            if outline_button(ui, lbl).clicked() {
+                self.show_eq_detail = !self.show_eq_detail;
+            }
+            if outline_button(ui, "Restablecer").clicked() {
+                self.player.apply_eq_preset("Plano");
+                self.save_session();
+            }
+        });
+
+        if self.show_eq_detail {
+            ui.add_space(12.0);
+            egui::Frame::new()
+                .fill(BG_ELEVATED)
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.spacing_mut().slider_rail_height = 6.0;
+                        for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
+                            ui.allocate_ui_with_layout(vec2(72.0, 210.0), Layout::top_down(Align::Center), |ui| {
+                                ui.label(RichText::new(db_label(new_gains[i])).size(12.5).color(TEXT_PRIMARY));
+                                let mut g = new_gains[i];
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut g, EQ_MIN_DB..=EQ_MAX_DB)
+                                        .vertical()
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                );
+                                if resp.changed() {
+                                    new_gains[i] = g;
+                                    changed = true;
+                                }
+                                ui.label(RichText::new(*lbl).size(11.5).color(TEXT_MUTED));
+                            });
+                        }
+                    });
+                });
+        }
+
+        if changed {
+            let matched = EQ_PRESETS
+                .iter()
+                .find(|(_, g)| *g == new_gains)
+                .map(|(n, _)| *n)
+                .unwrap_or("Personalizado");
+            self.player.set_eq_gains(new_gains, matched);
+            self.save_session();
+        }
+    }
+
+    fn settings_covers(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "Portadas offline",
+            "Asigna una imagen de tu PC (.jpg, .png, .webp). La portada personalizada siempre tiene prioridad sobre la miniatura de YouTube.",
+        );
+        ui.add_space(14.0);
+
+        ui.label(RichText::new("Playlists").size(15.0).color(TEXT_PRIMARY).strong());
+        ui.add_space(4.0);
+        if self.playlists.is_empty() {
+            ui.label(RichText::new("Aún no tienes playlists.").color(TEXT_MUTED).size(12.5));
+        }
+        for pl in self.playlists.clone() {
+            let sub = format!(
+                "{} canciones · {}",
+                pl.total_canciones,
+                if pl.offline { "Descargada offline" } else { "Streaming" }
+            );
+            self.cover_manager_row(ui, CoverTarget::Playlist(pl.id), &pl.nombre, &sub);
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(format!("Canciones descargadas ({})", self.settings_offline_songs.len()))
+                .size(15.0)
+                .color(TEXT_PRIMARY)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        if self.settings_offline_songs.is_empty() {
+            ui.label(
+                RichText::new("Descarga una playlist offline para gestionar aquí las portadas de sus canciones.")
+                    .color(TEXT_MUTED)
+                    .size(12.5),
+            );
+        }
+        for tr in self.settings_offline_songs.clone() {
+            let title = tr.titulo.clone();
+            let sub = tr.canal.clone();
+            self.cover_manager_row(ui, CoverTarget::Song(tr), &title, &sub);
+        }
+    }
+
+    fn cover_manager_row(&mut self, ui: &mut egui::Ui, target: CoverTarget, title: &str, subtitle: &str) {
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 80.0), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let painter = ui.painter().clone();
+        if ui.rect_contains_pointer(rect) {
+            painter.rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(6));
+        }
+        let thumb = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 32.0), Vec2::splat(64.0));
+        let art = match &target {
+            CoverTarget::Song(t) => self.cover_for(t),
+            CoverTarget::Playlist(id) => self.playlist_art(*id),
+        };
+        soft_shadow(&painter, thumb, 8, 12, 110);
+        paint_cover(ui, thumb, art.as_ref(), 8, title);
+
+        let has_custom = self.has_custom_cover(&target);
+        let salt = target.file_key();
+        let r_restore = Rect::from_min_size(pos2(rect.right() - 8.0 - 96.0, rect.center().y - 15.0), vec2(96.0, 30.0));
+        let r_change = Rect::from_min_size(pos2(r_restore.left() - 8.0 - 150.0, r_restore.top()), vec2(150.0, 30.0));
+
+        let mut change_ui = ui.new_child(UiBuilder::new().max_rect(r_change).id_salt(("chg", &salt)));
+        let change = change_ui.add_sized(
+            r_change.size(),
+            egui::Button::new(RichText::new("Cambiar Portada...").size(12.5).color(TEXT_PRIMARY))
+                .fill(BG_ELEVATED)
+                .corner_radius(CornerRadius::same(15)),
+        );
+        let mut restore_ui = ui.new_child(UiBuilder::new().max_rect(r_restore).id_salt(("rst", &salt)));
+        let restore = restore_ui.add_enabled(
+            has_custom,
+            egui::Button::new(RichText::new("Restaurar").size(12.5))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(50)))
+                .corner_radius(CornerRadius::same(15))
+                .min_size(r_restore.size()),
+        );
+
+        let tx = thumb.right() + 14.0;
+        let max_w = (r_change.left() - tx - 12.0).max(60.0);
+        painter.galley(pos2(tx, rect.center().y - 20.0), trunc_galley(ui, title, 14.0, TEXT_PRIMARY, max_w), TEXT_PRIMARY);
+        let state = if has_custom { "Portada personalizada" } else { "Portada por defecto" };
+        painter.galley(
+            pos2(tx, rect.center().y + 2.0),
+            trunc_galley(ui, &format!("{subtitle} · {state}"), 12.0, TEXT_SECONDARY, max_w),
+            TEXT_SECONDARY,
+        );
+
+        if change.clicked() {
+            self.pick_cover(target);
+        } else if restore.clicked() {
+            self.reset_cover(target);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Modales y avisos
+    // ------------------------------------------------------------------
+
+    fn render_modals(&mut self, ctx: &egui::Context) {
+        if self.show_new_playlist_modal {
+            egui::Window::new("Nueva playlist")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_playlist_name)
+                            .hint_text("Nombre de la playlist")
+                            .desired_width(260.0),
+                    );
+                    resp.request_focus();
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Crear").clicked() || enter) && !self.new_playlist_name.trim().is_empty() {
+                            match self.db.create_playlist(&self.new_playlist_name) {
+                                Ok(pl) => {
+                                    self.refresh_playlists();
+                                    self.notify(&format!("Playlist '{}' creada", pl.nombre), ACCENT_GREEN);
+                                }
+                                Err(e) => self.notify(&format!("No se pudo crear: {e}"), ACCENT_RED),
+                            }
+                            self.show_new_playlist_modal = false;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            self.show_new_playlist_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if let Some(track) = self.save_modal_track.clone() {
+            let mut close = false;
+            egui::Window::new("Guardar canción")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(&track.titulo).strong());
+                    ui.separator();
+                    if ui.button("Solo en Biblioteca").clicked() {
+                        let _ = self.db.upsert_song(&track);
+                        self.notify("Guardada en Biblioteca", ACCENT_GREEN);
+                        close = true;
+                    }
+                    for pl in self.playlists.clone() {
+                        if ui.button(&pl.nombre).clicked() {
+                            let _ = self.db.add_song_to_playlist(pl.id, &track);
+                            self.refresh_playlists();
+                            self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
+                            close = true;
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.save_modal_new_pl);
+                        if ui.button("Crear y Guardar").clicked() && !self.save_modal_new_pl.trim().is_empty() {
+                            if let Ok(pl) = self.db.create_playlist(&self.save_modal_new_pl) {
+                                let _ = self.db.add_song_to_playlist(pl.id, &track);
+                                self.refresh_playlists();
+                                self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
+                            }
+                            close = true;
+                        }
+                    });
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                });
+            if close {
+                self.save_modal_track = None;
+            }
+        }
+    }
+
+    fn render_toast(&self, ctx: &egui::Context) {
+        let Some((msg, col, _)) = &self.status_banner else {
+            return;
+        };
+        egui::Area::new(egui::Id::new("status_toast"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -108.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.6)))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.0, *col);
+                            ui.label(RichText::new(msg).color(TEXT_PRIMARY).size(13.0));
+                        });
+                    });
+            });
+    }
+}
+
+// ----------------------------------------------------------------------
+// Helpers de UI
+// ----------------------------------------------------------------------
+
+fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+    let painter = ui.painter();
+    if active || resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(8), if active { BG_ELEVATED } else { BG_HOVER });
+    }
+    if active {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min + vec2(0.0, 9.0), vec2(3.0, 18.0)),
+            CornerRadius::same(2),
+            ACCENT_PRIMARY,
+        );
+    }
+    painter.text(
+        rect.left_center() + vec2(14.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.0),
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(TEXT_MUTED).size(11.0).strong());
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).size(20.0).color(TEXT_PRIMARY).strong());
+    ui.label(RichText::new(subtitle).size(12.5).color(TEXT_SECONDARY));
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(egui::Margin::same(22))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+}
+
+fn outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(TEXT_PRIMARY).size(13.0))
+            .fill(Color32::from_white_alpha(8))
+            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(55)))
+            .corner_radius(CornerRadius::same(17))
+            .min_size(vec2(0.0, 34.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .size(12.5)
+                .color(if active { Color32::BLACK } else { TEXT_PRIMARY }),
+        )
+        .fill(if active { Color32::WHITE } else { Color32::from_white_alpha(14) })
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(15))
+        .min_size(vec2(0.0, 30.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Boton pequeno superpuesto que no altera el cursor de layout del padre.
+fn overlay_button(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash, text: &str) -> egui::Response {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(salt));
+    child.add_sized(
+        rect.size(),
+        egui::Button::new(RichText::new(text).size(12.0).color(TEXT_PRIMARY))
+            .fill(Color32::from_white_alpha(18))
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(13)),
+    )
+}
+
+fn tone_card(ui: &mut egui::Ui, title: &str, range: &str, value: i32) -> Option<i32> {
+    let mut out = None;
+    egui::Frame::new()
+        .fill(BG_ELEVATED)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).size(15.0).color(TEXT_PRIMARY).strong());
+                    ui.label(RichText::new(range).size(11.5).color(TEXT_MUTED));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(db_label(value))
+                            .size(24.0)
+                            .color(if value == 0 { TEXT_SECONDARY } else { ACCENT_PRIMARY })
+                            .strong(),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            let mut v = value;
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.spacing_mut().slider_rail_height = 6.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            let resp = ui.add(
+                egui::Slider::new(&mut v, EQ_MIN_DB..=EQ_MAX_DB)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if resp.changed() {
+                out = Some(v);
+            }
+            if resp.double_clicked() {
+                out = Some(0);
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{EQ_MIN_DB} dB")).size(10.5).color(TEXT_MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("+{EQ_MAX_DB} dB")).size(10.5).color(TEXT_MUTED));
+                });
+            });
+        });
+    out
+}
+
+fn db_label(v: i32) -> String {
+    if v == 0 {
+        "0 dB".to_string()
+    } else {
+        format!("{v:+} dB")
+    }
+}
+
+fn human_duration(total_secs: u64) -> String {
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    if h > 0 {
+        format!("{h} h {m} min")
+    } else {
+        format!("{m} min")
+    }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    let v = &mut style.visuals;
+    v.dark_mode = true;
+    v.panel_fill = BG_BASE;
+    v.window_fill = BG_CARD;
+    v.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.extreme_bg_color = BG_ELEVATED;
+    v.faint_bg_color = BG_CARD;
+    v.selection.bg_fill = ACCENT_PRIMARY;
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.hyperlink_color = ACCENT_CYAN;
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+        &mut v.widgets.noninteractive,
+    ] {
+        w.corner_radius = CornerRadius::same(8);
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    v.widgets.inactive.bg_fill = BG_ELEVATED;
+    v.widgets.inactive.weak_bg_fill = BG_ELEVATED;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x30, 0x30, 0x3a);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x30, 0x30, 0x3a);
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    v.widgets.active.bg_fill = ACCENT_PRIMARY;
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x3a, 0x3a, 0x46);
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    style.spacing.item_spacing = vec2(8.0, 6.0);
+    style.spacing.button_padding = vec2(12.0, 5.0);
+    style.spacing.slider_rail_height = 5.0;
+    ctx.set_style(style);
+}
+
+impl eframe::App for FreePlayGui {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events();
+        self.covers.poll(ctx);
+        ctx.request_repaint_after(Duration::from_millis(16)); // ~60 FPS
+
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.toggle_pause_or_resume();
+        }
+
+        let now_t = self.start_instant.elapsed().as_secs_f32();
+        let (smooth_track, smooth_pos, _, _) = self.player.get_smooth_playback_state();
+
+        self.render_player_bar(ctx);
+        self.render_sidebar(ctx);
+        self.render_central(ctx, now_t, smooth_track.as_ref(), smooth_pos);
+        self.render_modals(ctx);
+        self.render_toast(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
+        self.audio_engine.stop();
+        self.player.shutdown();
+    }
+}
+
+pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 800.0])
+            .with_min_inner_size([960.0, 600.0])
+            .with_title("FreePlay Desktop"),
+        ..Default::default()
+    };
+
+    let app = FreePlayGui::new(rt, initial_query)?;
+    eframe::run_native(
+        "FreePlay Desktop",
+        options,
+        Box::new(|cc| {
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Error en GUI eframe: {e}"))
+}
