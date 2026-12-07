@@ -27,7 +27,7 @@ use crate::core::youtube::{ResolvedStream, YouTubeService};
 use crate::gui::covers::{CoverArt, CoverCache};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
 use crate::gui::widgets::{
-    darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_playing_bars,
+    darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon, paint_playing_bars,
     paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button, soft_shadow,
     thin_slider, trunc_galley, Icon,
 };
@@ -93,6 +93,15 @@ enum RowAction {
     RemoveFromPlaylist(i64),
 }
 
+enum PlaylistAction {
+    Play(i64),
+    ChangeCover(i64),
+    ResetCover(i64),
+    TogglePin(i64, bool),
+    Rename(i64, String),
+    Delete(Playlist),
+}
+
 enum GuiEvent {
     TrackFinished,
     SearchDone {
@@ -156,6 +165,8 @@ struct FreePlayGui {
 
     show_new_playlist_modal: bool,
     new_playlist_name: String,
+    rename_playlist_modal: Option<(i64, String)>,
+    delete_playlist_modal: Option<Playlist>,
     save_modal_track: Option<Track>,
     save_modal_new_pl: String,
 
@@ -232,6 +243,8 @@ impl FreePlayGui {
             view_before_immersive: ViewKind::Explore,
             show_new_playlist_modal: false,
             new_playlist_name: String::new(),
+            rename_playlist_modal: None,
+            delete_playlist_modal: None,
             save_modal_track: None,
             save_modal_new_pl: String::new(),
             playlists: Vec::new(),
@@ -1094,6 +1107,79 @@ impl FreePlayGui {
         }
     }
 
+    fn show_playlist_context_menu(
+        &self,
+        resp: &egui::Response,
+        pl: &Playlist,
+        actions: &mut Vec<PlaylistAction>,
+    ) {
+        let has_custom = self.has_custom_cover(&CoverTarget::Playlist(pl.id));
+        resp.context_menu(|ui| {
+            if ui.button("Reproducir").clicked() {
+                actions.push(PlaylistAction::Play(pl.id));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Cambiar portada…").clicked() {
+                actions.push(PlaylistAction::ChangeCover(pl.id));
+                ui.close_menu();
+            }
+            if has_custom && ui.button("Restaurar portada").clicked() {
+                actions.push(PlaylistAction::ResetCover(pl.id));
+                ui.close_menu();
+            }
+            ui.separator();
+            let pin_label = if pl.pinned { "Desfijar" } else { "Fijar" };
+            if ui.button(pin_label).clicked() {
+                actions.push(PlaylistAction::TogglePin(pl.id, !pl.pinned));
+                ui.close_menu();
+            }
+            if ui.button("Editar nombre…").clicked() {
+                actions.push(PlaylistAction::Rename(pl.id, pl.nombre.clone()));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .button(RichText::new("Eliminar playlist…").color(ACCENT_RED))
+                .clicked()
+            {
+                actions.push(PlaylistAction::Delete(pl.clone()));
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn apply_playlist_actions(&mut self, actions: Vec<PlaylistAction>) {
+        for action in actions {
+            match action {
+                PlaylistAction::Play(id) => {
+                    let tracks = self.db.get_playlist_songs(id, "").unwrap_or_default();
+                    self.play_tracks_from_start(tracks);
+                }
+                PlaylistAction::ChangeCover(id) => self.pick_cover(CoverTarget::Playlist(id)),
+                PlaylistAction::ResetCover(id) => self.reset_cover(CoverTarget::Playlist(id)),
+                PlaylistAction::TogglePin(id, pinned) => {
+                    match self.db.set_playlist_pinned(id, pinned) {
+                        Ok(()) => {
+                            self.refresh_playlists();
+                            self.notify(
+                                if pinned { "Playlist fijada" } else { "Playlist desfijada" },
+                                ACCENT_CYAN,
+                            );
+                        }
+                        Err(e) => self.notify(&format!("No se pudo fijar: {e}"), ACCENT_RED),
+                    }
+                }
+                PlaylistAction::Rename(id, name) => {
+                    self.rename_playlist_modal = Some((id, name));
+                }
+                PlaylistAction::Delete(pl) => {
+                    self.delete_playlist_modal = Some(pl);
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // Barra lateral
     // ------------------------------------------------------------------
@@ -1163,6 +1249,8 @@ impl FreePlayGui {
                         });
                         ui.add_space(4.0);
 
+                        let mut pl_actions = Vec::new();
+                        let mut open_pl = None;
                         egui::ScrollArea::vertical()
                             .id_salt("sidebar_playlists")
                             .auto_shrink([false, false])
@@ -1176,17 +1264,26 @@ impl FreePlayGui {
                                     );
                                 }
                                 for pl in self.playlists.clone() {
-                                    if self.sidebar_playlist_row(ui, &pl) {
-                                        self.load_playlist(&pl, "");
+                                    if self.sidebar_playlist_row(ui, &pl, &mut pl_actions) {
+                                        open_pl = Some(pl);
                                     }
                                 }
                             });
+                        self.apply_playlist_actions(pl_actions);
+                        if let Some(pl) = open_pl {
+                            self.load_playlist(&pl, "");
+                        }
                     });
                 });
             });
     }
 
-    fn sidebar_playlist_row(&mut self, ui: &mut egui::Ui, pl: &Playlist) -> bool {
+    fn sidebar_playlist_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pl: &Playlist,
+        actions: &mut Vec<PlaylistAction>,
+    ) -> bool {
         let active =
             self.active_view == ViewKind::Playlist && self.active_playlist_id == Some(pl.id);
         let w = ui.available_width();
@@ -1203,9 +1300,13 @@ impl FreePlayGui {
         paint_cover(ui, cover, art.as_ref(), 6, &pl.nombre);
 
         let tx = cover.right() + 10.0;
-        let max_w = rect.right() - tx - 6.0;
+        let max_w = rect.right() - tx - if pl.pinned { 22.0 } else { 6.0 };
         let name_col = if active { ACCENT_PRIMARY } else { TEXT_PRIMARY };
         painter.galley(pos2(tx, rect.top() + 8.0), trunc_galley(ui, &pl.nombre, 13.5, name_col, max_w), name_col);
+        if pl.pinned {
+            let pin_rect = Rect::from_center_size(pos2(rect.right() - 12.0, rect.top() + 16.0), Vec2::splat(12.0));
+            paint_icon(&painter, pin_rect, Icon::Pin, ACCENT_PRIMARY);
+        }
         let sub = if self.downloading_playlists.contains(&pl.id) {
             "Descargando…".to_string()
         } else {
@@ -1216,6 +1317,7 @@ impl FreePlayGui {
             )
         };
         painter.galley(pos2(tx, rect.top() + 28.0), trunc_galley(ui, &sub, 11.5, TEXT_MUTED, max_w), TEXT_MUTED);
+        self.show_playlist_context_menu(&resp, pl, actions);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
@@ -1641,6 +1743,7 @@ impl FreePlayGui {
             ui.add_space(8.0);
             let mut open: Option<Playlist> = None;
             let mut play: Option<i64> = None;
+            let mut pl_actions = Vec::new();
             egui::ScrollArea::horizontal()
                 .id_salt("explore_playlists")
                 .auto_shrink([false, true])
@@ -1660,6 +1763,11 @@ impl FreePlayGui {
                             soft_shadow(ui.painter(), cover, 10, 20, 120);
                             let art = self.playlist_art(pl.id);
                             paint_cover(ui, cover, art.as_ref(), 10, &pl.nombre);
+                            if pl.pinned {
+                                let badge = Rect::from_center_size(cover.right_top() + vec2(-14.0, 14.0), Vec2::splat(22.0));
+                                ui.painter().circle_filled(badge.center(), 11.0, Color32::from_black_alpha(170));
+                                paint_icon(ui.painter(), badge.shrink(4.0), Icon::Pin, ACCENT_PRIMARY);
+                            }
                             let painter = ui.painter();
                             painter.galley(
                                 pos2(cover.left(), cover.bottom() + 9.0),
@@ -1679,6 +1787,7 @@ impl FreePlayGui {
                                 );
                                 play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE).clicked();
                             }
+                            self.show_playlist_context_menu(&resp, &pl, &mut pl_actions);
                             if play_hit {
                                 play = Some(pl.id);
                             } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1687,6 +1796,7 @@ impl FreePlayGui {
                         }
                     });
                 });
+            self.apply_playlist_actions(pl_actions);
             if let Some(pl) = open {
                 self.load_playlist(&pl, "");
                 return;
@@ -1714,6 +1824,7 @@ impl FreePlayGui {
         let mut play_all = false;
         let mut download = false;
         let mut change_cover = false;
+        let mut pl_actions = Vec::new();
         ui.horizontal(|ui| {
             let side = 148.0;
             let (rect, cover_resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
@@ -1729,6 +1840,9 @@ impl FreePlayGui {
                         FontId::proportional(13.0),
                         Color32::WHITE,
                     );
+                }
+                if let Some(pl) = &playlist {
+                    self.show_playlist_context_menu(&cover_resp, pl, &mut pl_actions);
                 }
                 if cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     change_cover = true;
@@ -1791,6 +1905,7 @@ impl FreePlayGui {
                 self.pick_cover(CoverTarget::Playlist(id));
             }
         }
+        self.apply_playlist_actions(pl_actions);
     }
 
     fn paint_library_mosaic(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -2621,6 +2736,89 @@ impl FreePlayGui {
                         }
                     });
                 });
+        }
+
+        if let Some((pl_id, mut draft)) = self.rename_playlist_modal.take() {
+            let mut keep = true;
+            egui::Window::new("Editar playlist")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut draft)
+                            .hint_text("Nombre de la playlist")
+                            .desired_width(260.0),
+                    );
+                    resp.request_focus();
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Guardar").clicked() || enter) && !draft.trim().is_empty() {
+                            match self.db.rename_playlist(pl_id, &draft) {
+                                Ok(new_name) => {
+                                    if self.active_playlist_id == Some(pl_id) {
+                                        self.active_playlist_name = new_name.clone();
+                                    }
+                                    self.refresh_playlists();
+                                    self.notify(&format!("Playlist renombrada a '{new_name}'"), ACCENT_GREEN);
+                                }
+                                Err(e) => self.notify(&format!("No se pudo renombrar: {e}"), ACCENT_RED),
+                            }
+                            keep = false;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                self.rename_playlist_modal = Some((pl_id, draft));
+            }
+        }
+
+        if let Some(pl) = self.delete_playlist_modal.take() {
+            let mut keep = true;
+            egui::Window::new("Eliminar playlist")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(format!("¿Eliminar la playlist «{}»?", pl.nombre)).strong());
+                    ui.label(
+                        RichText::new("Las canciones seguirán disponibles en tu Biblioteca.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Eliminar").color(ACCENT_RED)).clicked() {
+                            self.forget_custom_cover(&CoverTarget::Playlist(pl.id));
+                            match self.db.delete_playlist(pl.id) {
+                                Ok(()) => {
+                                    if self.active_view == ViewKind::Playlist
+                                        && self.active_playlist_id == Some(pl.id)
+                                    {
+                                        self.active_playlist_id = None;
+                                        self.active_playlist_name.clear();
+                                        self.active_view = ViewKind::Explore;
+                                        self.displayed_tracks.clear();
+                                    }
+                                    self.refresh_playlists();
+                                    self.notify(&format!("Playlist '{}' eliminada", pl.nombre), ACCENT_CYAN);
+                                }
+                                Err(e) => self.notify(&format!("No se pudo eliminar: {e}"), ACCENT_RED),
+                            }
+                            keep = false;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                self.delete_playlist_modal = Some(pl);
+            }
         }
 
         if let Some(track) = self.save_modal_track.clone() {

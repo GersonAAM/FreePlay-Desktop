@@ -24,6 +24,7 @@ pub enum Icon {
     Volume,
     Mute,
     Back,
+    Pin,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -140,6 +141,25 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let d = s * 0.20;
             painter.line_segment([pos2(c.x + d * 0.5, c.y - d), pos2(c.x - d * 0.5, c.y)], stroke);
             painter.line_segment([pos2(c.x - d * 0.5, c.y), pos2(c.x + d * 0.5, c.y + d)], stroke);
+        }
+        Icon::Pin => {
+            let top_y = c.y - s * 0.28;
+            let mid_y = c.y + s * 0.06;
+            let tip_y = c.y + s * 0.34;
+            let hw_top = s * 0.16;
+            let hw_mid = s * 0.24;
+            painter.line_segment([pos2(c.x - hw_top, top_y), pos2(c.x + hw_top, top_y)], stroke);
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(c.x - hw_top * 0.72, top_y),
+                    pos2(c.x + hw_top * 0.72, top_y),
+                    pos2(c.x + hw_mid, mid_y),
+                    pos2(c.x - hw_mid, mid_y),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([pos2(c.x, mid_y), pos2(c.x, tip_y)], stroke);
         }
     }
 }

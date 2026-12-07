@@ -70,6 +70,8 @@ pub struct Playlist {
     pub total_canciones: usize,
     pub offline: bool,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
     pub cover_path: Option<String>,
 }
 
@@ -252,6 +254,7 @@ impl MusicDatabase {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nombre TEXT NOT NULL UNIQUE,
                 offline INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
                 creada_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -303,6 +306,9 @@ impl MusicDatabase {
         }
         if !pl_cols.contains("cover_path") {
             Self::add_column_if_missing(&conn, "playlists", "cover_path TEXT DEFAULT NULL")?;
+        }
+        if !pl_cols.contains("pinned") {
+            Self::add_column_if_missing(&conn, "playlists", "pinned INTEGER NOT NULL DEFAULT 0")?;
         }
         Ok(())
     }
@@ -574,7 +580,7 @@ impl MusicDatabase {
         conn.execute("INSERT INTO playlists (nombre) VALUES (?1);", params![clean])?;
         let id = conn.last_insert_rowid();
         let pl = conn.query_row(
-            "SELECT id, nombre, offline, creada_en, cover_path FROM playlists WHERE id = ?1;",
+            "SELECT id, nombre, offline, pinned, creada_en, cover_path FROM playlists WHERE id = ?1;",
             params![id],
             |r| {
                 Ok(Playlist {
@@ -583,6 +589,7 @@ impl MusicDatabase {
                     creada_en: r.get("creada_en")?,
                     total_canciones: 0,
                     offline: r.get::<_, i64>("offline")? != 0,
+                    pinned: r.get::<_, i64>("pinned")? != 0,
                     cover_path: r.get("cover_path")?,
                 })
             },
@@ -595,7 +602,7 @@ impl MusicDatabase {
         let pl = conn
             .query_row(
                 r#"
-                SELECT p.id, p.nombre, p.offline, p.creada_en, p.cover_path,
+                SELECT p.id, p.nombre, p.offline, p.pinned, p.creada_en, p.cover_path,
                        COUNT(pc.cancion_id) AS total_canciones
                 FROM playlists p
                 LEFT JOIN playlist_canciones pc ON pc.playlist_id = p.id
@@ -611,6 +618,7 @@ impl MusicDatabase {
                         creada_en: r.get("creada_en")?,
                         total_canciones: count.max(0) as usize,
                         offline: r.get::<_, i64>("offline")? != 0,
+                        pinned: r.get::<_, i64>("pinned")? != 0,
                         cover_path: r.get("cover_path")?,
                     })
                 },
@@ -628,6 +636,28 @@ impl MusicDatabase {
         Ok(())
     }
 
+    pub fn set_playlist_pinned(&self, playlist_id: i64, pinned: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE playlists SET pinned = ?1 WHERE id = ?2;",
+            params![if pinned { 1 } else { 0 }, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_playlist(&self, playlist_id: i64, new_name: &str) -> Result<String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            bail!("El nombre de la playlist no puede estar vacio");
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE playlists SET nombre = ?1 WHERE id = ?2;",
+            params![trimmed, playlist_id],
+        )?;
+        Ok(trimmed.to_string())
+    }
+
     pub fn delete_playlist(&self, playlist_id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute("DELETE FROM playlists WHERE id = ?1;", params![playlist_id])?;
@@ -638,12 +668,12 @@ impl MusicDatabase {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             r#"
-            SELECT p.id, p.nombre, p.offline, p.creada_en, p.cover_path,
+            SELECT p.id, p.nombre, p.offline, p.pinned, p.creada_en, p.cover_path,
                    COUNT(pc.cancion_id) AS total_canciones
             FROM playlists p
             LEFT JOIN playlist_canciones pc ON pc.playlist_id = p.id
             GROUP BY p.id
-            ORDER BY p.nombre COLLATE NOCASE ASC;
+            ORDER BY p.pinned DESC, p.nombre COLLATE NOCASE ASC;
             "#,
         )?;
         let rows = stmt.query_map([], |r| {
@@ -654,6 +684,7 @@ impl MusicDatabase {
                 creada_en: r.get("creada_en")?,
                 total_canciones: count.max(0) as usize,
                 offline: r.get::<_, i64>("offline")? != 0,
+                pinned: r.get::<_, i64>("pinned")? != 0,
                 cover_path: r.get("cover_path")?,
             })
         })?;
@@ -853,6 +884,21 @@ mod tests {
         assert_eq!(covers.get("abc12345678").map(String::as_str), Some("/tmp/cover.jpg"));
         let pl2 = db.get_playlist(pl.id).unwrap().unwrap();
         assert_eq!(pl2.cover_path.as_deref(), Some("/tmp/pl.jpg"));
+        assert!(!pl2.pinned);
+
+        // Renombrar, fijar y ordenar playlists
+        let pl_b = db.create_playlist("Zeta").unwrap();
+        assert_eq!(db.rename_playlist(pl.id, "  Mis Favoritas  ").unwrap(), "Mis Favoritas");
+        assert!(db.rename_playlist(pl.id, "   ").is_err());
+        db.set_playlist_pinned(pl_b.id, true).unwrap();
+        let listed = db.list_playlists().unwrap();
+        assert_eq!(listed[0].id, pl_b.id);
+        assert!(listed[0].pinned);
+        assert_eq!(listed[1].nombre, "Mis Favoritas");
+
+        db.delete_playlist(pl_b.id).unwrap();
+        assert!(db.get_playlist(pl_b.id).unwrap().is_none());
+
         drop(db);
         // Reabrir no debe fallar: la migracion es idempotente.
         let db = MusicDatabase::new(tmp.clone()).unwrap();
