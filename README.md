@@ -4,18 +4,9 @@ Cliente de escritorio nativo, ligero y multiplataforma (Linux y Windows) para es
 
 La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. No hace falta iniciar sesión ni tener API keys de Google.
 
-## Capturas de pantalla
-
-| Vista | Descripción |
-| --- | --- |
-| ![Vista Principal y Biblioteca](assets/screenshots/main-view.png) | **Vista principal y biblioteca:** inicio con tus playlists, biblioteca, cola de reproducción y barra inferior con portada, controles y progreso. |
-| ![Modo Inmersivo y Letras Sincronizadas](assets/screenshots/lyrics-view.png) | **Modo inmersivo y letras sincronizadas:** dos columnas con la portada en grande sobre un degradado ambiental tomado de sus colores, y letras en estilo karaoke a la derecha. |
-| ![Visualizador de Audio en Tiempo Real](assets/screenshots/visualizer.png) | **Visualizador de audio en tiempo real:** espectro FFT en barras simétricas y círculo de onda 1:1. |
-| ![Configuración de Audio y Portadas](assets/screenshots/settings.png) | **Configuración de audio y portadas:** controles de graves, medios y agudos, presets, ecualizador de 5 bandas y gestión de carátulas offline. |
-
-> Las imágenes van en `assets/screenshots/` con los nombres indicados arriba.
-
 ## Características principales
+
+- **Vista principal e inmersiva:** inicio con tus playlists, biblioteca, cola de reproducción y barra inferior con portada, controles y progreso; además de un modo inmersivo en dos columnas con la portada en grande sobre un degradado ambiental tomado de sus colores y letras en estilo karaoke a la derecha.
 
 - **Sin cuentas ni claves:** búsqueda y reproducción mediante `yt-dlp`, sin inicio de sesión ni API keys de Google.
 - **Búsqueda flexible:** busca en YouTube, filtra tu biblioteca local o pega enlaces directos de videos y playlists (`youtube.com`, `youtu.be`, `music.youtube.com`).
