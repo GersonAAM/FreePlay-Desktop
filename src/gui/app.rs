@@ -33,20 +33,27 @@ use crate::gui::widgets::{
 };
 
 // Paleta oscura inspirada en Apple Music / Spotify
-const BG_BASE: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x11);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(0x08, 0x08, 0x0a);
-const BG_BAR: Color32 = Color32::from_rgb(0x15, 0x15, 0x19);
-const BG_CARD: Color32 = Color32::from_rgb(0x18, 0x18, 0x1d);
-const BG_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x23, 0x2a);
-const BG_HOVER: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x26);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x22, 0x22, 0x2a);
-const ACCENT_PRIMARY: Color32 = Color32::from_rgb(0xfa, 0x2d, 0x48); // Rosa Apple Music
-const ACCENT_CYAN: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
-const ACCENT_GREEN: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54); // Verde Spotify
-const ACCENT_RED: Color32 = Color32::from_rgb(0xf4, 0x3f, 0x5e);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x71, 0x71, 0x7a);
+// Paleta: crema #F9F5EB, coral #EA5455, naranja #F07B3F, pizarra #2D4059, marino #002B5B
+const PAL_CREAM: Color32 = Color32::from_rgb(0xf9, 0xf5, 0xeb);
+const PAL_CORAL: Color32 = Color32::from_rgb(0xea, 0x54, 0x55);
+const PAL_ORANGE: Color32 = Color32::from_rgb(0xf0, 0x7b, 0x3f);
+const PAL_SLATE: Color32 = Color32::from_rgb(0x2d, 0x40, 0x59);
+const PAL_NAVY: Color32 = Color32::from_rgb(0x00, 0x2b, 0x5b);
+
+const BG_BASE: Color32 = Color32::from_rgb(0x0b, 0x17, 0x2a);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(0x07, 0x12, 0x24);
+const BG_BAR: Color32 = Color32::from_rgb(0x14, 0x22, 0x38);
+const BG_CARD: Color32 = Color32::from_rgb(0x16, 0x26, 0x3e);
+const BG_ELEVATED: Color32 = Color32::from_rgb(0x22, 0x33, 0x4d);
+const BG_HOVER: Color32 = Color32::from_rgb(0x1c, 0x2d, 0x47);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x36, 0x52);
+const ACCENT_PRIMARY: Color32 = PAL_CORAL;
+const ACCENT_CYAN: Color32 = PAL_ORANGE;
+const ACCENT_GREEN: Color32 = Color32::from_rgb(0x5f, 0xc9, 0x8a);
+const ACCENT_RED: Color32 = PAL_CORAL;
+const TEXT_PRIMARY: Color32 = PAL_CREAM;
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbd, 0xc4);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x7d, 0x88, 0x98);
 
 const ROW_H: f32 = 58.0;
 
@@ -154,6 +161,7 @@ struct FreePlayGui {
     audio_engine: AudioCaptureEngine,
     viz_state: GuiVisualizerState,
     covers: CoverCache,
+    logo: Option<egui::TextureHandle>,
 
     tx: mpsc::UnboundedSender<GuiEvent>,
     rx: mpsc::UnboundedReceiver<GuiEvent>,
@@ -235,6 +243,7 @@ impl FreePlayGui {
             audio_engine,
             viz_state: GuiVisualizerState::default(),
             covers,
+            logo: None,
             tx,
             rx,
             search_mode: SearchMode::Youtube,
@@ -273,7 +282,7 @@ impl FreePlayGui {
             cached_status,
             seek_drag: None,
             header_tint: darken(ACCENT_PRIMARY, 0.35),
-            ambient: [Color32::from_rgb(0x3a, 0x22, 0x40), Color32::from_rgb(0x12, 0x10, 0x22)],
+            ambient: [PAL_SLATE, PAL_NAVY],
             show_eq_detail: false,
             cover_dialog_open: false,
             settings_offline_songs: Vec::new(),
@@ -1194,11 +1203,22 @@ impl FreePlayGui {
                     .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
+                paint_vertical_gradient(
+                    ui.painter(),
+                    ui.max_rect().expand2(vec2(12.0, 16.0)),
+                    PAL_NAVY,
+                    BG_SIDEBAR,
+                );
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(8), ACCENT_PRIMARY);
-                    crate::gui::widgets::paint_icon(ui.painter(), r.shrink(7.0), Icon::Play, Color32::WHITE);
+                    if let Some(logo) = &self.logo {
+                        egui::Image::from_texture(egui::load::SizedTexture::from_handle(logo))
+                            .paint_at(ui, r);
+                    } else {
+                        ui.painter().rect_filled(r, CornerRadius::same(8), ACCENT_PRIMARY);
+                        crate::gui::widgets::paint_icon(ui.painter(), r.shrink(7.0), Icon::Play, Color32::WHITE);
+                    }
                     ui.add_space(4.0);
                     ui.label(RichText::new("FreePlay").color(TEXT_PRIMARY).size(20.0).strong());
                 });
@@ -1335,6 +1355,14 @@ impl FreePlayGui {
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
+                paint_gradient(
+                    ui.painter(),
+                    ui.max_rect().expand2(vec2(16.0, 10.0)),
+                    PAL_SLATE,
+                    PAL_NAVY,
+                    darken(PAL_SLATE, 0.7),
+                    darken(PAL_NAVY, 0.7),
+                );
                 let full = ui.max_rect();
                 let left_w = (full.width() * 0.27).clamp(190.0, 330.0);
                 let right_w = (full.width() * 0.32).clamp(240.0, 440.0);
@@ -1504,7 +1532,7 @@ impl FreePlayGui {
             );
             let bar_w = (width - 2.0 * time_w - 16.0).max(60.0);
             let track_col = Color32::from_white_alpha(if immersive { 55 } else { 40 });
-            let fill = if immersive { Color32::WHITE } else { Color32::from_rgb(0xe8, 0xe8, 0xec) };
+            let fill = if immersive { Color32::WHITE } else { PAL_CREAM };
             let (resp, picked) = thin_slider(ui, bar_w, ratio, fill, track_col);
             if has_dur {
                 if let Some(v) = picked {
@@ -1543,7 +1571,7 @@ impl FreePlayGui {
             ui,
             if compact { 72.0 } else { 96.0 },
             if muted { 0.0 } else { vol },
-            Color32::from_rgb(0xe8, 0xe8, 0xec),
+            PAL_CREAM,
             Color32::from_white_alpha(40),
         );
         vresp.on_hover_text(format!("Volumen {}%", self.cached_status.volume));
@@ -1592,10 +1620,10 @@ impl FreePlayGui {
         };
         match (self.active_view, art) {
             (_, Some(a)) => darken(a.primary, 0.55),
-            (ViewKind::Explore, None) => darken(Color32::from_rgb(0x7c, 0x3a, 0xed), 0.42),
+            (ViewKind::Explore, None) => darken(PAL_CORAL, 0.55),
             (ViewKind::Library, None) => darken(ACCENT_PRIMARY, 0.40),
             (ViewKind::Playlist, None) => darken(seed_color(&self.active_playlist_name), 0.55),
-            _ => Color32::from_rgb(0x1b, 0x1b, 0x22),
+            _ => PAL_SLATE,
         }
     }
 
@@ -1624,10 +1652,17 @@ impl FreePlayGui {
                 self.header_tint = lerp_color(self.header_tint, target, 0.10);
                 let panel = ui.max_rect().expand2(vec2(26.0, 18.0));
                 let grad_h = 380.0_f32.min(panel.height());
-                paint_vertical_gradient(
+                let tint_r = if self.active_view == ViewKind::Explore {
+                    lerp_color(self.header_tint, darken(PAL_ORANGE, 0.45), 0.8)
+                } else {
+                    lerp_color(self.header_tint, PAL_NAVY, 0.45)
+                };
+                paint_gradient(
                     ui.painter(),
                     Rect::from_min_size(panel.min, vec2(panel.width(), grad_h)),
                     self.header_tint,
+                    tint_r,
+                    BG_BASE,
                     BG_BASE,
                 );
 
@@ -1720,7 +1755,7 @@ impl FreePlayGui {
                 });
 
             let search = egui::Button::new(RichText::new("Buscar").color(Color32::WHITE).size(13.0).strong())
-                .fill(ACCENT_PRIMARY)
+                .fill(lerp_color(PAL_CORAL, PAL_ORANGE, 0.35))
                 .corner_radius(CornerRadius::same(18))
                 .min_size(vec2(84.0, 34.0));
             if ui.add(search).clicked() || enter {
@@ -2081,7 +2116,7 @@ impl FreePlayGui {
         if wide {
             let (badge_txt, badge_fg) = match source {
                 Some(QueueSource::User) => ("Cola", ACCENT_CYAN),
-                Some(QueueSource::Radio) => ("Radio", Color32::from_rgb(0xa7, 0x8b, 0xfa)),
+                Some(QueueSource::Radio) => ("Radio", PAL_SLATE.gamma_multiply(1.8)),
                 _ if tr.tiene_archivo_local() => ("Offline", ACCENT_GREEN),
                 _ => ("Stream", TEXT_MUTED),
             };
@@ -2163,7 +2198,7 @@ impl FreePlayGui {
         let art = cur.as_ref().and_then(|t| self.cover_for(t));
         let (tp, ts) = match &art {
             Some(a) => (a.primary, a.secondary),
-            None => (Color32::from_rgb(0x3a, 0x22, 0x40), Color32::from_rgb(0x12, 0x10, 0x22)),
+            None => (PAL_SLATE, PAL_NAVY),
         };
         self.ambient[0] = lerp_color(self.ambient[0], tp, 0.06);
         self.ambient[1] = lerp_color(self.ambient[1], ts, 0.06);
@@ -3072,12 +3107,12 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x30, 0x30, 0x3a);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x30, 0x30, 0x3a);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x2d, 0x40, 0x59);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2d, 0x40, 0x59);
     v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.active.bg_fill = ACCENT_PRIMARY;
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x3a, 0x3a, 0x46);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x37, 0x4c, 0x69);
     v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     style.spacing.item_spacing = vec2(8.0, 6.0);
     style.spacing.button_padding = vec2(12.0, 5.0);
@@ -3112,21 +3147,43 @@ impl eframe::App for FreePlayGui {
     }
 }
 
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
+
+fn decode_logo() -> Option<image::RgbaImage> {
+    image::load_from_memory(LOGO_PNG).ok().map(|img| img.to_rgba8())
+}
+
 pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<()> {
+    let logo = decode_logo();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_title("FreePlay Desktop")
+        .with_app_id("freeplay-desktop");
+    if let Some(img) = &logo {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: img.as_raw().clone(),
+            width: img.width(),
+            height: img.height(),
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 800.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_title("FreePlay Desktop"),
+        viewport,
         ..Default::default()
     };
 
-    let app = FreePlayGui::new(rt, initial_query)?;
+    let mut app = FreePlayGui::new(rt, initial_query)?;
     eframe::run_native(
         "FreePlay Desktop",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
+            if let Some(img) = logo {
+                let size = [img.width() as usize, img.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                app.logo = Some(cc.egui_ctx.load_texture("app_logo", color, egui::TextureOptions::LINEAR));
+            }
             Ok(Box::new(app))
         }),
     )

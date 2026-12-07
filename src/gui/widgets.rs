@@ -196,6 +196,14 @@ pub fn round_fill_button(ui: &mut Ui, icon: Icon, size: f32, fill: Color32, fg: 
     };
     let r = size * 0.5 * scale;
     ui.painter().circle_filled(rect.center(), r, fill);
+    // Sobre el coral de acento, un halo naranja simula un degradado
+    if fill == Color32::from_rgb(0xea, 0x54, 0x55) {
+        ui.painter().circle_filled(
+            rect.center() + vec2(r * 0.18, r * 0.18),
+            r * 0.78,
+            Color32::from_rgba_unmultiplied(0xf0, 0x7b, 0x3f, 110),
+        );
+    }
     paint_icon(
         ui.painter(),
         Rect::from_center_size(rect.center(), Vec2::splat(r * 1.15)),
@@ -355,7 +363,7 @@ pub fn pill(painter: &Painter, center_right: Pos2, text: &str, fg: Color32, bg: 
 
 /// Boton de texto plano con pildora al pasar el raton.
 pub fn soft_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Response {
-    let fg = if active { accent } else { Color32::from_rgb(0xc8, 0xc8, 0xd0) };
+    let fg = if active { accent } else { Color32::from_rgb(0xd6, 0xd3, 0xcb) };
     let btn = egui::Button::new(egui::RichText::new(text).color(fg).size(12.5))
         .fill(if active { accent.gamma_multiply(0.16) } else { Color32::TRANSPARENT })
         .stroke(Stroke::NONE)
