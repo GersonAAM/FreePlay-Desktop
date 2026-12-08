@@ -1,6 +1,6 @@
 [package]
 name = "freeplay-desktop"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["Gerson Aaron Arjona May <gersonaam05@gmail.com>"]
 description = "FreePlay Desktop :: Reproductor de musica nativo multiplataforma (Linux & Windows) estilo Apple Music / Spotify con Radio Anti-Clones, Offline, EQ 5 Bandas y Visualizador FFT"
