@@ -65,6 +65,23 @@ const SEARCH_BLOCK: usize = 20;
 /// Canciones de Spotify/Apple Music que se buscan en YouTube a la vez al importar.
 const IMPORT_CONCURRENCY: usize = 4;
 
+/// Modo edicion de una playlist: nombre, portada y orden de canciones.
+/// Los cambios de nombre y orden se aplican al pulsar Guardar.
+struct PlaylistEdit {
+    playlist_id: i64,
+    name: String,
+    tracks: Vec<Track>,
+    original_len: usize,
+    drag_from: Option<usize>,
+    drop_at: Option<usize>,
+}
+
+enum EditRowAction {
+    MoveUp(usize),
+    MoveDown(usize),
+    Remove(usize),
+}
+
 #[derive(Default)]
 struct ImportModal {
     url: String,
@@ -228,6 +245,7 @@ struct FreePlayGui {
     search_loading_more: bool,
     import_modal: Option<ImportModal>,
     import_busy: bool,
+    playlist_edit: Option<PlaylistEdit>,
 
     play_token: u64,
     radio_token: u64,
@@ -312,6 +330,7 @@ impl FreePlayGui {
             search_loading_more: false,
             import_modal: None,
             import_busy: false,
+            playlist_edit: None,
             play_token: 0,
             radio_token: 0,
             auto_radio_enabled: false,
@@ -1925,6 +1944,13 @@ impl FreePlayGui {
                     BG_BASE,
                 );
 
+                // Salir de la playlist descarta la edicion sin guardar.
+                if let Some(edit) = &self.playlist_edit {
+                    if self.active_view != ViewKind::Playlist || self.active_playlist_id != Some(edit.playlist_id) {
+                        self.playlist_edit = None;
+                    }
+                }
+
                 self.render_top_bar(ui);
                 ui.add_space(20.0);
 
@@ -1941,7 +1967,11 @@ impl FreePlayGui {
                     ViewKind::Playlist => {
                         self.render_collection_header(ui, self.active_playlist_id);
                         ui.add_space(18.0);
-                        self.render_track_list(ui);
+                        if self.playlist_edit.is_some() {
+                            self.render_playlist_edit_list(ui);
+                        } else {
+                            self.render_track_list(ui);
+                        }
                     }
                     ViewKind::SearchResults => {
                         let title = self.last_search_label.clone();
@@ -2117,14 +2147,22 @@ impl FreePlayGui {
             Some(_) => ("PLAYLIST", self.active_playlist_name.clone()),
             None => ("COLECCIÓN", "Biblioteca".to_string()),
         };
-        let count = self.displayed_tracks.len();
-        let total_secs: u64 = self.displayed_tracks.iter().map(|t| t.duracion).sum();
+        let editing = playlist_id.is_some()
+            && self.playlist_edit.as_ref().map(|e| Some(e.playlist_id)) == Some(playlist_id);
+        let (count, total_secs) = match (&self.playlist_edit, editing) {
+            (Some(e), true) => (e.tracks.len(), e.tracks.iter().map(|t| t.duracion).sum::<u64>()),
+            _ => (self.displayed_tracks.len(), self.displayed_tracks.iter().map(|t| t.duracion).sum()),
+        };
         let playlist = playlist_id.and_then(|id| self.playlists.iter().find(|p| p.id == id).cloned());
         let art = playlist_id.and_then(|id| self.playlist_art(id));
 
         let mut play_all = false;
         let mut download = false;
         let mut change_cover = false;
+        let mut reset_cover = false;
+        let mut start_edit = false;
+        let mut save_edit = false;
+        let mut cancel_edit = false;
         let mut pl_actions = Vec::new();
         ui.horizontal(|ui| {
             let side = 148.0;
@@ -2155,17 +2193,61 @@ impl FreePlayGui {
             ui.add_space(22.0);
             ui.vertical(|ui| {
                 ui.add_space(18.0);
-                ui.label(RichText::new(kind_label).size(11.5).color(TEXT_SECONDARY).strong());
-                ui.add(
-                    egui::Label::new(RichText::new(&title).size(38.0).color(TEXT_PRIMARY).strong())
-                        .truncate(),
+                ui.label(
+                    RichText::new(if editing { "EDITANDO PLAYLIST" } else { kind_label })
+                        .size(11.5)
+                        .color(if editing { ACCENT_PRIMARY } else { TEXT_SECONDARY })
+                        .strong(),
                 );
+                if let (true, Some(edit)) = (editing, self.playlist_edit.as_mut()) {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut edit.name)
+                            .font(FontId::proportional(30.0))
+                            .text_color(TEXT_PRIMARY)
+                            .hint_text("Nombre de la playlist")
+                            .desired_width((ui.available_width() - 20.0).min(520.0)),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        save_edit = true;
+                    }
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).size(38.0).color(TEXT_PRIMARY).strong())
+                            .truncate(),
+                    );
+                }
                 let mut sub = format!("{count} canciones · {}", human_duration(total_secs));
-                if playlist.as_ref().map(|p| p.offline).unwrap_or(false) {
+                if editing {
+                    sub.push_str(" · Arrastra ≡ o usa las flechas para reordenar");
+                } else if playlist.as_ref().map(|p| p.offline).unwrap_or(false) {
                     sub.push_str(" · Disponible offline");
                 }
                 ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
                 ui.add_space(12.0);
+                if editing {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let save = egui::Button::new(RichText::new("Guardar").color(Color32::WHITE).size(13.0).strong())
+                            .fill(ACCENT_PRIMARY)
+                            .corner_radius(CornerRadius::same(17))
+                            .min_size(vec2(96.0, 34.0));
+                        if ui.add(save).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            save_edit = true;
+                        }
+                        if outline_button(ui, "Cancelar").clicked() {
+                            cancel_edit = true;
+                        }
+                        if outline_button(ui, "Cambiar portada…").clicked() {
+                            change_cover = true;
+                        }
+                        if playlist.as_ref().is_some_and(|p| p.cover_path.is_some())
+                            && outline_button(ui, "Restaurar portada").clicked()
+                        {
+                            reset_cover = true;
+                        }
+                    });
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     if round_fill_button(ui, Icon::Play, 50.0, ACCENT_PRIMARY, Color32::WHITE)
@@ -2186,13 +2268,38 @@ impl FreePlayGui {
                         if outline_button(ui, label).clicked() && !downloading {
                             download = true;
                         }
-                        if outline_button(ui, "Cambiar portada…").clicked() {
-                            change_cover = true;
+                        if outline_button(ui, "Editar").on_hover_text("Cambiar nombre, portada y orden").clicked() {
+                            start_edit = true;
                         }
                     }
                 });
             });
         });
+
+        if start_edit {
+            if let Some(pl) = &playlist {
+                let tracks = self.db.get_playlist_songs(pl.id, "").unwrap_or_default();
+                self.playlist_edit = Some(PlaylistEdit {
+                    playlist_id: pl.id,
+                    name: pl.nombre.clone(),
+                    original_len: tracks.len(),
+                    tracks,
+                    drag_from: None,
+                    drop_at: None,
+                });
+            }
+        }
+        if save_edit {
+            self.save_playlist_edit();
+        }
+        if cancel_edit {
+            self.playlist_edit = None;
+        }
+        if reset_cover {
+            if let Some(id) = playlist_id {
+                self.reset_cover(CoverTarget::Playlist(id));
+            }
+        }
 
         if play_all {
             let tracks = self.displayed_tracks.clone();
@@ -2332,6 +2439,199 @@ impl FreePlayGui {
         if near_end && self.active_view == ViewKind::SearchResults {
             self.load_more_search_results();
         }
+    }
+
+    fn save_playlist_edit(&mut self) {
+        let Some(edit) = self.playlist_edit.take() else {
+            return;
+        };
+        let pl_id = edit.playlist_id;
+        let new_name = edit.name.trim().to_string();
+        if new_name.is_empty() {
+            self.notify("El nombre de la playlist no puede estar vacío", ACCENT_RED);
+            self.playlist_edit = Some(edit);
+            return;
+        }
+        if new_name != self.active_playlist_name {
+            if let Err(e) = self.db.rename_playlist(pl_id, &new_name) {
+                let msg = if e.to_string().contains("UNIQUE") {
+                    format!("Ya existe una playlist llamada '{new_name}'")
+                } else {
+                    format!("No se pudo renombrar: {e}")
+                };
+                self.notify(&msg, ACCENT_RED);
+                self.playlist_edit = Some(edit);
+                return;
+            }
+        }
+        let ids: Vec<i64> = edit.tracks.iter().filter_map(|t| t.id).collect();
+        if let Err(e) = self.db.set_playlist_order(pl_id, &ids) {
+            self.notify(&format!("No se pudo guardar el orden: {e}"), ACCENT_RED);
+            self.playlist_edit = Some(edit);
+            return;
+        }
+        self.refresh_playlists();
+        if let Some(pl) = self.db.get_playlist(pl_id).ok().flatten() {
+            self.load_playlist(&pl, "");
+        }
+        let removed = edit.original_len.saturating_sub(edit.tracks.len());
+        let msg = if removed > 0 {
+            format!("Playlist guardada · {removed} canciones quitadas")
+        } else {
+            "Playlist guardada".to_string()
+        };
+        self.notify(&msg, ACCENT_GREEN);
+    }
+
+    fn render_playlist_edit_list(&mut self, ui: &mut egui::Ui) {
+        let Some(mut edit) = self.playlist_edit.take() else {
+            return;
+        };
+        if edit.tracks.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Esta playlist quedó vacía").color(TEXT_SECONDARY).size(16.0));
+            });
+            self.playlist_edit = Some(edit);
+            return;
+        }
+
+        let w = ui.available_width();
+        let (hdr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+        let p = ui.painter();
+        p.text(pos2(hdr.left() + 52.0, hdr.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(12.0), TEXT_MUTED);
+        p.text(pos2(hdr.left() + 74.0, hdr.center().y), Align2::LEFT_CENTER, "Título", FontId::proportional(12.0), TEXT_MUTED);
+        p.hline(hdr.x_range(), hdr.bottom(), Stroke::new(1.0_f32, BORDER_SUBTLE));
+        ui.add_space(4.0);
+
+        let (pointer, released) =
+            ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released() || !i.pointer.primary_down()));
+        let n = edit.tracks.len();
+        let mut actions = Vec::new();
+        let mut drop_at = None;
+        let mut drop_line: Option<(f32, std::ops::RangeInclusive<f32>)> = None;
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("playlist_edit_list")
+                .auto_shrink([false, false])
+                .show_rows(ui, ROW_H, n, |ui, range| {
+                    let clip = ui.clip_rect();
+                    for i in range {
+                        let tr = &edit.tracks[i];
+                        let w = ui.available_width();
+                        let (rect, _) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::hover());
+                        let row = rect.shrink2(vec2(0.0, 2.0));
+                        let painter = ui.painter().clone();
+                        let dragged = edit.drag_from == Some(i);
+                        if dragged {
+                            painter.rect_filled(row, CornerRadius::same(8), ACCENT_PRIMARY.gamma_multiply(0.18));
+                        } else if ui.rect_contains_pointer(rect) && edit.drag_from.is_none() {
+                            painter.rect_filled(row, CornerRadius::same(8), Color32::from_white_alpha(9));
+                        }
+
+                        // Asa para arrastrar
+                        let handle = Rect::from_center_size(pos2(row.left() + 18.0, row.center().y), vec2(30.0, ROW_H - 8.0));
+                        let h_resp = ui
+                            .interact(handle, ui.id().with(("edit_drag", tr.youtube_id.as_str())), Sense::drag())
+                            .on_hover_cursor(egui::CursorIcon::Grab);
+                        if h_resp.drag_started() {
+                            edit.drag_from = Some(i);
+                        }
+                        let h_col = if h_resp.hovered() || dragged { TEXT_PRIMARY } else { TEXT_MUTED };
+                        for k in -1..=1 {
+                            let y = handle.center().y + k as f32 * 5.0;
+                            painter.hline(handle.center().x - 7.0..=handle.center().x + 7.0, y, Stroke::new(1.6_f32, h_col));
+                        }
+
+                        painter.text(
+                            pos2(row.left() + 52.0, row.center().y),
+                            Align2::CENTER_CENTER,
+                            format!("{}", i + 1),
+                            FontId::proportional(13.0),
+                            TEXT_MUTED,
+                        );
+                        let thumb = Rect::from_min_size(pos2(row.left() + 74.0, row.center().y - 20.0), Vec2::splat(40.0));
+                        let art = self.cover_for(tr);
+                        paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
+
+                        // Controles a la derecha
+                        let btn = vec2(30.0, 26.0);
+                        let y0 = row.center().y - btn.y / 2.0;
+                        let r_remove = Rect::from_min_size(pos2(row.right() - 14.0 - 64.0, y0), vec2(64.0, btn.y));
+                        let r_down = Rect::from_min_size(pos2(r_remove.left() - 8.0 - btn.x, y0), btn);
+                        let r_up = Rect::from_min_size(pos2(r_down.left() - 6.0 - btn.x, y0), btn);
+                        if i > 0 && arrow_button(ui, r_up, ("up", i), true).on_hover_text("Subir").clicked() {
+                            actions.push(EditRowAction::MoveUp(i));
+                        }
+                        if i + 1 < n && arrow_button(ui, r_down, ("down", i), false).on_hover_text("Bajar").clicked() {
+                            actions.push(EditRowAction::MoveDown(i));
+                        }
+                        if overlay_button(ui, r_remove, ("rm", i), "Quitar").clicked() {
+                            actions.push(EditRowAction::Remove(i));
+                        }
+
+                        let tx = thumb.right() + 12.0;
+                        let max_w = (r_up.left() - 16.0 - tx).max(60.0);
+                        painter.galley(pos2(tx, row.center().y - 18.0), trunc_galley(ui, &tr.titulo, 14.5, TEXT_PRIMARY, max_w), TEXT_PRIMARY);
+                        painter.galley(pos2(tx, row.center().y + 3.0), trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w), TEXT_SECONDARY);
+
+                        // Destino de la cancion arrastrada
+                        if let (Some(_), Some(pos)) = (edit.drag_from, pointer) {
+                            if pos.y >= rect.top() && pos.y < rect.bottom() && clip.y_range().contains(pos.y) {
+                                let before = pos.y < rect.center().y;
+                                drop_at = Some(if before { i } else { i + 1 });
+                                let y = if before { rect.top() } else { rect.bottom() };
+                                drop_line = Some((y, rect.left()..=rect.right()));
+                            }
+                        }
+                    }
+
+                    if edit.drag_from.is_some() {
+                        if let Some((y, xr)) = drop_line.clone() {
+                            ui.painter().hline(xr, y, Stroke::new(2.5_f32, ACCENT_PRIMARY));
+                        }
+                        // Desplazamiento automatico al arrastrar cerca de los bordes
+                        if let Some(pos) = pointer {
+                            let edge = 48.0;
+                            if pos.y < clip.top() + edge {
+                                ui.scroll_with_delta(vec2(0.0, 10.0));
+                            } else if pos.y > clip.bottom() - edge {
+                                ui.scroll_with_delta(vec2(0.0, -10.0));
+                            }
+                        }
+                    }
+                });
+        });
+
+        if edit.drag_from.is_some() {
+            if drop_at.is_some() {
+                edit.drop_at = drop_at;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if released {
+                if let (Some(from), Some(to)) = (edit.drag_from, edit.drop_at) {
+                    let item = edit.tracks.remove(from);
+                    let to = if to > from { to - 1 } else { to };
+                    edit.tracks.insert(to.min(edit.tracks.len()), item);
+                }
+                edit.drag_from = None;
+                edit.drop_at = None;
+            }
+        }
+
+        for a in actions {
+            match a {
+                EditRowAction::MoveUp(i) if i > 0 => edit.tracks.swap(i, i - 1),
+                EditRowAction::MoveDown(i) if i + 1 < edit.tracks.len() => edit.tracks.swap(i, i + 1),
+                EditRowAction::Remove(i) if i < edit.tracks.len() => {
+                    edit.tracks.remove(i);
+                }
+                _ => {}
+            }
+        }
+        self.playlist_edit = Some(edit);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3385,6 +3685,20 @@ fn overlay_button(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash, tex
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(13)),
     )
+}
+
+fn arrow_button(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash, up: bool) -> egui::Response {
+    let resp = ui
+        .interact(rect, ui.id().with(salt), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let bg = if resp.hovered() { Color32::from_white_alpha(34) } else { Color32::from_white_alpha(18) };
+    p.rect_filled(rect, CornerRadius::same(13), bg);
+    let c = rect.center();
+    let (dy, s) = (if up { -1.0 } else { 1.0 }, 4.5);
+    let pts = vec![pos2(c.x - s, c.y - dy * s * 0.5), pos2(c.x + s, c.y - dy * s * 0.5), pos2(c.x, c.y + dy * s * 0.7)];
+    p.add(egui::Shape::convex_polygon(pts, TEXT_PRIMARY, Stroke::NONE));
+    resp
 }
 
 fn tone_card(ui: &mut egui::Ui, title: &str, range: &str, value: i32) -> Option<i32> {

@@ -738,6 +738,34 @@ impl MusicDatabase {
         Ok(())
     }
 
+    /// Guarda el orden completo de una playlist. Las canciones que no aparezcan
+    /// en `song_ids` se quitan de ella.
+    pub fn set_playlist_order(&self, playlist_id: i64, song_ids: &[i64]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let current: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT cancion_id FROM playlist_canciones WHERE playlist_id = ?1;")?;
+            let rows = stmt.query_map(params![playlist_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let keep: HashSet<i64> = song_ids.iter().copied().collect();
+        for id in current.iter().filter(|id| !keep.contains(id)) {
+            tx.execute(
+                "DELETE FROM playlist_canciones WHERE playlist_id = ?1 AND cancion_id = ?2;",
+                params![playlist_id, id],
+            )?;
+        }
+        for (pos, id) in song_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE playlist_canciones SET posicion = ?1 WHERE playlist_id = ?2 AND cancion_id = ?3;",
+                params![pos as i64 + 1, playlist_id, id],
+            )?;
+        }
+        Self::sync_playlist_offline_flag(&tx, playlist_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_playlist_songs(&self, playlist_id: i64, search_query: &str) -> Result<Vec<Track>> {
         let query = search_query.trim();
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -895,6 +923,25 @@ mod tests {
         assert_eq!(listed[0].id, pl_b.id);
         assert!(listed[0].pinned);
         assert_eq!(listed[1].nombre, "Mis Favoritas");
+
+        // Reordenar y quitar canciones en un solo paso
+        let ids: Vec<i64> = ["aaa11111111", "bbb22222222", "ccc33333333"]
+            .iter()
+            .map(|vid| {
+                let t = Track::new(*vid, *vid, "Artista", 100, format!("https://www.youtube.com/watch?v={vid}"));
+                let saved = db.upsert_song(&t).unwrap();
+                db.add_song_to_playlist(pl.id, &saved).unwrap();
+                saved.id.unwrap()
+            })
+            .collect();
+        db.set_playlist_order(pl.id, &[ids[2], saved.id.unwrap(), ids[0]]).unwrap();
+        let order: Vec<String> = db
+            .get_playlist_songs(pl.id, "")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.youtube_id)
+            .collect();
+        assert_eq!(order, ["ccc33333333", "abc12345678", "aaa11111111"]);
 
         db.delete_playlist(pl_b.id).unwrap();
         assert!(db.get_playlist(pl_b.id).unwrap().is_none());
