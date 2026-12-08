@@ -23,7 +23,8 @@ use crate::core::player::{
     AudioPlayer, LoopMode, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS, EQ_MAX_DB,
     EQ_MIN_DB, EQ_PRESETS,
 };
-use crate::core::youtube::{ResolvedStream, YouTubeService};
+use crate::core::importer::{self, ImportedTracks};
+use crate::core::youtube::{is_youtube_url, ResolvedStream, YouTubeService};
 use crate::gui::covers::{CoverArt, CoverCache};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
 use crate::gui::widgets::{
@@ -33,29 +34,42 @@ use crate::gui::widgets::{
 };
 
 // Paleta oscura inspirada en Apple Music / Spotify
-// Paleta: crema #F9F5EB, coral #EA5455, naranja #F07B3F, pizarra #2D4059, marino #002B5B
-const PAL_CREAM: Color32 = Color32::from_rgb(0xf9, 0xf5, 0xeb);
-const PAL_CORAL: Color32 = Color32::from_rgb(0xea, 0x54, 0x55);
-const PAL_ORANGE: Color32 = Color32::from_rgb(0xf0, 0x7b, 0x3f);
-const PAL_SLATE: Color32 = Color32::from_rgb(0x2d, 0x40, 0x59);
-const PAL_NAVY: Color32 = Color32::from_rgb(0x00, 0x2b, 0x5b);
+// Paleta: base #20062D; acentos #EC375D, #E53174, #E12F9F, #D836BF, #C430D0
+const PAL_CREAM: Color32 = Color32::from_rgb(0xf9, 0xf0, 0xf6);
+const PAL_ROSE: Color32 = Color32::from_rgb(0xec, 0x37, 0x5d);
+const PAL_RASPBERRY: Color32 = Color32::from_rgb(0xe5, 0x31, 0x74);
+const PAL_MAGENTA: Color32 = Color32::from_rgb(0xe1, 0x2f, 0x9f);
+const PAL_ORCHID: Color32 = Color32::from_rgb(0xd8, 0x36, 0xbf);
+const PAL_VIOLET: Color32 = Color32::from_rgb(0xc4, 0x30, 0xd0);
+const PAL_PLUM: Color32 = Color32::from_rgb(0x4a, 0x14, 0x60);
+const PAL_BASE: Color32 = Color32::from_rgb(0x20, 0x06, 0x2d);
 
-const BG_BASE: Color32 = Color32::from_rgb(0x0b, 0x17, 0x2a);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(0x07, 0x12, 0x24);
-const BG_BAR: Color32 = Color32::from_rgb(0x14, 0x22, 0x38);
-const BG_CARD: Color32 = Color32::from_rgb(0x16, 0x26, 0x3e);
-const BG_ELEVATED: Color32 = Color32::from_rgb(0x22, 0x33, 0x4d);
-const BG_HOVER: Color32 = Color32::from_rgb(0x1c, 0x2d, 0x47);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x36, 0x52);
-const ACCENT_PRIMARY: Color32 = PAL_CORAL;
-const ACCENT_CYAN: Color32 = PAL_ORANGE;
+const BG_BASE: Color32 = PAL_BASE;
+const BG_SIDEBAR: Color32 = Color32::from_rgb(0x17, 0x04, 0x21);
+const BG_BAR: Color32 = Color32::from_rgb(0x2a, 0x0a, 0x3a);
+const BG_CARD: Color32 = Color32::from_rgb(0x2e, 0x0c, 0x40);
+const BG_ELEVATED: Color32 = Color32::from_rgb(0x3d, 0x15, 0x53);
+const BG_HOVER: Color32 = Color32::from_rgb(0x36, 0x11, 0x4a);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x47, 0x1a, 0x5e);
+const ACCENT_PRIMARY: Color32 = PAL_RASPBERRY;
+const ACCENT_CYAN: Color32 = PAL_ORCHID;
 const ACCENT_GREEN: Color32 = Color32::from_rgb(0x5f, 0xc9, 0x8a);
-const ACCENT_RED: Color32 = PAL_CORAL;
+const ACCENT_RED: Color32 = PAL_ROSE;
 const TEXT_PRIMARY: Color32 = PAL_CREAM;
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbd, 0xc4);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x7d, 0x88, 0x98);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xc8, 0xb6, 0xd2);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x8e, 0x78, 0x9c);
 
 const ROW_H: f32 = 58.0;
+/// Canciones que se piden a YouTube en cada bloque de resultados.
+const SEARCH_BLOCK: usize = 20;
+/// Canciones de Spotify/Apple Music que se buscan en YouTube a la vez al importar.
+const IMPORT_CONCURRENCY: usize = 4;
+
+#[derive(Default)]
+struct ImportModal {
+    url: String,
+    name: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchMode {
@@ -115,8 +129,29 @@ enum GuiEvent {
         label: String,
         tracks: Vec<Track>,
         is_playlist: bool,
+        /// Consulta de texto para pedir mas bloques; `None` si fue un enlace.
+        query: Option<String>,
     },
     SearchError(String),
+    SearchMore {
+        token: u64,
+        tracks: Vec<Track>,
+    },
+    SearchMoreError {
+        token: u64,
+        err: String,
+    },
+    ImportProgress {
+        done: usize,
+        total: usize,
+    },
+    ImportDone {
+        playlist_id: i64,
+        name: String,
+        added: usize,
+        missing: usize,
+    },
+    ImportError(String),
     StreamResolved {
         token: u64,
         track: Track,
@@ -187,6 +222,12 @@ struct FreePlayGui {
     last_search_tracks: Vec<Track>,
     last_search_label: String,
     search_is_playlist: bool,
+    search_query: String,
+    search_token: u64,
+    search_has_more: bool,
+    search_loading_more: bool,
+    import_modal: Option<ImportModal>,
+    import_busy: bool,
 
     play_token: u64,
     radio_token: u64,
@@ -265,6 +306,12 @@ impl FreePlayGui {
             last_search_tracks: Vec::new(),
             last_search_label: String::new(),
             search_is_playlist: false,
+            search_query: String::new(),
+            search_token: 0,
+            search_has_more: false,
+            search_loading_more: false,
+            import_modal: None,
+            import_busy: false,
             play_token: 0,
             radio_token: 0,
             auto_radio_enabled: false,
@@ -282,7 +329,7 @@ impl FreePlayGui {
             cached_status,
             seek_drag: None,
             header_tint: darken(ACCENT_PRIMARY, 0.35),
-            ambient: [PAL_SLATE, PAL_NAVY],
+            ambient: [PAL_PLUM, PAL_BASE],
             show_eq_detail: false,
             cover_dialog_open: false,
             settings_offline_songs: Vec::new(),
@@ -475,24 +522,169 @@ impl FreePlayGui {
             return;
         }
         self.notify(&format!("Buscando en YouTube: {q}..."), ACCENT_CYAN);
+        self.search_token += 1;
+        self.search_loading_more = false;
         let yt = self.yt.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            match yt.search_or_extract(&q, 10).await {
-                Ok((label, mut tracks)) => {
+            let result = if is_youtube_url(&q) {
+                yt.search_or_extract(&q, SEARCH_BLOCK).await.map(|(label, tracks)| (label, tracks, None))
+            } else {
+                yt.search_block(&q, 0, SEARCH_BLOCK)
+                    .await
+                    .map(|tracks| (format!("YouTube: '{q}'"), tracks, Some(q.clone())))
+            };
+            match result {
+                Ok((label, mut tracks, query)) => {
                     let _ = db.hydrate_local_paths(&mut tracks);
                     let is_pl = label.starts_with("Playlist YT:");
                     let _ = tx.send(GuiEvent::SearchDone {
                         label,
                         tracks,
                         is_playlist: is_pl,
+                        query,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(GuiEvent::SearchError(e.to_string()));
                 }
             }
+        });
+    }
+
+    /// Pide el siguiente bloque de resultados en segundo plano.
+    fn load_more_search_results(&mut self) {
+        if !self.search_has_more || self.search_loading_more || self.search_query.is_empty() {
+            return;
+        }
+        self.search_loading_more = true;
+        let token = self.search_token;
+        let q = self.search_query.clone();
+        let offset = self.last_search_tracks.len();
+        let yt = self.yt.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match yt.search_block(&q, offset, SEARCH_BLOCK).await {
+                Ok(mut tracks) => {
+                    let _ = db.hydrate_local_paths(&mut tracks);
+                    let _ = tx.send(GuiEvent::SearchMore { token, tracks });
+                }
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::SearchMoreError { token, err: e.to_string() });
+                }
+            }
+        });
+    }
+
+    fn start_playlist_import(&mut self, url: String, custom_name: String) {
+        let url = url.trim().to_string();
+        if url.is_empty() || self.import_busy {
+            return;
+        }
+        if importer::detect_source(&url).is_none() {
+            self.notify("Enlace no reconocido: usa Spotify, YouTube Music o Apple Music", ACCENT_RED);
+            return;
+        }
+        self.import_busy = true;
+        self.import_modal = None;
+        self.notify("Leyendo playlist...", ACCENT_CYAN);
+        let yt = self.yt.clone();
+        let db = self.db.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let http = build_http_client();
+            let imported = match importer::fetch_playlist(&http, &yt, &url).await {
+                Ok(pl) => pl,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ImportError(format!("{e:#}")));
+                    return;
+                }
+            };
+
+            let tracks: Vec<Option<Track>> = match imported.tracks {
+                ImportedTracks::Resolved(list) => list.into_iter().map(Some).collect(),
+                ImportedTracks::External(list) => {
+                    let total = list.len();
+                    let _ = tx.send(GuiEvent::ImportProgress { done: 0, total });
+                    let sem = Arc::new(tokio::sync::Semaphore::new(IMPORT_CONCURRENCY));
+                    let mut set = tokio::task::JoinSet::new();
+                    for (idx, ext) in list.into_iter().enumerate() {
+                        let yt = yt.clone();
+                        let sem = sem.clone();
+                        set.spawn(async move {
+                            let _permit = sem.acquire_owned().await.ok();
+                            (idx, yt.find_best_match(&ext.artist, &ext.title, ext.duration_secs).await)
+                        });
+                    }
+                    let mut out = vec![None; total];
+                    let mut done = 0;
+                    while let Some(res) = set.join_next().await {
+                        if let Ok((idx, tr)) = res {
+                            out[idx] = tr;
+                        }
+                        done += 1;
+                        if done % 5 == 0 || done == total {
+                            let _ = tx.send(GuiEvent::ImportProgress { done, total });
+                        }
+                    }
+                    out
+                }
+            };
+
+            let total = tracks.len();
+            let found: Vec<Track> = tracks.into_iter().flatten().collect();
+            if found.is_empty() {
+                let _ = tx.send(GuiEvent::ImportError(
+                    "No se encontro ninguna cancion de la playlist en YouTube.".to_string(),
+                ));
+                return;
+            }
+
+            let base = if custom_name.trim().is_empty() {
+                imported.name.clone()
+            } else {
+                custom_name.trim().to_string()
+            };
+            let base = if base.is_empty() {
+                format!("Importada de {}", imported.source.label())
+            } else {
+                base
+            };
+            // El nombre de playlist es unico: si ya existe, se numera.
+            let existing: HashSet<String> = db
+                .list_playlists()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.nombre.to_lowercase())
+                .collect();
+            let mut name = base.clone();
+            let mut n = 2;
+            while existing.contains(&name.to_lowercase()) {
+                name = format!("{base} ({n})");
+                n += 1;
+            }
+
+            let pl = match db.create_playlist(&name) {
+                Ok(pl) => pl,
+                Err(e) => {
+                    let _ = tx.send(GuiEvent::ImportError(format!("No se pudo crear la playlist: {e}")));
+                    return;
+                }
+            };
+            let mut added = 0;
+            for tr in &found {
+                if db.add_song_to_playlist(pl.id, tr).unwrap_or(false) {
+                    added += 1;
+                }
+            }
+            let _ = tx.send(GuiEvent::ImportDone {
+                playlist_id: pl.id,
+                name: pl.nombre,
+                added,
+                missing: total - found.len(),
+            });
         });
     }
 
@@ -768,8 +960,12 @@ impl FreePlayGui {
                     label,
                     tracks,
                     is_playlist,
+                    query,
                 } => {
                     let count = tracks.len();
+                    self.search_has_more = query.is_some() && count >= SEARCH_BLOCK;
+                    self.search_query = query.unwrap_or_default();
+                    self.search_loading_more = false;
                     self.last_search_label = label;
                     self.last_search_tracks = tracks.clone();
                     self.search_is_playlist = is_playlist;
@@ -780,6 +976,58 @@ impl FreePlayGui {
                 }
                 GuiEvent::SearchError(e) => {
                     self.notify(&format!("Error de busqueda: {e}"), ACCENT_RED);
+                }
+                GuiEvent::SearchMore { token, tracks } => {
+                    if token == self.search_token {
+                        self.search_loading_more = false;
+                        self.search_has_more = tracks.len() >= SEARCH_BLOCK;
+                        let seen: HashSet<String> =
+                            self.last_search_tracks.iter().map(|t| t.youtube_id.clone()).collect();
+                        let fresh: Vec<Track> =
+                            tracks.into_iter().filter(|t| !seen.contains(&t.youtube_id)).collect();
+                        if fresh.is_empty() {
+                            self.search_has_more = false;
+                        }
+                        self.last_search_tracks.extend(fresh.iter().cloned());
+                        if self.active_view == ViewKind::SearchResults {
+                            self.displayed_tracks.extend(fresh);
+                        }
+                    }
+                }
+                GuiEvent::SearchMoreError { token, err } => {
+                    if token == self.search_token {
+                        self.search_loading_more = false;
+                        self.search_has_more = false;
+                        self.notify(&format!("No se pudieron cargar mas resultados: {err}"), ACCENT_RED);
+                    }
+                }
+                GuiEvent::ImportProgress { done, total } => {
+                    self.notify(&format!("Buscando canciones en YouTube: {done}/{total}"), ACCENT_CYAN);
+                }
+                GuiEvent::ImportDone {
+                    playlist_id,
+                    name,
+                    added,
+                    missing,
+                } => {
+                    self.import_busy = false;
+                    self.refresh_playlists();
+                    let immersive = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+                    if !immersive {
+                        if let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() {
+                            self.load_playlist(&pl, "");
+                        }
+                    }
+                    let msg = if missing > 0 {
+                        format!("'{name}' importada: {added} canciones ({missing} no encontradas)")
+                    } else {
+                        format!("'{name}' importada: {added} canciones")
+                    };
+                    self.notify(&msg, ACCENT_GREEN);
+                }
+                GuiEvent::ImportError(e) => {
+                    self.import_busy = false;
+                    self.notify(&format!("No se pudo importar: {e}"), ACCENT_RED);
                 }
                 GuiEvent::StreamResolved {
                     token,
@@ -1206,7 +1454,7 @@ impl FreePlayGui {
                 paint_vertical_gradient(
                     ui.painter(),
                     ui.max_rect().expand2(vec2(12.0, 16.0)),
-                    PAL_NAVY,
+                    PAL_BASE,
                     BG_SIDEBAR,
                 );
                 ui.horizontal(|ui| {
@@ -1264,6 +1512,17 @@ impl FreePlayGui {
                                 if ui.add(add).on_hover_text("Crear playlist").clicked() {
                                     self.new_playlist_name.clear();
                                     self.show_new_playlist_modal = true;
+                                }
+                                let import_lbl = if self.import_busy { "Importando..." } else { "Importar" };
+                                let import = egui::Button::new(RichText::new(import_lbl).size(12.0).color(TEXT_SECONDARY))
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(CornerRadius::same(12));
+                                if ui
+                                    .add_enabled(!self.import_busy, import)
+                                    .on_hover_text("Importar playlist de Spotify, YouTube Music o Apple Music")
+                                    .clicked()
+                                {
+                                    self.import_modal = Some(ImportModal::default());
                                 }
                             });
                         });
@@ -1358,10 +1617,10 @@ impl FreePlayGui {
                 paint_gradient(
                     ui.painter(),
                     ui.max_rect().expand2(vec2(16.0, 10.0)),
-                    PAL_SLATE,
-                    PAL_NAVY,
-                    darken(PAL_SLATE, 0.7),
-                    darken(PAL_NAVY, 0.7),
+                    PAL_PLUM,
+                    PAL_BASE,
+                    darken(PAL_PLUM, 0.7),
+                    darken(PAL_BASE, 0.7),
                 );
                 let full = ui.max_rect();
                 let left_w = (full.width() * 0.27).clamp(190.0, 330.0);
@@ -1620,10 +1879,10 @@ impl FreePlayGui {
         };
         match (self.active_view, art) {
             (_, Some(a)) => darken(a.primary, 0.55),
-            (ViewKind::Explore, None) => darken(PAL_CORAL, 0.55),
+            (ViewKind::Explore, None) => darken(PAL_MAGENTA, 0.55),
             (ViewKind::Library, None) => darken(ACCENT_PRIMARY, 0.40),
             (ViewKind::Playlist, None) => darken(seed_color(&self.active_playlist_name), 0.55),
-            _ => PAL_SLATE,
+            _ => PAL_PLUM,
         }
     }
 
@@ -1653,9 +1912,9 @@ impl FreePlayGui {
                 let panel = ui.max_rect().expand2(vec2(26.0, 18.0));
                 let grad_h = 380.0_f32.min(panel.height());
                 let tint_r = if self.active_view == ViewKind::Explore {
-                    lerp_color(self.header_tint, darken(PAL_ORANGE, 0.45), 0.8)
+                    lerp_color(self.header_tint, darken(PAL_VIOLET, 0.45), 0.8)
                 } else {
-                    lerp_color(self.header_tint, PAL_NAVY, 0.45)
+                    lerp_color(self.header_tint, PAL_BASE, 0.45)
                 };
                 paint_gradient(
                     ui.painter(),
@@ -1686,7 +1945,14 @@ impl FreePlayGui {
                     }
                     ViewKind::SearchResults => {
                         let title = self.last_search_label.clone();
-                        let sub = format!("{} resultados de YouTube", self.displayed_tracks.len());
+                        let count = self.displayed_tracks.len();
+                        let sub = if self.search_loading_more {
+                            format!("{count} resultados de YouTube · cargando 20 más...")
+                        } else if self.search_has_more {
+                            format!("{count} resultados de YouTube · desplázate para ver más")
+                        } else {
+                            format!("{count} resultados de YouTube")
+                        };
                         self.render_simple_header(ui, &title, &sub, true);
                         ui.add_space(12.0);
                         self.render_track_list(ui);
@@ -1738,7 +2004,7 @@ impl FreePlayGui {
                 .inner_margin(egui::Margin::same(3))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (mode, label) in [(SearchMode::Youtube, "YouTube"), (SearchMode::Local, "Local")] {
+                    for (mode, label) in [(SearchMode::Youtube, "Online"), (SearchMode::Local, "Local")] {
                         let active = self.search_mode == mode;
                         let btn = egui::Button::new(
                             RichText::new(label)
@@ -1755,7 +2021,7 @@ impl FreePlayGui {
                 });
 
             let search = egui::Button::new(RichText::new("Buscar").color(Color32::WHITE).size(13.0).strong())
-                .fill(lerp_color(PAL_CORAL, PAL_ORANGE, 0.35))
+                .fill(lerp_color(PAL_ROSE, PAL_VIOLET, 0.4))
                 .corner_radius(CornerRadius::same(18))
                 .min_size(vec2(84.0, 34.0));
             if ui.add(search).clicked() || enter {
@@ -2032,6 +2298,7 @@ impl FreePlayGui {
             .flatten();
         let now_t = self.start_instant.elapsed().as_secs_f32();
         let mut actions: Vec<RowAction> = Vec::new();
+        let mut near_end = false;
 
         // Cabecera de columnas
         let w = ui.available_width();
@@ -2049,6 +2316,7 @@ impl FreePlayGui {
                 .id_salt("track_list")
                 .auto_shrink([false, false])
                 .show_rows(ui, ROW_H, tracks.len(), |ui, range| {
+                    near_end = range.end + 5 >= tracks.len();
                     for i in range {
                         let tr = &tracks[i];
                         let source = queue_items.as_ref().and_then(|q| q.get(i).map(|qi| qi.source));
@@ -2060,6 +2328,9 @@ impl FreePlayGui {
         self.displayed_tracks = tracks;
         for a in actions {
             self.apply_row_action(a);
+        }
+        if near_end && self.active_view == ViewKind::SearchResults {
+            self.load_more_search_results();
         }
     }
 
@@ -2116,7 +2387,7 @@ impl FreePlayGui {
         if wide {
             let (badge_txt, badge_fg) = match source {
                 Some(QueueSource::User) => ("Cola", ACCENT_CYAN),
-                Some(QueueSource::Radio) => ("Radio", PAL_SLATE.gamma_multiply(1.8)),
+                Some(QueueSource::Radio) => ("Radio", PAL_ORCHID),
                 _ if tr.tiene_archivo_local() => ("Offline", ACCENT_GREEN),
                 _ => ("Stream", TEXT_MUTED),
             };
@@ -2198,7 +2469,7 @@ impl FreePlayGui {
         let art = cur.as_ref().and_then(|t| self.cover_for(t));
         let (tp, ts) = match &art {
             Some(a) => (a.primary, a.secondary),
-            None => (PAL_SLATE, PAL_NAVY),
+            None => (PAL_PLUM, PAL_BASE),
         };
         self.ambient[0] = lerp_color(self.ambient[0], tp, 0.06);
         self.ambient[1] = lerp_color(self.ambient[1], ts, 0.06);
@@ -2741,6 +3012,87 @@ impl FreePlayGui {
     // ------------------------------------------------------------------
 
     fn render_modals(&mut self, ctx: &egui::Context) {
+        if let Some(mut modal) = self.import_modal.take() {
+            let mut keep = true;
+            let mut submit = false;
+            egui::Window::new("Importar playlist")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        RichText::new("Trae tus playlists de Spotify, YouTube Music o Apple Music sin iniciar sesión.")
+                            .color(TEXT_SECONDARY)
+                            .size(13.0),
+                    );
+                    ui.add_space(10.0);
+                    import_step(ui, 1, "Abre la playlist en su aplicación", &[]);
+                    import_step(
+                        ui,
+                        2,
+                        "Hazla pública",
+                        &[
+                            "Spotify: menú ⋯ de la playlist → «Hacer pública» (o «Añadir al perfil»).",
+                            "YouTube Music: Editar playlist → Privacidad: «Pública» o «No listada».",
+                            "Apple Music: menú ⋯ → «Mostrar en mi perfil y en búsquedas».",
+                        ],
+                    );
+                    import_step(ui, 3, "Copia el enlace", &["Toca Compartir → «Copiar enlace»."]);
+                    import_step(ui, 4, "Pega el enlace aquí", &[]);
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut modal.url)
+                            .hint_text("https://open.spotify.com/playlist/...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    let source = importer::detect_source(&modal.url);
+                    let (hint, hint_col) = match source {
+                        Some(src) => (format!("Detectado: {}", src.label()), ACCENT_GREEN),
+                        None if modal.url.trim().is_empty() => (String::new(), TEXT_MUTED),
+                        None => ("Enlace no reconocido".to_string(), ACCENT_RED),
+                    };
+                    if !hint.is_empty() {
+                        ui.label(RichText::new(hint).color(hint_col).size(12.0));
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut modal.name)
+                            .hint_text("Nombre (opcional, se usa el original)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Las canciones de Spotify y Apple Music se buscan en YouTube en segundo plano. \
+                             Spotify solo comparte las primeras 100 canciones sin iniciar sesión.",
+                        )
+                        .color(TEXT_MUTED)
+                        .size(11.5),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new(RichText::new("Importar").color(Color32::WHITE).strong())
+                            .fill(ACCENT_PRIMARY)
+                            .corner_radius(CornerRadius::same(14));
+                        if ui.add_enabled(source.is_some(), btn).clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if submit && importer::detect_source(&modal.url).is_some() {
+                self.start_playlist_import(modal.url, modal.name);
+            } else if keep {
+                self.import_modal = Some(modal);
+            }
+        }
+
         if self.show_new_playlist_modal {
             egui::Window::new("Nueva playlist")
                 .collapsible(false)
@@ -2934,6 +3286,28 @@ impl FreePlayGui {
 // Helpers de UI
 // ----------------------------------------------------------------------
 
+fn import_step(ui: &mut egui::Ui, n: usize, title: &str, details: &[&str]) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 10.0, ACCENT_PRIMARY);
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            n.to_string(),
+            FontId::proportional(11.5),
+            Color32::WHITE,
+        );
+        ui.label(RichText::new(title).color(TEXT_PRIMARY).size(13.5).strong());
+    });
+    for d in details {
+        ui.horizontal(|ui| {
+            ui.add_space(28.0);
+            ui.label(RichText::new(*d).color(TEXT_SECONDARY).size(12.0));
+        });
+    }
+    ui.add_space(4.0);
+}
+
 fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
@@ -3107,12 +3481,12 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x2d, 0x40, 0x59);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2d, 0x40, 0x59);
+    v.widgets.hovered.bg_fill = BG_HOVER;
+    v.widgets.hovered.weak_bg_fill = BG_HOVER;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.active.bg_fill = ACCENT_PRIMARY;
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x37, 0x4c, 0x69);
+    v.widgets.active.weak_bg_fill = PAL_PLUM;
     v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     style.spacing.item_spacing = vec2(8.0, 6.0);
     style.spacing.button_padding = vec2(12.0, 5.0);

@@ -196,12 +196,12 @@ pub fn round_fill_button(ui: &mut Ui, icon: Icon, size: f32, fill: Color32, fg: 
     };
     let r = size * 0.5 * scale;
     ui.painter().circle_filled(rect.center(), r, fill);
-    // Sobre el coral de acento, un halo naranja simula un degradado
-    if fill == Color32::from_rgb(0xea, 0x54, 0x55) {
+    // Sobre el acento frambuesa, un halo violeta simula un degradado
+    if fill == Color32::from_rgb(0xe5, 0x31, 0x74) {
         ui.painter().circle_filled(
             rect.center() + vec2(r * 0.18, r * 0.18),
             r * 0.78,
-            Color32::from_rgba_unmultiplied(0xf0, 0x7b, 0x3f, 110),
+            Color32::from_rgba_unmultiplied(0xc4, 0x30, 0xd0, 110),
         );
     }
     paint_icon(

@@ -47,7 +47,7 @@ pub fn paint_visualizer(
     time_pos: f64,
 ) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x0b, 0x17, 0x2a));
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x20, 0x06, 0x2d));
 
     match state.shape_mode {
         ShapeMode::Bars => paint_symmetric_bars(&painter, rect, state, snap, now_t),
@@ -312,7 +312,7 @@ pub fn paint_karaoke_lyrics(
                             egui::Align2::LEFT_CENTER,
                             &w.text,
                             font.clone(),
-                            Color32::from_rgb(0x0b, 0x17, 0x2a),
+                            Color32::from_rgb(0x20, 0x06, 0x2d),
                         );
                     } else {
                         painter.text(

@@ -607,6 +607,68 @@ impl YouTubeService {
         Ok((format!("YouTube: '{raw}'"), tracks))
     }
 
+    /// Obtiene un bloque de resultados de busqueda empezando en `offset`.
+    /// yt-dlp solo extrae los elementos del rango pedido, asi cada bloque
+    /// tarda lo mismo sin importar cuantos se hayan cargado antes.
+    pub async fn search_block(&self, query: &str, offset: usize, count: usize) -> Result<Vec<Track>> {
+        let raw = query.trim();
+        if raw.is_empty() || count == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset + count;
+        let search_target = format!("ytsearch{end}:{raw}");
+        let items = format!("{}:{}", offset + 1, end);
+        let info = self
+            .run_ytdlp_json(&[
+                "--flat-playlist",
+                "--dump-single-json",
+                "--quiet",
+                "--no-warnings",
+                "--ignore-errors",
+                "--playlist-items",
+                &items,
+                &search_target,
+            ])
+            .await?;
+        Ok(info
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(Self::entry_to_track).collect())
+            .unwrap_or_default())
+    }
+
+    /// Busca en YouTube la version que mejor coincide con una cancion de otra
+    /// plataforma, usando la duracion para descartar en vivo, covers o remixes.
+    pub async fn find_best_match(&self, artist: &str, title: &str, duration_secs: u64) -> Option<Track> {
+        let query = if artist.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            format!("{} - {}", artist.trim(), title.trim())
+        };
+        let candidates = self.search_block(&query, 0, 5).await.ok()?;
+        let original = title.to_lowercase();
+        const VARIANTS: &[&str] = &["live", "en vivo", "cover", "karaoke", "remix", "instrumental", "8d", "sped up", "slowed"];
+
+        candidates
+            .into_iter()
+            .enumerate()
+            .map(|(rank, tr)| {
+                let cand = tr.titulo.to_lowercase();
+                let mut score = rank as f64 * 4.0;
+                if duration_secs > 0 && tr.duracion > 0 {
+                    score += (tr.duracion as f64 - duration_secs as f64).abs();
+                }
+                for v in VARIANTS {
+                    if cand.contains(v) && !original.contains(v) {
+                        score += 60.0;
+                    }
+                }
+                (score, tr)
+            })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(_, tr)| tr)
+    }
+
     pub async fn obtener_recomendaciones(
         &self,
         video_id: &str,
