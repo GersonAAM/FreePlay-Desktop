@@ -218,6 +218,92 @@ pub fn es_pista_clon(candidata: &Track, referencias: &[Track], umbral: f64) -> b
         .any(|r| calcular_similitud_pistas(candidata, r) > umbral)
 }
 
+fn lyrics_title_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b(?:letras?|lyrics?)\b").unwrap())
+}
+
+/// Umbral minimo de coincidencia de texto para considerar relevante un resultado.
+const RELEVANCIA_MINIMA: f64 = 0.5;
+
+/// Resultado de busqueda con los metadatos que usa el ranking.
+#[derive(Debug, Clone)]
+pub struct SearchCandidate {
+    pub track: Track,
+    pub verified: bool,
+    pub views: u64,
+}
+
+fn normalizar_busqueda(text: &str) -> String {
+    let lowered = strip_accents(&text.to_lowercase());
+    let alnum = non_alnum_re().replace_all(&lowered, " ");
+    multi_space_re().replace_all(&alnum, " ").trim().to_string()
+}
+
+/// Fraccion (0..1) de palabras de la consulta presentes en el titulo o el canal.
+pub fn relevancia_busqueda(query: &str, track: &Track) -> f64 {
+    let q = normalizar_busqueda(query);
+    let q_tokens: Vec<&str> = q.split_whitespace().collect();
+    if q_tokens.is_empty() {
+        return 1.0;
+    }
+    let hay = normalizar_busqueda(&format!("{} {}", track.titulo, track.canal));
+    let hay_tokens: Vec<&str> = hay.split_whitespace().collect();
+    let hits = q_tokens
+        .iter()
+        .filter(|qt| {
+            hay_tokens
+                .iter()
+                .any(|ht| ht == *qt || (qt.len() >= 4 && jaro_winkler(qt, ht) >= 0.92))
+        })
+        .count();
+    hits as f64 / q_tokens.len() as f64
+}
+
+/// Canal verificado u oficial: insignia de verificado, canal "- Topic" o VEVO.
+fn es_canal_oficial(channel: &str, verified_flag: bool) -> bool {
+    let lower = channel.to_lowercase();
+    verified_flag || lower.trim_end().ends_with("- topic") || lower.contains("vevo")
+}
+
+/// El titulo indica que el video muestra la letra ("Letra", "Lyrics", "Lyric Video").
+pub fn titulo_indica_letra(titulo: &str) -> bool {
+    lyrics_title_re().is_match(titulo)
+}
+
+/// Ordena resultados por niveles jerarquicos:
+/// 1. Verificado + con letra, 2. Verificado sin letra,
+/// 3. No oficial + con letra, 4. No oficial sin letra.
+/// Dentro de cada nivel se desempata por vistas (mayor a menor) y luego por el
+/// orden original de YouTube. Los resultados que no coinciden con la consulta
+/// quedan al final, despues de los cuatro niveles.
+pub fn rank_search_results(
+    query: &str,
+    candidates: Vec<SearchCandidate>,
+    has_lyrics: impl Fn(&Track) -> bool,
+) -> Vec<Track> {
+    let mut scored: Vec<(u8, u64, usize, Track)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(pos, c)| {
+            let level = if relevancia_busqueda(query, &c.track) < RELEVANCIA_MINIMA {
+                5
+            } else {
+                let letra = has_lyrics(&c.track);
+                match (c.verified, letra) {
+                    (true, true) => 1,
+                    (true, false) => 2,
+                    (false, true) => 3,
+                    (false, false) => 4,
+                }
+            };
+            (level, c.views, pos, c.track)
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    scored.into_iter().map(|(_, _, _, t)| t).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Video,
@@ -534,6 +620,17 @@ impl YouTubeService {
         Some(Track::new(vid, title, channel, duration, canonical))
     }
 
+    fn entry_to_candidate(entry: &Value) -> Option<SearchCandidate> {
+        let track = Self::entry_to_track(entry)?;
+        let verified_flag = entry
+            .get("channel_is_verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let views = entry.get("view_count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let verified = es_canal_oficial(&track.canal, verified_flag);
+        Some(SearchCandidate { track, verified, views })
+    }
+
     pub async fn search_or_extract(
         &self,
         query_or_url: &str,
@@ -610,7 +707,12 @@ impl YouTubeService {
     /// Obtiene un bloque de resultados de busqueda empezando en `offset`.
     /// yt-dlp solo extrae los elementos del rango pedido, asi cada bloque
     /// tarda lo mismo sin importar cuantos se hayan cargado antes.
-    pub async fn search_block(&self, query: &str, offset: usize, count: usize) -> Result<Vec<Track>> {
+    pub async fn search_candidates(
+        &self,
+        query: &str,
+        offset: usize,
+        count: usize,
+    ) -> Result<Vec<SearchCandidate>> {
         let raw = query.trim();
         if raw.is_empty() || count == 0 {
             return Ok(Vec::new());
@@ -633,8 +735,18 @@ impl YouTubeService {
         Ok(info
             .get("entries")
             .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(Self::entry_to_track).collect())
+            .map(|arr| arr.iter().filter_map(Self::entry_to_candidate).collect())
             .unwrap_or_default())
+    }
+
+    /// Igual que `search_candidates`, pero en el orden original de YouTube.
+    pub async fn search_block(&self, query: &str, offset: usize, count: usize) -> Result<Vec<Track>> {
+        Ok(self
+            .search_candidates(query, offset, count)
+            .await?
+            .into_iter()
+            .map(|c| c.track)
+            .collect())
     }
 
     /// Busca en YouTube la version que mejor coincide con una cancion de otra
@@ -975,5 +1087,31 @@ mod tests {
         );
         assert!(es_pista_clon(&clone, &[orig.clone()], 0.72));
         assert!(!es_pista_clon(&other, &[orig], 0.72));
+    }
+
+    fn cand(id: &str, title: &str, channel: &str, verified: bool, views: u64) -> SearchCandidate {
+        SearchCandidate {
+            track: Track::new(id, title, channel, 200, canonical_video_url(id).unwrap()),
+            verified,
+            views,
+        }
+    }
+
+    #[test]
+    fn test_ranking_por_niveles() {
+        let results = vec![
+            cand("aaaaaaaaaa1", "Bad Bunny - DtMF (Cover)", "Fan Covers", false, 9_000_000),
+            cand("aaaaaaaaaa2", "Bad Bunny - DtMF (Letra)", "Lyrics Fan", false, 50_000),
+            cand("aaaaaaaaaa3", "DtMF", "Bad Bunny - Topic", true, 1_000_000),
+            cand("aaaaaaaaaa4", "Bad Bunny - DtMF (Lyric Video)", "Bad Bunny", true, 500_000),
+            cand("aaaaaaaaaa5", "Gatitos graciosos compilacion", "Random", true, 99_000_000),
+            cand("aaaaaaaaaa6", "DtMF", "Bad Bunny - Topic", true, 2_000_000),
+        ];
+        let ranked = rank_search_results("bad bunny dtmf", results, |t| titulo_indica_letra(&t.titulo));
+        let ids: Vec<&str> = ranked.iter().map(|t| t.youtube_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["aaaaaaaaaa4", "aaaaaaaaaa6", "aaaaaaaaaa3", "aaaaaaaaaa2", "aaaaaaaaaa1", "aaaaaaaaaa5"]
+        );
     }
 }

@@ -24,7 +24,9 @@ use crate::core::player::{
     EQ_MIN_DB, EQ_PRESETS,
 };
 use crate::core::importer::{self, ImportedTracks};
-use crate::core::youtube::{is_youtube_url, ResolvedStream, YouTubeService};
+use crate::core::youtube::{
+    is_youtube_url, rank_search_results, titulo_indica_letra, ResolvedStream, SearchCandidate, YouTubeService,
+};
 use crate::gui::covers::{CoverArt, CoverCache};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
 use crate::gui::widgets::{
@@ -550,9 +552,9 @@ impl FreePlayGui {
             let result = if is_youtube_url(&q) {
                 yt.search_or_extract(&q, SEARCH_BLOCK).await.map(|(label, tracks)| (label, tracks, None))
             } else {
-                yt.search_block(&q, 0, SEARCH_BLOCK)
+                yt.search_candidates(&q, 0, SEARCH_BLOCK)
                     .await
-                    .map(|tracks| (format!("YouTube: '{q}'"), tracks, Some(q.clone())))
+                    .map(|cands| (format!("YouTube: '{q}'"), rank_candidates(&db, &q, cands), Some(q.clone())))
             };
             match result {
                 Ok((label, mut tracks, query)) => {
@@ -585,8 +587,9 @@ impl FreePlayGui {
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            match yt.search_block(&q, offset, SEARCH_BLOCK).await {
-                Ok(mut tracks) => {
+            match yt.search_candidates(&q, offset, SEARCH_BLOCK).await {
+                Ok(cands) => {
+                    let mut tracks = rank_candidates(&db, &q, cands);
                     let _ = db.hydrate_local_paths(&mut tracks);
                     let _ = tx.send(GuiEvent::SearchMore { token, tracks });
                 }
@@ -3585,6 +3588,15 @@ impl FreePlayGui {
 // ----------------------------------------------------------------------
 // Helpers de UI
 // ----------------------------------------------------------------------
+
+/// Ordena un bloque de resultados por niveles. Una pista cuenta "con letra" si su
+/// titulo lo indica o si ya hay letra guardada para ella en la biblioteca.
+fn rank_candidates(db: &MusicDatabase, query: &str, cands: Vec<SearchCandidate>) -> Vec<Track> {
+    rank_search_results(query, cands, |t| {
+        titulo_indica_letra(&t.titulo)
+            || db.get_song_lyrics(&t.youtube_id).ok().flatten().is_some()
+    })
+}
 
 fn import_step(ui: &mut egui::Ui, n: usize, title: &str, details: &[&str]) {
     ui.horizontal(|ui| {
