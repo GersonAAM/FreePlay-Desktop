@@ -24,6 +24,10 @@ use crate::core::player::{
     EQ_MIN_DB, EQ_PRESETS,
 };
 use crate::core::importer::{self, ImportedTracks};
+use crate::core::recommender::{
+    artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext, RecommenderSettings,
+    WeightMode, DIM_DESCRIPTIONS, DIM_NAMES, NUM_DIMS,
+};
 use crate::core::youtube::{
     is_youtube_url, rank_search_results, titulo_indica_letra, ResolvedStream, SearchCandidate, YouTubeService,
 };
@@ -131,6 +135,7 @@ enum RowAction {
     ChangeCover(Track),
     ResetCover(Track),
     RemoveFromPlaylist(i64),
+    Dislike(Track),
 }
 
 enum PlaylistAction {
@@ -185,6 +190,7 @@ enum GuiEvent {
     RadioDone {
         token: u64,
         recs: Vec<Track>,
+        scores: Vec<(String, DimScores)>,
         auto_play: bool,
     },
     LyricsDone {
@@ -273,6 +279,23 @@ struct FreePlayGui {
     show_eq_detail: bool,
     cover_dialog_open: bool,
     settings_offline_songs: Vec<Track>,
+    rec_settings: RecommenderSettings,
+    /// Sub-puntajes de las canciones que propuso la radio, para aprender de ellas.
+    rec_scores: HashMap<String, DimScores>,
+    listening_now: Option<ActiveListen>,
+}
+
+/// Cancion que esta sonando, para medir cuanto se escucho al cambiar.
+struct ActiveListen {
+    track: Track,
+    started_at: f64,
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 impl FreePlayGui {
@@ -295,7 +318,11 @@ impl FreePlayGui {
         let cached_status = player.get_status();
         let covers = CoverCache::new(rt.clone());
 
+        let rec_settings = RecommenderSettings::load(&db.recommender_settings_path());
         let mut app = Self {
+            rec_settings,
+            rec_scores: HashMap::new(),
+            listening_now: None,
             rt,
             db,
             yt,
@@ -711,6 +738,19 @@ impl FreePlayGui {
     }
 
     fn start_playback(&mut self, mut track: Track, start_at_sec: f64) {
+        let resuming = start_at_sec > 0.0
+            && self.listening_now.as_ref().is_some_and(|l| l.track.youtube_id == track.youtube_id);
+        if !resuming {
+            let replay = start_at_sec <= 0.0
+                && self.player.loop_mode() != LoopMode::One
+                && self.listening_now.as_ref().is_some_and(|l| l.track.youtube_id == track.youtube_id);
+            if replay {
+                self.listening_now = None;
+                self.apply_feedback(&track.youtube_id, ListenEvent::LikeOrReplay);
+            } else {
+                self.close_listening(false);
+            }
+        }
         self.play_token += 1;
         let token = self.play_token;
         self.preloaded_target_id = None;
@@ -735,6 +775,7 @@ impl FreePlayGui {
 
         if self.player.play_local_if_available(&track, start_at_sec) {
             self.consecutive_errors = 0;
+            self.open_listening(&track);
             self.maybe_replenish_radio();
             self.save_session();
             return;
@@ -783,6 +824,65 @@ impl FreePlayGui {
         }
     }
 
+    /// Se acabo la cola (busqueda suelta o fin de una playlist): sigue con
+    /// recomendaciones a partir de la ultima cancion.
+    fn continue_with_radio(&mut self) {
+        let Some(seed) = self.player.queue().last().cloned() else {
+            return;
+        };
+        if !self.auto_radio_enabled {
+            self.auto_radio_enabled = true;
+            self.radio_token += 1;
+            self.notify("Fin de la cola: continuando con recomendaciones", ACCENT_CYAN);
+        }
+        self.trigger_radio(seed, self.radio_token, true);
+    }
+
+    fn open_listening(&mut self, track: &Track) {
+        let same = self
+            .listening_now
+            .as_ref()
+            .is_some_and(|l| l.track.youtube_id == track.youtube_id);
+        if !same {
+            self.listening_now = Some(ActiveListen {
+                track: track.clone(),
+                started_at: unix_now(),
+            });
+        }
+    }
+
+    /// Cierra la escucha en curso: la guarda en el historial y, si la cancion
+    /// vino de la radio, ajusta los pesos segun cuanto se escucho.
+    fn close_listening(&mut self, finished: bool) {
+        let Some(listen) = self.listening_now.take() else {
+            return;
+        };
+        let (_, pos, dur, _) = self.player.get_smooth_playback_state();
+        let dur = if dur > 0.0 { dur } else { listen.track.duracion as f64 };
+        let seconds = if finished { dur.max(pos) } else { pos };
+        let fraction = if finished {
+            1.0
+        } else if dur > 0.0 {
+            (pos / dur).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let artist = artist_key(&listen.track);
+        let _ = self
+            .db
+            .record_listen(&listen.track.youtube_id, &artist, listen.started_at, fraction, seconds);
+        self.apply_feedback(&listen.track.youtube_id, ListenEvent::Listened { fraction, seconds });
+    }
+
+    fn apply_feedback(&mut self, youtube_id: &str, event: ListenEvent) {
+        let Some(scores) = self.rec_scores.get(youtube_id).copied() else {
+            return;
+        };
+        if self.rec_settings.learn(&scores, reward_for(event)) {
+            self.rec_settings.save(&self.db.recommender_settings_path());
+        }
+    }
+
     fn trigger_radio(&mut self, seed: Track, session_token: u64, auto_play: bool) {
         if !self.auto_radio_enabled || self.radio_fetching {
             return;
@@ -794,14 +894,27 @@ impl FreePlayGui {
         let cur = self.player.current_track();
         let hist = self.player.recent_history();
         let cola = self.player.queue();
+        let settings = self.rec_settings.clone();
         self.rt.spawn(async move {
-            let mut recs = yt
-                .obtener_recomendaciones(&seed.youtube_id, cur.as_ref(), &hist, &cola, 25, 0.72)
+            let candidates = yt
+                .obtener_recomendaciones(&seed.youtube_id, cur.as_ref(), &hist, &cola, 40, 0.72)
                 .await;
+            let stats = db.listening_stats(5000).unwrap_or_default();
+            let ctx = RankContext {
+                seed: &seed,
+                session: &hist,
+                stats: &stats,
+                settings: &settings,
+                now: unix_now(),
+            };
+            let ranked = rank_recommendations(candidates, &ctx);
+            let scores = ranked.iter().map(|s| (s.track.youtube_id.clone(), s.scores)).collect();
+            let mut recs: Vec<Track> = ranked.into_iter().map(|s| s.track).collect();
             let _ = db.hydrate_local_paths(&mut recs);
             let _ = tx.send(GuiEvent::RadioDone {
                 token: session_token,
                 recs,
+                scores,
                 auto_play,
             });
         });
@@ -888,10 +1001,8 @@ impl FreePlayGui {
         if let Some(nxt) = self.player.step_next(true) {
             self.start_playback(nxt, 0.0);
             self.maybe_replenish_radio();
-        } else if self.auto_radio_enabled {
-            if let Some(seed) = self.player.queue().last().cloned() {
-                self.trigger_radio(seed, self.radio_token, true);
-            }
+        } else {
+            self.continue_with_radio();
         }
         if self.active_view == ViewKind::Queue {
             self.load_queue();
@@ -966,13 +1077,12 @@ impl FreePlayGui {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 GuiEvent::TrackFinished => {
+                    self.close_listening(true);
                     if let Some(nxt) = self.player.step_next(false) {
                         self.start_playback(nxt, 0.0);
                         self.maybe_replenish_radio();
-                    } else if self.auto_radio_enabled {
-                        if let Some(seed) = self.player.queue().last().cloned() {
-                            self.trigger_radio(seed, self.radio_token, true);
-                        }
+                    } else {
+                        self.continue_with_radio();
                     }
                     if self.active_view == ViewKind::Queue {
                         self.load_queue();
@@ -1061,6 +1171,7 @@ impl FreePlayGui {
                         self.consecutive_errors = 0;
                         self.player
                             .start_resolved_stream(&mut track, &resolved, start_at_sec);
+                        self.open_listening(&track);
                         self.maybe_replenish_radio();
                     }
                 }
@@ -1080,10 +1191,15 @@ impl FreePlayGui {
                 GuiEvent::RadioDone {
                     token,
                     recs,
+                    scores,
                     auto_play,
                 } => {
                     self.radio_fetching = false;
                     if token == self.radio_token && self.auto_radio_enabled {
+                        if self.rec_scores.len() > 500 {
+                            self.rec_scores.clear();
+                        }
+                        self.rec_scores.extend(scores);
                         let added = self.player.enqueue_radio(&recs);
                         if auto_play && added > 0 {
                             if let Some(nxt) = self.player.step_next(false) {
@@ -1365,6 +1481,34 @@ impl FreePlayGui {
                 if self.active_view == ViewKind::Queue {
                     self.load_queue();
                 }
+            }
+            RowAction::Dislike(tr) => {
+                self.apply_feedback(&tr.youtube_id, ListenEvent::Dislike);
+                self.rec_scores.remove(&tr.youtube_id);
+                let is_current = self
+                    .player
+                    .current_track()
+                    .is_some_and(|c| c.youtube_id == tr.youtube_id);
+                if is_current {
+                    self.next_track();
+                } else {
+                    let after = self.player.current_index().map(|i| i + 1).unwrap_or(0);
+                    if let Some(idx) = self
+                        .player
+                        .queue()
+                        .iter()
+                        .enumerate()
+                        .skip(after)
+                        .find(|(_, t)| t.youtube_id == tr.youtube_id)
+                        .map(|(i, _)| i)
+                    {
+                        self.player.remove_from_queue(idx);
+                    }
+                    if self.active_view == ViewKind::Queue {
+                        self.load_queue();
+                    }
+                }
+                self.notify("No volveremos a priorizar canciones así", ACCENT_CYAN);
             }
             RowAction::Save(tr) => {
                 self.save_modal_track = Some(tr);
@@ -2724,6 +2868,7 @@ impl FreePlayGui {
             actions.push(RowAction::Play(i));
         }
         let has_custom = self.custom_song_covers.contains_key(&tr.youtube_id);
+        let is_radio_pick = self.rec_scores.contains_key(&tr.youtube_id);
         resp.context_menu(|ui| {
             if ui.button("Reproducir").clicked() {
                 actions.push(RowAction::Play(i));
@@ -2735,6 +2880,10 @@ impl FreePlayGui {
             }
             if ui.button("Guardar en playlist…").clicked() {
                 actions.push(RowAction::Save(tr.clone()));
+                ui.close_menu();
+            }
+            if is_radio_pick && ui.button("No me gusta").clicked() {
+                actions.push(RowAction::Dislike(tr.clone()));
                 ui.close_menu();
             }
             ui.separator();
@@ -3095,8 +3244,136 @@ impl FreePlayGui {
                     ui.set_width(ui.available_width());
                     self.settings_covers(ui);
                 });
+                ui.add_space(18.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.settings_recommendations(ui);
+                });
                 ui.add_space(28.0);
             });
+    }
+
+    fn settings_recommendations(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "Recomendaciones",
+            "Qué pesa al elegir la siguiente canción cuando se acaba tu cola o tu playlist.",
+        );
+        ui.add_space(14.0);
+
+        let mut save = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Modo").color(TEXT_SECONDARY).size(12.5));
+            ui.add_space(6.0);
+            for mode in [WeightMode::Manual, WeightMode::Automatico, WeightMode::Hibrido] {
+                if chip(ui, mode.label(), self.rec_settings.mode == mode).clicked() {
+                    self.rec_settings.mode = mode;
+                    save = true;
+                }
+            }
+        });
+        let hint = match self.rec_settings.mode {
+            WeightMode::Manual => "Los porcentajes solo cambian cuando tú los mueves.",
+            WeightMode::Automatico => "Los porcentajes se ajustan solos según lo que escuchas, saltas o guardas.",
+            WeightMode::Hibrido => "Fija con candado lo que quieras mantener; el resto se ajusta solo.",
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(hint).color(TEXT_MUTED).size(12.0));
+        ui.add_space(14.0);
+
+        let hybrid = self.rec_settings.mode == WeightMode::Hibrido;
+        let learning = self.rec_settings.mode != WeightMode::Manual;
+        for i in 0..NUM_DIMS {
+            let dim = self.rec_settings.dims[i];
+            egui::Frame::new()
+                .fill(BG_ELEVATED)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let mut active = dim.active;
+                        if ui.checkbox(&mut active, "").changed() {
+                            self.rec_settings.dims[i].active = active;
+                            save = true;
+                        }
+                        ui.vertical(|ui| {
+                            let color = if dim.active { TEXT_PRIMARY } else { TEXT_MUTED };
+                            ui.label(RichText::new(DIM_NAMES[i]).color(color).size(14.0).strong());
+                            ui.label(RichText::new(DIM_DESCRIPTIONS[i]).color(TEXT_MUTED).size(11.5));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if hybrid {
+                                let lbl = if dim.locked { "Fijo" } else { "Libre" };
+                                if chip(ui, lbl, dim.locked).clicked() {
+                                    self.rec_settings.dims[i].locked = !dim.locked;
+                                    save = true;
+                                }
+                                ui.add_space(8.0);
+                            }
+                            let share = self.rec_settings.effective_share(i) * 100.0;
+                            ui.label(
+                                RichText::new(format!("{share:.0} %"))
+                                    .color(if dim.active { ACCENT_CYAN } else { TEXT_MUTED })
+                                    .size(15.0)
+                                    .strong(),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(dim.active, |ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(80.0);
+                        let mut w = dim.weight;
+                        let resp = ui.add(
+                            egui::Slider::new(&mut w, 0.0..=100.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        if resp.changed() {
+                            self.rec_settings.set_user_weight(i, w);
+                        }
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            save = true;
+                        }
+                        // Marca fantasma: valor que fijo el usuario frente al aprendido.
+                        let cfg = self.rec_settings.dims[i].configured;
+                        if learning && dim.active && (cfg - self.rec_settings.dims[i].weight).abs() >= 1.0 {
+                            let rect = resp.rect;
+                            let r = rect.height() / 2.5;
+                            let x = rect.left() + r + (rect.width() - 2.0 * r) * (cfg as f32 / 100.0);
+                            ui.painter().line_segment(
+                                [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
+                                Stroke::new(2.0_f32, TEXT_SECONDARY.gamma_multiply(0.6)),
+                            );
+                            let cfg_share = self.rec_settings.configured_share(i) * 100.0;
+                            ui.label(
+                                RichText::new(format!("Tu valor: {cfg_share:.0} % · aprendido: {:.0} %", self.rec_settings.effective_share(i) * 100.0))
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                            );
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if learning && outline_button(ui, "Volver a mis valores").clicked() {
+                for d in self.rec_settings.dims.iter_mut() {
+                    d.weight = d.configured;
+                }
+                save = true;
+            }
+            if outline_button(ui, "Restablecer").clicked() {
+                self.rec_settings = RecommenderSettings::default();
+                save = true;
+            }
+        });
+
+        if save {
+            self.rec_settings.save(&self.db.recommender_settings_path());
+        }
     }
 
     fn settings_sound(&mut self, ui: &mut egui::Ui) {
@@ -3513,6 +3790,7 @@ impl FreePlayGui {
 
         if let Some(track) = self.save_modal_track.clone() {
             let mut close = false;
+            let mut liked = false;
             egui::Window::new("Guardar canción")
                 .collapsible(false)
                 .resizable(false)
@@ -3522,6 +3800,7 @@ impl FreePlayGui {
                     ui.separator();
                     if ui.button("Solo en Biblioteca").clicked() {
                         let _ = self.db.upsert_song(&track);
+                        liked = true;
                         self.notify("Guardada en Biblioteca", ACCENT_GREEN);
                         close = true;
                     }
@@ -3530,6 +3809,7 @@ impl FreePlayGui {
                             let _ = self.db.add_song_to_playlist(pl.id, &track);
                             self.refresh_playlists();
                             self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
+                            liked = true;
                             close = true;
                         }
                     }
@@ -3541,6 +3821,7 @@ impl FreePlayGui {
                                 let _ = self.db.add_song_to_playlist(pl.id, &track);
                                 self.refresh_playlists();
                                 self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
+                                liked = true;
                             }
                             close = true;
                         }
@@ -3549,6 +3830,9 @@ impl FreePlayGui {
                         close = true;
                     }
                 });
+            if liked {
+                self.apply_feedback(&track.youtube_id, ListenEvent::LikeOrReplay);
+            }
             if close {
                 self.save_modal_track = None;
             }

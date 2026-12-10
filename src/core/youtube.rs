@@ -126,14 +126,14 @@ pub fn limpiar_titulo(titulo: &str) -> String {
         .to_string()
 }
 
-fn limpiar_canal(canal: &str) -> String {
+pub(crate) fn limpiar_canal(canal: &str) -> String {
     let lowered = strip_accents(&canal.to_lowercase());
     let no_noise = channel_noise_re().replace_all(&lowered, " ");
     let alnum = non_alnum_re().replace_all(&no_noise, " ");
     multi_space_re().replace_all(&alnum, " ").trim().to_string()
 }
 
-fn split_artist_song(raw_title: &str) -> Option<(String, String)> {
+pub(crate) fn split_artist_song(raw_title: &str) -> Option<(String, String)> {
     let no_brackets = brackets_re().replace_all(raw_title, " ");
     for sep in [" - ", " – ", " — ", " | "] {
         if let Some((left, right)) = no_brackets.split_once(sep) {
@@ -153,7 +153,7 @@ fn sorted_tokens(clean_text: &str) -> String {
     tokens.join(" ")
 }
 
-fn sim_ratio(a: &str, b: &str) -> f64 {
+pub(crate) fn sim_ratio(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
     }

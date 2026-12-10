@@ -8,6 +8,8 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::core::recommender::ListeningStats;
+
 const SONG_LIST_COLS: &str =
     "id, youtube_id, titulo, canal, duracion, url_permanente, ruta_local, cover_path, agregado_en";
 const PLAYLIST_SONG_COLS: &str =
@@ -269,6 +271,18 @@ impl MusicDatabase {
 
             CREATE INDEX IF NOT EXISTS idx_playlist_posicion
                 ON playlist_canciones(playlist_id, posicion);
+
+            CREATE TABLE IF NOT EXISTS historial_escucha (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                youtube_id TEXT NOT NULL,
+                artista TEXT NOT NULL DEFAULT '',
+                reproducido_en REAL NOT NULL,
+                fraccion REAL NOT NULL DEFAULT 0,
+                segundos REAL NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_historial_youtube
+                ON historial_escucha(youtube_id);
             "#,
         )?;
 
@@ -842,6 +856,56 @@ impl MusicDatabase {
             }
         }
         Ok(out)
+    }
+
+    /// Registra una escucha: `fraccion` es la parte de la cancion que sono
+    /// (0..1) y `segundos` el tiempo efectivo antes de cambiar.
+    pub fn record_listen(
+        &self,
+        youtube_id: &str,
+        artista: &str,
+        reproducido_en: f64,
+        fraccion: f64,
+        segundos: f64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO historial_escucha (youtube_id, artista, reproducido_en, fraccion, segundos)
+             VALUES (?1, ?2, ?3, ?4, ?5);",
+            params![youtube_id, artista, reproducido_en, fraccion, segundos],
+        )?;
+        Ok(())
+    }
+
+    /// Estadisticas de las ultimas escuchas para el motor de recomendaciones.
+    pub fn listening_stats(&self, limit: usize) -> Result<ListeningStats> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT youtube_id, artista, reproducido_en, fraccion, segundos
+             FROM historial_escucha ORDER BY id DESC LIMIT ?1;",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        })?;
+        let mut stats = ListeningStats::default();
+        for row in rows {
+            let (id, artista, ts, fraccion, segundos) = row?;
+            stats.add(&id, &artista, ts, fraccion, segundos);
+        }
+        Ok(stats)
+    }
+
+    pub fn recommender_settings_path(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("recomendaciones.json")
     }
 
     pub fn session_cache_path(&self) -> PathBuf {
