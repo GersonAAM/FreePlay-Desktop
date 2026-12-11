@@ -102,6 +102,69 @@ fn like_pattern(query: &str) -> String {
     out
 }
 
+/// Criterio con el que se muestran y reproducen las canciones de una playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlaylistSort {
+    /// Las agregadas mas recientemente primero.
+    #[default]
+    Recent,
+    Oldest,
+    Title,
+    Artist,
+    /// Orden manual definido en el modo edicion.
+    Custom,
+}
+
+impl PlaylistSort {
+    pub const ALL: [PlaylistSort; 5] = [
+        PlaylistSort::Recent,
+        PlaylistSort::Oldest,
+        PlaylistSort::Title,
+        PlaylistSort::Artist,
+        PlaylistSort::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistSort::Recent => "Agregadas recientemente",
+            PlaylistSort::Oldest => "Más antiguas primero",
+            PlaylistSort::Title => "Título (A-Z)",
+            PlaylistSort::Artist => "Artista (A-Z)",
+            PlaylistSort::Custom => "Orden personalizado",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            PlaylistSort::Recent => "recientes",
+            PlaylistSort::Oldest => "antiguas",
+            PlaylistSort::Title => "titulo",
+            PlaylistSort::Artist => "artista",
+            PlaylistSort::Custom => "personalizado",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|s| s.key() == key).unwrap_or_default()
+    }
+
+    /// Clausula `ORDER BY` sobre `playlist_canciones pc JOIN canciones c`.
+    /// Las filas sin `agregada_en` (anteriores a la columna) cuentan como las
+    /// mas antiguas y se ordenan por posicion. Las agregadas en el mismo
+    /// instante (una importacion) conservan su orden original.
+    fn order_sql(self) -> &'static str {
+        match self {
+            PlaylistSort::Recent => {
+                "pc.agregada_en DESC, CASE WHEN pc.agregada_en IS NULL THEN -pc.posicion ELSE pc.posicion END ASC"
+            }
+            PlaylistSort::Oldest => "pc.agregada_en ASC, pc.posicion ASC",
+            PlaylistSort::Title => "fp_norm(c.titulo) ASC, fp_norm(c.canal) ASC, pc.posicion ASC",
+            PlaylistSort::Artist => "fp_norm(c.canal) ASC, fp_norm(c.titulo) ASC, pc.posicion ASC",
+            PlaylistSort::Custom => "pc.posicion ASC",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: i64,
@@ -113,6 +176,8 @@ pub struct Playlist {
     pub pinned: bool,
     #[serde(default)]
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub orden: PlaylistSort,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -304,6 +369,7 @@ impl MusicDatabase {
                 nombre TEXT NOT NULL UNIQUE,
                 offline INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                orden TEXT NOT NULL DEFAULT 'recientes',
                 creada_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -311,6 +377,7 @@ impl MusicDatabase {
                 playlist_id INTEGER NOT NULL,
                 cancion_id INTEGER NOT NULL,
                 posicion INTEGER NOT NULL,
+                agregada_en DATETIME DEFAULT NULL,
                 PRIMARY KEY (playlist_id, cancion_id),
                 FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
                 FOREIGN KEY (cancion_id) REFERENCES canciones(id) ON DELETE CASCADE
@@ -371,6 +438,10 @@ impl MusicDatabase {
         if !pl_cols.contains("pinned") {
             Self::add_column_if_missing(&conn, "playlists", "pinned INTEGER NOT NULL DEFAULT 0")?;
         }
+        if !pl_cols.contains("orden") {
+            Self::add_column_if_missing(&conn, "playlists", "orden TEXT NOT NULL DEFAULT 'recientes'")?;
+        }
+        Self::add_column_if_missing(&conn, "playlist_canciones", "agregada_en DATETIME DEFAULT NULL")?;
         Self::prune_history(&conn)?;
         Ok(())
     }
@@ -710,7 +781,7 @@ impl MusicDatabase {
         conn.execute("INSERT INTO playlists (nombre) VALUES (?1);", params![clean])?;
         let id = conn.last_insert_rowid();
         let pl = conn.query_row(
-            "SELECT id, nombre, offline, pinned, creada_en, cover_path FROM playlists WHERE id = ?1;",
+            "SELECT id, nombre, offline, pinned, orden, creada_en, cover_path FROM playlists WHERE id = ?1;",
             params![id],
             |r| {
                 Ok(Playlist {
@@ -721,6 +792,7 @@ impl MusicDatabase {
                     offline: r.get::<_, i64>("offline")? != 0,
                     pinned: r.get::<_, i64>("pinned")? != 0,
                     cover_path: r.get("cover_path")?,
+                    orden: PlaylistSort::from_key(&r.get::<_, String>("orden")?),
                 })
             },
         )?;
@@ -732,7 +804,7 @@ impl MusicDatabase {
         let pl = conn
             .query_row(
                 r#"
-                SELECT p.id, p.nombre, p.offline, p.pinned, p.creada_en, p.cover_path,
+                SELECT p.id, p.nombre, p.offline, p.pinned, p.orden, p.creada_en, p.cover_path,
                        COUNT(pc.cancion_id) AS total_canciones
                 FROM playlists p
                 LEFT JOIN playlist_canciones pc ON pc.playlist_id = p.id
@@ -750,6 +822,7 @@ impl MusicDatabase {
                         offline: r.get::<_, i64>("offline")? != 0,
                         pinned: r.get::<_, i64>("pinned")? != 0,
                         cover_path: r.get("cover_path")?,
+                        orden: PlaylistSort::from_key(&r.get::<_, String>("orden")?),
                     })
                 },
             )
@@ -771,6 +844,15 @@ impl MusicDatabase {
         conn.execute(
             "UPDATE playlists SET pinned = ?1 WHERE id = ?2;",
             params![if pinned { 1 } else { 0 }, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_playlist_sort(&self, playlist_id: i64, sort: PlaylistSort) -> Result<()> {
+        let conn = self.conn.lock_safe();
+        conn.execute(
+            "UPDATE playlists SET orden = ?1 WHERE id = ?2;",
+            params![sort.key(), playlist_id],
         )?;
         Ok(())
     }
@@ -798,7 +880,7 @@ impl MusicDatabase {
         let conn = self.conn.lock_safe();
         let mut stmt = conn.prepare(
             r#"
-            SELECT p.id, p.nombre, p.offline, p.pinned, p.creada_en, p.cover_path,
+            SELECT p.id, p.nombre, p.offline, p.pinned, p.orden, p.creada_en, p.cover_path,
                    COUNT(pc.cancion_id) AS total_canciones
             FROM playlists p
             LEFT JOIN playlist_canciones pc ON pc.playlist_id = p.id
@@ -816,6 +898,7 @@ impl MusicDatabase {
                 offline: r.get::<_, i64>("offline")? != 0,
                 pinned: r.get::<_, i64>("pinned")? != 0,
                 cover_path: r.get("cover_path")?,
+                orden: PlaylistSort::from_key(&r.get::<_, String>("orden")?),
             })
         })?;
         let mut out = Vec::new();
@@ -846,7 +929,7 @@ impl MusicDatabase {
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO playlist_canciones (playlist_id, cancion_id, posicion) VALUES (?1, ?2, ?3);",
+            "INSERT INTO playlist_canciones (playlist_id, cancion_id, posicion, agregada_en) VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP);",
             params![playlist_id, saved_id, next_pos],
         )?;
         if !saved.ruta_local.as_deref().is_some_and(|p| Path::new(p).is_file()) {
@@ -904,10 +987,18 @@ impl MusicDatabase {
     pub fn get_playlist_songs(&self, playlist_id: i64, search_query: &str) -> Result<Vec<Track>> {
         let query = search_query.trim();
         let conn = self.conn.lock_safe();
+        let sort = conn
+            .query_row("SELECT orden FROM playlists WHERE id = ?1;", params![playlist_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|k| PlaylistSort::from_key(&k))
+            .unwrap_or_default();
+        let order = sort.order_sql();
         let mut out = Vec::new();
         if query.is_empty() {
             let sql = format!(
-                "SELECT {PLAYLIST_SONG_COLS} FROM playlist_canciones pc JOIN canciones c ON c.id = pc.cancion_id WHERE pc.playlist_id = ?1 ORDER BY pc.posicion ASC;"
+                "SELECT {PLAYLIST_SONG_COLS} FROM playlist_canciones pc JOIN canciones c ON c.id = pc.cancion_id WHERE pc.playlist_id = ?1 ORDER BY {order};"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![playlist_id], Self::row_to_track)?;
@@ -917,7 +1008,7 @@ impl MusicDatabase {
         } else {
             let pattern = like_pattern(query);
             let sql = format!(
-                "SELECT {PLAYLIST_SONG_COLS} FROM playlist_canciones pc JOIN canciones c ON c.id = pc.cancion_id WHERE pc.playlist_id = ?1 AND (fp_norm(c.titulo) LIKE ?2 ESCAPE '\\' OR fp_norm(c.canal) LIKE ?2 ESCAPE '\\') ORDER BY pc.posicion ASC;"
+                "SELECT {PLAYLIST_SONG_COLS} FROM playlist_canciones pc JOIN canciones c ON c.id = pc.cancion_id WHERE pc.playlist_id = ?1 AND (fp_norm(c.titulo) LIKE ?2 ESCAPE '\\' OR fp_norm(c.canal) LIKE ?2 ESCAPE '\\') ORDER BY {order};"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![playlist_id, pattern], Self::row_to_track)?;
@@ -1167,14 +1258,42 @@ mod tests {
                 saved.id.unwrap()
             })
             .collect();
+        let order_of = |db: &MusicDatabase| -> Vec<String> {
+            db.get_playlist_songs(pl.id, "")
+                .unwrap()
+                .into_iter()
+                .map(|t| t.youtube_id)
+                .collect()
+        };
+
+        // Por defecto, las agregadas mas recientemente van primero; las del
+        // mismo instante conservan el orden en que se agregaron
+        assert_eq!(db.get_playlist(pl.id).unwrap().unwrap().orden, PlaylistSort::Recent);
+        {
+            let conn = db.conn.lock_safe();
+            conn.execute(
+                "UPDATE playlist_canciones SET agregada_en = '2020-01-01 00:00:00' WHERE playlist_id = ?1 AND cancion_id = ?2;",
+                params![pl.id, saved.id.unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE playlist_canciones SET agregada_en = '2030-01-01 00:00:00' WHERE playlist_id = ?1 AND cancion_id = ?2;",
+                params![pl.id, ids[1]],
+            )
+            .unwrap();
+        }
+        assert_eq!(order_of(&db), ["bbb22222222", "aaa11111111", "ccc33333333", "abc12345678"]);
+        db.set_playlist_sort(pl.id, PlaylistSort::Oldest).unwrap();
+        assert_eq!(order_of(&db), ["abc12345678", "aaa11111111", "ccc33333333", "bbb22222222"]);
+        db.set_playlist_sort(pl.id, PlaylistSort::Title).unwrap();
+        assert_eq!(order_of(&db), ["aaa11111111", "bbb22222222", "ccc33333333", "abc12345678"]);
+        db.set_playlist_sort(pl.id, PlaylistSort::Artist).unwrap();
+        assert_eq!(order_of(&db), ["aaa11111111", "bbb22222222", "ccc33333333", "abc12345678"]);
+
+        db.set_playlist_sort(pl.id, PlaylistSort::Custom).unwrap();
+        assert_eq!(db.get_playlist(pl.id).unwrap().unwrap().orden, PlaylistSort::Custom);
         db.set_playlist_order(pl.id, &[ids[2], saved.id.unwrap(), ids[0]]).unwrap();
-        let order: Vec<String> = db
-            .get_playlist_songs(pl.id, "")
-            .unwrap()
-            .into_iter()
-            .map(|t| t.youtube_id)
-            .collect();
-        assert_eq!(order, ["ccc33333333", "abc12345678", "aaa11111111"]);
+        assert_eq!(order_of(&db), ["ccc33333333", "abc12345678", "aaa11111111"]);
 
         // Busqueda insensible a tildes y con comodines literales
         let acento = Track::new("ddd44444444", "Canción de Prueba", "Árbol", 100, "https://www.youtube.com/watch?v=ddd44444444");

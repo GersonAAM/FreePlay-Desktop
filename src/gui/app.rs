@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
 use crate::core::covers::{build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file};
 use crate::core::database::{
-    format_seconds, MusicDatabase, Playlist, Track,
+    format_seconds, MusicDatabase, Playlist, PlaylistSort, Track,
 };
 use crate::core::lyrics::{
     find_active_line_index, is_verified_lyrics_payload, parse_lyrics_payload, tag_verified_lyrics,
@@ -83,7 +83,8 @@ struct PlaylistEdit {
     playlist_id: i64,
     name: String,
     tracks: Vec<Track>,
-    original_len: usize,
+    /// Orden con el que se abrio la edicion, para saber si se reordeno.
+    original_ids: Vec<i64>,
     drag_from: Option<usize>,
     drop_at: Option<usize>,
 }
@@ -2636,6 +2637,7 @@ impl FreePlayGui {
         let mut start_edit = false;
         let mut save_edit = false;
         let mut cancel_edit = false;
+        let mut new_sort: Option<PlaylistSort> = None;
         let mut pl_actions = Vec::new();
         ui.horizontal(|ui| {
             let side = 148.0;
@@ -2750,6 +2752,16 @@ impl FreePlayGui {
                         {
                             pl_actions.push(PlaylistAction::Share(pl.id));
                         }
+                        let sort_resp = outline_button(ui, &format!("Ordenar: {}  ▾", pl.orden.label()))
+                            .on_hover_text("Cambiar el orden de las canciones");
+                        egui::Popup::menu(&sort_resp).show(|ui| {
+                            ui.set_min_width(210.0);
+                            for sort in PlaylistSort::ALL {
+                                if ui.selectable_label(pl.orden == sort, sort.label()).clicked() && pl.orden != sort {
+                                    new_sort = Some(sort);
+                                }
+                            }
+                        });
                     }
                 });
             });
@@ -2761,7 +2773,7 @@ impl FreePlayGui {
                 self.playlist_edit = Some(PlaylistEdit {
                     playlist_id: pl.id,
                     name: pl.nombre.clone(),
-                    original_len: tracks.len(),
+                    original_ids: tracks.iter().filter_map(|t| t.id).collect(),
                     tracks,
                     drag_from: None,
                     drop_at: None,
@@ -2770,6 +2782,15 @@ impl FreePlayGui {
         }
         if save_edit {
             self.save_playlist_edit();
+        }
+        if let (Some(sort), Some(id)) = (new_sort, playlist_id) {
+            match self.db.set_playlist_sort(id, sort) {
+                Ok(()) => {
+                    self.refresh_playlists();
+                    self.refresh_visible_collection(Some(id));
+                }
+                Err(e) => self.notify(&format!("No se pudo cambiar el orden: {e}"), ACCENT_RED),
+            }
         }
         if cancel_edit {
             self.playlist_edit = None;
@@ -2944,7 +2965,27 @@ impl FreePlayGui {
             }
         }
         let ids: Vec<i64> = edit.tracks.iter().filter_map(|t| t.id).collect();
-        if let Err(e) = self.db.set_playlist_order(pl_id, &ids) {
+        let kept: HashSet<i64> = ids.iter().copied().collect();
+        let original_kept: Vec<i64> = edit.original_ids.iter().copied().filter(|id| kept.contains(id)).collect();
+        // Reordenar a mano fija el orden personalizado; si solo se quitaron
+        // canciones se respeta el orden que ya tenia la playlist.
+        let reordered = ids != original_kept;
+        let was_custom = self
+            .playlists
+            .iter()
+            .find(|p| p.id == pl_id)
+            .is_some_and(|p| p.orden == PlaylistSort::Custom);
+        let result = if reordered {
+            self.db
+                .set_playlist_order(pl_id, &ids)
+                .and_then(|_| self.db.set_playlist_sort(pl_id, PlaylistSort::Custom))
+        } else {
+            edit.original_ids
+                .iter()
+                .filter(|id| !kept.contains(id))
+                .try_for_each(|id| self.db.remove_song_from_playlist(pl_id, *id))
+        };
+        if let Err(e) = result {
             self.notify(&format!("No se pudo guardar el orden: {e}"), ACCENT_RED);
             self.playlist_edit = Some(edit);
             return;
@@ -2953,12 +2994,14 @@ impl FreePlayGui {
         if let Some(pl) = self.db.get_playlist(pl_id).ok().flatten() {
             self.load_playlist(&pl, "");
         }
-        let removed = edit.original_len.saturating_sub(edit.tracks.len());
-        let msg = if removed > 0 {
-            format!("Playlist guardada · {removed} canciones quitadas")
-        } else {
-            "Playlist guardada".to_string()
-        };
+        let removed = edit.original_ids.len().saturating_sub(ids.len());
+        let mut msg = "Playlist guardada".to_string();
+        if removed > 0 {
+            msg.push_str(&format!(" · {removed} canciones quitadas"));
+        }
+        if reordered && !was_custom {
+            msg.push_str(" · Orden personalizado");
+        }
         self.notify(&msg, ACCENT_GREEN);
     }
 
