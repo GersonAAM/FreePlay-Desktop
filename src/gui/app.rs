@@ -24,6 +24,7 @@ use crate::core::player::{
     EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
 };
 use crate::core::importer::{self, ImportSource, ImportedTracks};
+use crate::core::home::{self, HomeAlbum, HomeFeed};
 use crate::core::{net, share};
 use crate::core::recommender::{
     artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext, RecommenderSettings,
@@ -76,6 +77,8 @@ const IMPORT_CONCURRENCY: usize = 4;
 const REPAINT_ANIMATION: Duration = Duration::from_millis(16);
 const REPAINT_PLAYING: Duration = Duration::from_millis(250);
 const REPAINT_ROW_ANIMATION: Duration = Duration::from_millis(50);
+/// Cada cuanto se comprueba si el contenido del Inicio esta desactualizado.
+const HOME_RECHECK: Duration = Duration::from_secs(30 * 60);
 
 /// Modo edicion de una playlist: nombre, portada y orden de canciones.
 /// Los cambios de nombre y orden se aplican al pulsar Guardar.
@@ -116,6 +119,8 @@ enum ViewKind {
     Lyrics,
     Visualizer,
     Playlist,
+    /// Album o sencillo de un artista, abierto desde el Inicio.
+    Album,
     SearchResults,
     Settings,
 }
@@ -229,6 +234,8 @@ enum GuiEvent {
         target: CoverTarget,
         result: Option<std::result::Result<PathBuf, String>>,
     },
+    /// Contenido nuevo del Inicio; `None` si el guardado sigue vigente.
+    HomeFeedDone(Option<Box<HomeFeed>>),
 }
 
 /// Emisor de eventos hacia la interfaz que ademas la despierta, para que la
@@ -347,6 +354,11 @@ struct FreePlayGui {
     /// Sub-puntajes de las canciones que propuso la radio, para aprender de ellas.
     rec_scores: HashMap<String, DimScores>,
     listening_now: Option<ActiveListen>,
+
+    home_feed: Arc<HomeFeed>,
+    home_loading: bool,
+    home_checked_at: Option<Instant>,
+    active_album: Option<HomeAlbum>,
 }
 
 /// Cancion que esta sonando, para medir cuanto se escucho al cambiar.
@@ -395,7 +407,12 @@ impl FreePlayGui {
         let covers = CoverCache::new(rt.clone());
 
         let rec_settings = RecommenderSettings::load(&db.recommender_settings_path());
+        let home_feed = Arc::new(HomeFeed::load(&db.home_feed_path()));
         let mut app = Self {
+            home_feed,
+            home_loading: false,
+            home_checked_at: None,
+            active_album: None,
             rec_settings,
             rec_scores: HashMap::new(),
             listening_now: None,
@@ -1172,7 +1189,7 @@ impl FreePlayGui {
                     self.trigger_radio(chosen, rtok, false);
                 }
             }
-            ViewKind::Explore | ViewKind::Library | ViewKind::Playlist => {
+            ViewKind::Explore | ViewKind::Library | ViewKind::Playlist | ViewKind::Album => {
                 self.auto_radio_enabled = false;
                 self.radio_token += 1;
                 let tracks = self.displayed_tracks.clone();
@@ -1270,6 +1287,12 @@ impl FreePlayGui {
     fn process_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                GuiEvent::HomeFeedDone(feed) => {
+                    self.home_loading = false;
+                    if let Some(feed) = feed {
+                        self.home_feed = Arc::new(*feed);
+                    }
+                }
                 GuiEvent::PlaybackFailed { track, message } => {
                     self.handle_playback_failure(track, message);
                     if self.active_view == ViewKind::Queue {
@@ -1664,6 +1687,91 @@ impl FreePlayGui {
             self.load_queue();
         }
         self.sync_capture_engine();
+    }
+
+    /// Reproduce `tracks` empezando por `index`, como cola fija.
+    fn play_tracks_at(&mut self, mut tracks: Vec<Track>, index: usize) {
+        if index >= tracks.len() {
+            return;
+        }
+        let _ = self.db.hydrate_local_paths(&mut tracks);
+        self.auto_radio_enabled = false;
+        self.radio_token += 1;
+        if let Some(chosen) = self.player.set_queue_and_select(tracks, index) {
+            self.start_playback(chosen, 0.0);
+        }
+    }
+
+    /// Pide en segundo plano lo nuevo de tus artistas. Sin `force` solo se
+    /// consulta YouTube si lo guardado es viejo o tus artistas cambiaron.
+    fn refresh_home(&mut self, force: bool) {
+        if self.home_loading || net::is_offline() {
+            return;
+        }
+        if !force && self.home_checked_at.is_some_and(|t| t.elapsed() < HOME_RECHECK) {
+            return;
+        }
+        self.home_checked_at = Some(Instant::now());
+        self.home_loading = true;
+        let (yt, db, tx) = (self.yt.clone(), self.db.clone(), self.tx.clone());
+        let prev = self.home_feed.clone();
+        self.rt.spawn(async move {
+            let stats = db.listening_stats(5000).unwrap_or_default();
+            let library = db.get_all_songs("").unwrap_or_default();
+            let keys = home::top_artists(&stats, &library, home::HOME_ARTISTS);
+            let now = unix_now();
+            if keys.is_empty() || (!force && !prev.is_stale(&keys, now)) {
+                let _ = tx.send(GuiEvent::HomeFeedDone(None));
+                return;
+            }
+            let feed = home::build_feed(&yt, keys, prev.channels.clone(), now).await;
+            // Sin resultados suele ser un fallo de red: se conserva lo anterior.
+            if feed.is_empty() && !prev.is_empty() {
+                let _ = tx.send(GuiEvent::HomeFeedDone(None));
+                return;
+            }
+            feed.save(&db.home_feed_path());
+            let _ = tx.send(GuiEvent::HomeFeedDone(Some(Box::new(feed))));
+        });
+    }
+
+    fn open_album(&mut self, album: HomeAlbum) {
+        let mut tracks = album.tracks.clone();
+        let _ = self.db.hydrate_local_paths(&mut tracks);
+        self.displayed_tracks = tracks;
+        self.active_album = Some(album);
+        self.active_view = ViewKind::Album;
+        self.active_playlist_id = None;
+        self.active_playlist_name.clear();
+        self.sync_capture_engine();
+    }
+
+    /// Guarda el album abierto como playlist. Si ya existe una con su nombre,
+    /// la abre en lugar de duplicarla.
+    fn save_album_as_playlist(&mut self) {
+        let Some(album) = self.active_album.clone() else {
+            return;
+        };
+        let name = album.title.trim().to_string();
+        if let Some(pl) = self.playlists.iter().find(|p| p.nombre.eq_ignore_ascii_case(&name)).cloned() {
+            self.notify(&format!("Ya tienes una playlist llamada '{}'", pl.nombre), ACCENT_CYAN);
+            self.load_playlist(&pl, "");
+            return;
+        }
+        let pl = match self.db.create_playlist(&name) {
+            Ok(pl) => pl,
+            Err(e) => {
+                self.notify(&playlist_name_error(&e, &name), ACCENT_RED);
+                return;
+            }
+        };
+        let added = album
+            .tracks
+            .iter()
+            .filter(|t| self.db.add_song_to_playlist(pl.id, t).unwrap_or(false))
+            .count();
+        self.refresh_playlists();
+        self.notify(&format!("'{}' guardado como playlist · {added} canciones", pl.nombre), ACCENT_GREEN);
     }
 
     fn play_tracks_from_start(&mut self, tracks: Vec<Track>) {
@@ -2329,7 +2437,7 @@ impl FreePlayGui {
     fn view_tint(&mut self) -> Color32 {
         let art = match self.active_view {
             ViewKind::Playlist => self.active_playlist_id.and_then(|id| self.playlist_art(id)),
-            ViewKind::Library => self
+            ViewKind::Library | ViewKind::Album => self
                 .displayed_tracks
                 .first()
                 .cloned()
@@ -2396,8 +2504,10 @@ impl FreePlayGui {
                 ui.add_space(20.0);
 
                 match self.active_view {
-                    ViewKind::Explore => {
-                        self.render_explore(ui);
+                    ViewKind::Explore => self.render_explore(ui),
+                    ViewKind::Album => {
+                        self.render_album_header(ui);
+                        ui.add_space(18.0);
                         self.render_track_list(ui);
                     }
                     ViewKind::Library => {
@@ -2534,86 +2644,256 @@ impl FreePlayGui {
     }
 
     fn render_explore(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Inicio").size(34.0).color(TEXT_PRIMARY).strong());
-        ui.label(
-            RichText::new("Tu música, sin límites: busca en YouTube, activa la Radio Anti-Clones o escucha tus playlists offline.")
-                .color(TEXT_SECONDARY)
-                .size(13.5),
-        );
-        ui.add_space(18.0);
+        self.refresh_home(false);
+        let feed = self.home_feed.clone();
+        let loading = self.home_loading;
+        let recent: Vec<Track> = self.displayed_tracks.iter().take(12).cloned().collect();
 
-        if !self.playlists.is_empty() {
-            ui.label(RichText::new("Tus playlists").size(19.0).color(TEXT_PRIMARY).strong());
-            ui.add_space(8.0);
-            let mut open: Option<Playlist> = None;
-            let mut play: Option<i64> = None;
-            let mut pl_actions = Vec::new();
-            egui::ScrollArea::horizontal()
-                .id_salt("explore_playlists")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let playlists = self.playlists.clone();
+        let mut refresh = false;
+        let mut see_library = false;
+        let mut play: Option<(Vec<Track>, usize)> = None;
+        let mut open_album: Option<HomeAlbum> = None;
+        let mut row_actions: Vec<RowAction> = Vec::new();
+        let mut open_pl: Option<Playlist> = None;
+        let mut play_pl: Option<i64> = None;
+        let mut pl_actions = Vec::new();
+
+        egui::ScrollArea::vertical()
+            .id_salt("home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Inicio").size(34.0).color(TEXT_PRIMARY).strong());
+                        ui.label(
+                            RichText::new("Lo nuevo de los artistas que escuchas, sus álbumes y tus playlists.")
+                                .color(TEXT_SECONDARY)
+                                .size(13.5),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if loading { "Actualizando…" } else { "Actualizar" };
+                        let resp = outline_button(ui, label).on_hover_text("Buscar lanzamientos nuevos de tus artistas");
+                        if resp.clicked() && !loading {
+                            refresh = true;
+                        }
+                    });
+                });
+                ui.add_space(22.0);
+
+                // Lo nuevo de tus artistas
+                home_section(ui, "Lo nuevo de tus artistas", "Canciones de sus lanzamientos más recientes");
+                if feed.new_tracks.is_empty() {
+                    self.home_placeholder(ui, loading);
+                } else {
+                    let tracks = &feed.new_tracks;
+                    card_row(ui, "home_new", |ui| {
+                        for (i, t) in tracks.iter().enumerate() {
+                            let art = self.cover_for(t);
+                            let (resp, play_hit) =
+                                media_card(ui, ("home_new", i), art.as_ref(), &t.titulo, &t.canal);
+                            track_card_menu(&resp, t, &mut row_actions);
+                            if play_hit || resp.clicked() {
+                                play = Some((tracks.clone(), i));
+                            }
+                        }
+                    });
+                }
+                ui.add_space(22.0);
+
+                // Albumes y sencillos
+                if !feed.albums.is_empty() || (loading && feed.is_empty()) {
+                    home_section(ui, "Álbumes y sencillos", "Ábrelos como una playlist o guárdalos en tu biblioteca");
+                    if feed.albums.is_empty() {
+                        self.home_placeholder(ui, loading);
+                    } else {
+                        card_row(ui, "home_albums", |ui| {
+                            for (i, album) in feed.albums.iter().enumerate() {
+                                let art = album.tracks.first().and_then(|t| self.cover_for(t));
+                                let sub = format!("{} · {}", album.kind_label(), album.artist);
+                                let (resp, play_hit) =
+                                    media_card(ui, ("home_album", i), art.as_ref(), &album.title, &sub);
+                                if play_hit {
+                                    play = Some((album.tracks.clone(), 0));
+                                } else if resp.clicked() {
+                                    open_album = Some(album.clone());
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(22.0);
+                }
+
+                // Tus playlists
+                if !self.playlists.is_empty() {
+                    home_section(ui, "Tus playlists", "");
+                    let playlists = self.playlists.clone();
+                    card_row(ui, "home_playlists", |ui| {
                         for pl in playlists.iter() {
-                            let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::click());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            let hovered = resp.hovered();
-                            if hovered {
-                                ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(12));
-                            }
-                            let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
-                            soft_shadow(ui.painter(), cover, 10, 20, 120);
                             let art = self.playlist_art(pl.id);
-                            paint_cover(ui, cover, art.as_ref(), 10, &pl.nombre);
-                            if pl.pinned {
+                            let sub = format!("{} canciones", pl.total_canciones);
+                            let (resp, play_hit) =
+                                media_card(ui, ("home_pl", pl.id), art.as_ref(), &pl.nombre, &sub);
+                            if pl.pinned && ui.is_rect_visible(resp.rect) {
+                                let cover = Rect::from_min_size(resp.rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
                                 let badge = Rect::from_center_size(cover.right_top() + vec2(-14.0, 14.0), Vec2::splat(22.0));
                                 ui.painter().circle_filled(badge.center(), 11.0, Color32::from_black_alpha(170));
                                 paint_icon(ui.painter(), badge.shrink(4.0), Icon::Pin, ACCENT_PRIMARY);
                             }
-                            let painter = ui.painter();
-                            painter.galley(
-                                pos2(cover.left(), cover.bottom() + 9.0),
-                                trunc_galley(ui, &pl.nombre, 13.5, TEXT_PRIMARY, cover.width()),
-                                TEXT_PRIMARY,
-                            );
-                            painter.galley(
-                                pos2(cover.left(), cover.bottom() + 28.0),
-                                trunc_galley(ui, &format!("{} canciones", pl.total_canciones), 11.5, TEXT_MUTED, cover.width()),
-                                TEXT_MUTED,
-                            );
-                            let mut play_hit = false;
-                            if hovered {
-                                let btn = Rect::from_center_size(cover.right_bottom() - vec2(26.0, 26.0), Vec2::splat(40.0));
-                                let mut child = ui.new_child(
-                                    UiBuilder::new().max_rect(btn).id_salt(("pl_card_play", pl.id)),
-                                );
-                                play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE).clicked();
-                            }
                             self.show_playlist_context_menu(&resp, pl, &mut pl_actions);
                             if play_hit {
-                                play = Some(pl.id);
-                            } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                open = Some(pl.clone());
+                                play_pl = Some(pl.id);
+                            } else if resp.clicked() {
+                                open_pl = Some(pl.clone());
                             }
                         }
                     });
-                });
-            self.apply_playlist_actions(pl_actions);
-            if let Some(pl) = open {
-                self.load_playlist(&pl, "");
-                return;
-            }
-            if let Some(id) = play {
-                let tracks = self.db.get_playlist_songs(id, "").unwrap_or_default();
-                self.play_tracks_from_start(tracks);
-            }
-            ui.add_space(14.0);
+                    ui.add_space(22.0);
+                }
+
+                // Agregadas recientemente
+                if !recent.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| home_section(ui, "Agregadas recientemente", "Lo último que guardaste"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if outline_button(ui, "Ver biblioteca").clicked() {
+                                see_library = true;
+                            }
+                        });
+                    });
+                    card_row(ui, "home_recent", |ui| {
+                        for (i, t) in recent.iter().enumerate() {
+                            let art = self.cover_for(t);
+                            let (resp, play_hit) =
+                                media_card(ui, ("home_recent", i), art.as_ref(), &t.titulo, &t.canal);
+                            track_card_menu(&resp, t, &mut row_actions);
+                            if play_hit || resp.clicked() {
+                                play = Some((self.displayed_tracks.clone(), i));
+                            }
+                        }
+                    });
+                } else if feed.is_empty() && !loading {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Busca en YouTube y guarda tus canciones favoritas: tu Inicio se irá llenando con lo que escuchas.")
+                            .color(TEXT_MUTED)
+                            .size(13.0),
+                    );
+                }
+                ui.add_space(12.0);
+            });
+
+        if refresh {
+            self.refresh_home(true);
         }
-        ui.label(RichText::new("Agregadas recientemente").size(19.0).color(TEXT_PRIMARY).strong());
-        ui.add_space(6.0);
+        for a in row_actions {
+            self.apply_row_action(a);
+        }
+        self.apply_playlist_actions(pl_actions);
+        if let Some((tracks, i)) = play {
+            self.play_tracks_at(tracks, i);
+        }
+        if let Some(id) = play_pl {
+            let tracks = self.db.get_playlist_songs(id, "").unwrap_or_default();
+            self.play_tracks_from_start(tracks);
+        }
+        if see_library {
+            self.load_library("");
+        } else if let Some(pl) = open_pl {
+            self.load_playlist(&pl, "");
+        } else if let Some(album) = open_album {
+            self.open_album(album);
+        }
+    }
+
+    /// Hueco de una seccion del Inicio: tarjetas en carga o un aviso.
+    fn home_placeholder(&self, ui: &mut egui::Ui, loading: bool) {
+        if loading {
+            let t = self.start_instant.elapsed().as_secs_f32();
+            let alpha = (10.0 + 8.0 * (t * 3.0).sin()) as u8;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for _ in 0..6 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::hover());
+                    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
+                    let p = ui.painter();
+                    p.rect_filled(cover, CornerRadius::same(10), Color32::from_white_alpha(alpha));
+                    let line = |y: f32, w: f32| Rect::from_min_size(pos2(cover.left(), cover.bottom() + y), vec2(w, 9.0));
+                    p.rect_filled(line(11.0, 110.0), CornerRadius::same(4), Color32::from_white_alpha(alpha));
+                    p.rect_filled(line(30.0, 70.0), CornerRadius::same(4), Color32::from_white_alpha(alpha / 2));
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        } else {
+            let msg = if net::is_offline() {
+                "Sin conexión: conéctate para ver lo nuevo de tus artistas."
+            } else {
+                "Escucha y guarda música: aquí aparecerán los lanzamientos de los artistas que más escuchas."
+            };
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(msg).color(TEXT_SECONDARY).size(13.0));
+            });
+        }
+    }
+
+    fn render_album_header(&mut self, ui: &mut egui::Ui) {
+        let Some(album) = self.active_album.clone() else {
+            return;
+        };
+        let art = album.tracks.first().and_then(|t| self.cover_for(t));
+        let mut play_all = false;
+        let mut save = false;
+        let saved = self.playlists.iter().any(|p| p.nombre.eq_ignore_ascii_case(album.title.trim()));
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(148.0), Sense::hover());
+            soft_shadow(ui.painter(), rect, 12, 36, 160);
+            paint_cover(ui, rect, art.as_ref(), 12, &album.title);
+            ui.add_space(22.0);
+            ui.vertical(|ui| {
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new(album.kind_label().to_uppercase())
+                        .size(11.5)
+                        .color(TEXT_SECONDARY)
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(&album.title).size(38.0).color(TEXT_PRIMARY).strong()).truncate(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} canciones · {}",
+                        album.artist,
+                        album.tracks.len(),
+                        human_duration(album.total_secs())
+                    ))
+                    .size(13.0)
+                    .color(TEXT_SECONDARY),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if round_fill_button(ui, Icon::Play, 50.0, ACCENT_PRIMARY, Color32::WHITE)
+                        .on_hover_text("Reproducir")
+                        .clicked()
+                    {
+                        play_all = true;
+                    }
+                    let label = if saved { "Abrir playlist guardada" } else { "Guardar como playlist" };
+                    if outline_button(ui, label).clicked() {
+                        save = true;
+                    }
+                });
+            });
+        });
+        if play_all {
+            let tracks = self.displayed_tracks.clone();
+            self.play_tracks_from_start(tracks);
+        }
+        if save {
+            self.save_album_as_playlist();
+        }
     }
 
     fn render_collection_header(&mut self, ui: &mut egui::Ui, playlist_id: Option<i64>) {
@@ -4510,6 +4790,83 @@ fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
         if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Titulo de una seccion del Inicio.
+fn home_section(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).size(20.0).color(TEXT_PRIMARY).strong());
+    if !subtitle.is_empty() {
+        ui.label(RichText::new(subtitle).size(12.5).color(TEXT_SECONDARY));
+    }
+    ui.add_space(8.0);
+}
+
+/// Fila horizontal desplazable de tarjetas.
+fn card_row(ui: &mut egui::Ui, salt: &str, add_cards: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt(salt)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                add_cards(ui);
+            });
+        });
+}
+
+/// Tarjeta con portada, titulo y subtitulo. Devuelve la respuesta de la
+/// tarjeta y si se pulso su boton de reproducir.
+fn media_card(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash,
+    art: Option<&CoverArt>,
+    title: &str,
+    subtitle: &str,
+) -> (egui::Response, bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return (resp, false);
+    }
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(12));
+    }
+    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
+    soft_shadow(ui.painter(), cover, 10, 20, 120);
+    paint_cover(ui, cover, art, 10, title);
+    let painter = ui.painter();
+    painter.galley(
+        pos2(cover.left(), cover.bottom() + 9.0),
+        trunc_galley(ui, title, 13.5, TEXT_PRIMARY, cover.width()),
+        TEXT_PRIMARY,
+    );
+    painter.galley(
+        pos2(cover.left(), cover.bottom() + 28.0),
+        trunc_galley(ui, subtitle, 11.5, TEXT_MUTED, cover.width()),
+        TEXT_MUTED,
+    );
+    let mut play_hit = false;
+    if hovered {
+        let btn = Rect::from_center_size(cover.right_bottom() - vec2(26.0, 26.0), Vec2::splat(40.0));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(btn).id_salt(salt));
+        play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE).clicked();
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    (resp, play_hit)
+}
+
+/// Menu contextual de una tarjeta de cancion.
+fn track_card_menu(resp: &egui::Response, track: &Track, actions: &mut Vec<RowAction>) {
+    resp.context_menu(|ui| {
+        if ui.button("Agregar a la cola").clicked() {
+            actions.push(RowAction::Enqueue(track.clone()));
+            ui.close();
+        }
+        if ui.button("Guardar en playlist…").clicked() {
+            actions.push(RowAction::Save(track.clone()));
+            ui.close();
+        }
+    });
 }
 
 fn section_label(ui: &mut egui::Ui, text: &str) {

@@ -402,6 +402,13 @@ pub fn canonical_video_url(video_id: &str) -> Result<String> {
     Ok(format!("https://www.youtube.com/watch?v={video_id}"))
 }
 
+/// IDs de canal: `UC` seguido de 22 caracteres URL-safe.
+pub fn is_valid_channel_id(id: &str) -> bool {
+    id.len() == 24
+        && id.starts_with("UC")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn canonical_playlist_url(playlist_id: &str) -> Result<String> {
     if !playlist_id_re().is_match(playlist_id) {
         bail!("ID de playlist de YouTube invalido: {playlist_id:?}");
@@ -899,6 +906,100 @@ impl YouTubeService {
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(_, tr)| tr)
+    }
+
+    /// Busca el canal oficial de un artista: devuelve `(channel_id, nombre)`.
+    /// Solo acepta canales cuyo nombre coincide con el artista, prefiriendo
+    /// los verificados, para no confundirlo con canales de letras o fans.
+    pub async fn find_artist_channel(&self, artist: &str) -> Option<(String, String)> {
+        let key = limpiar_canal(artist);
+        if key.is_empty() {
+            return None;
+        }
+        let target = format!("ytsearch10:{}", artist.trim());
+        let info = self
+            .run_ytdlp_json(&[
+                "--flat-playlist",
+                "--dump-single-json",
+                "--quiet",
+                "--no-warnings",
+                "--ignore-errors",
+            ], &target)
+            .await
+            .ok()?;
+        let mut best: Option<(f64, String, String)> = None;
+        for entry in info.get("entries")?.as_array()? {
+            let id = entry.get("channel_id").and_then(Value::as_str).unwrap_or("");
+            let name = entry.get("channel").and_then(Value::as_str).unwrap_or("").trim();
+            if !is_valid_channel_id(id) || name.is_empty() {
+                continue;
+            }
+            let sim = sim_ratio(&limpiar_canal(name), &key);
+            if sim < 0.85 {
+                continue;
+            }
+            let verified = entry.get("channel_is_verified").and_then(Value::as_bool).unwrap_or(false);
+            let score = sim + if verified { 1.0 } else { 0.0 };
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, id.to_string(), name.to_string()));
+            }
+        }
+        best.map(|(_, id, name)| (id, name))
+    }
+
+    /// Albumes y sencillos de un canal, del mas reciente al mas antiguo:
+    /// `(playlist_id, titulo)`.
+    pub async fn channel_releases(&self, channel_id: &str, max: usize) -> Result<Vec<(String, String)>> {
+        if !is_valid_channel_id(channel_id) {
+            bail!("ID de canal de YouTube invalido: {channel_id:?}");
+        }
+        let url = format!("https://www.youtube.com/channel/{channel_id}/releases");
+        let max_str = max.to_string();
+        let info = self
+            .run_ytdlp_json(&[
+                "--flat-playlist",
+                "--playlist-end",
+                &max_str,
+                "--dump-single-json",
+                "--quiet",
+                "--no-warnings",
+                "--ignore-errors",
+            ], &url)
+            .await?;
+        let releases = info
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        let id = e.get("id").and_then(Value::as_str)?;
+                        let title = e.get("title").and_then(Value::as_str)?.trim();
+                        (canonical_playlist_url(id).is_ok() && !title.is_empty())
+                            .then(|| (id.to_string(), title.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(releases)
+    }
+
+    /// Canciones de una playlist (o album) de YouTube, en su orden original.
+    pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        let url = canonical_playlist_url(playlist_id)?;
+        let info = self
+            .run_ytdlp_json(&[
+                "--flat-playlist",
+                "--dump-single-json",
+                "--quiet",
+                "--no-warnings",
+                "--ignore-errors",
+            ], &url)
+            .await?;
+        Ok(info
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Self::entry_to_track).collect())
+            .unwrap_or_default())
     }
 
     pub async fn obtener_recomendaciones(
