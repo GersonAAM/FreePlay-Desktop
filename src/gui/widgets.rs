@@ -376,5 +376,5 @@ pub fn soft_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Re
 pub fn trunc_galley(ui: &Ui, text: &str, size: f32, color: Color32, max_w: f32) -> Arc<Galley> {
     let mut job = LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color);
     job.wrap = TextWrapping::truncate_at_width(max_w.max(10.0));
-    ui.fonts(|f| f.layout_job(job))
+    ui.fonts_mut(|f| f.layout_job(job))
 }

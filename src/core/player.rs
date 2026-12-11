@@ -5,8 +5,11 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,8 +18,12 @@ use anyhow::{bail, Context, Result};
 use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 
-use crate::core::database::Track;
-use crate::core::youtube::{resolve_tool_bin, ResolvedStream};
+use crate::core::database::{SessionState, SessionTrackEntry, Track};
+use crate::core::sync::LockExt;
+use crate::core::youtube::{is_safe_header, resolve_tool_bin, ResolvedStream};
+
+/// Espera maxima por la respuesta de un comando sincronico a mpv.
+const IPC_REPLY_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[cfg(unix)]
 struct IpcStream(UnixStream);
@@ -29,8 +36,8 @@ impl IpcStream {
         #[cfg(unix)]
         {
             let s = UnixStream::connect(addr)?;
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
             Ok(Self(s))
         }
         #[cfg(windows)]
@@ -46,7 +53,9 @@ impl IpcStream {
     fn connect_event_listener(addr: &str) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            Ok(Self(UnixStream::connect(addr)?))
+            let s = UnixStream::connect(addr)?;
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            Ok(Self(s))
         }
         #[cfg(windows)]
         {
@@ -161,7 +170,7 @@ pub struct QueueItem {
 
 #[derive(Debug, Clone)]
 pub struct PlayerStatus {
-    pub current_track: Option<Track>,
+    pub current_track: Option<Arc<Track>>,
     pub is_playing: bool,
     pub is_paused: bool,
     pub time_pos: f64,
@@ -173,36 +182,151 @@ pub struct PlayerStatus {
     pub loop_mode: LoopMode,
 }
 
+/// Eventos del reproductor hacia la interfaz.
+#[derive(Debug, Clone)]
+pub enum PlayerEvent {
+    /// La pista actual termino de sonar.
+    TrackFinished,
+    /// mpv no pudo reproducir la pista actual (archivo danado, formato no
+    /// soportado, conexion caida o URL de stream caducada).
+    PlaybackError { track: Box<Track>, message: String },
+}
+
+/// Estado de mpv que llega por `observe_property`; leerlo no hace E/S.
+#[derive(Debug, Clone)]
+struct MpvSnapshot {
+    idle: bool,
+    pause: bool,
+    core_idle: bool,
+    time_pos: Option<f64>,
+    duration: f64,
+}
+
+impl Default for MpvSnapshot {
+    fn default() -> Self {
+        Self {
+            idle: true,
+            pause: false,
+            core_idle: true,
+            time_pos: None,
+            duration: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
 struct IpcShared {
+    /// Transicion cuyo archivo esta cargado (0 = ninguno).
     play_seq: u64,
+    /// Transicion mas reciente que llego al backend.
+    latest_seq: u64,
+    /// La transicion mas reciente ya envio su `loadfile`.
+    latest_played: bool,
     file_loaded: bool,
-    pending_seek_sec: f64,
+    snap: MpvSnapshot,
+}
+
+enum IpcJob {
+    Command {
+        payload: Value,
+        reply: Option<mpsc::Sender<Option<Value>>>,
+    },
+}
+
+/// Propiedades que mpv notifica en el canal de eventos.
+const OBSERVED_PROPS: [(u64, &str); 5] = [
+    (1, "pause"),
+    (2, "core-idle"),
+    (3, "idle-active"),
+    (4, "playback-time"),
+    (5, "duration"),
+];
+
+type SeqCallback = Arc<dyn Fn(u64) + Send + Sync>;
+type ErrorCallback = Arc<dyn Fn(u64, String) + Send + Sync>;
+
+struct BackendCallbacks {
+    on_eof: SeqCallback,
+    on_playback_restart: SeqCallback,
+    on_error: ErrorCallback,
 }
 
 struct IpcMpvBackend {
     ipc_addr: String,
-    proc: Mutex<Child>,
-    cmd_sock: Mutex<Option<IpcStream>>,
-    req_id: AtomicU64,
+    /// Directorio privado del socket, si lo creamos nosotros.
+    #[cfg(unix)]
+    ipc_dir: Option<PathBuf>,
+    proc: Mutex<Option<Child>>,
+    jobs: mpsc::Sender<IpcJob>,
     running: Arc<AtomicBool>,
+    shut_down: AtomicBool,
     shared: Arc<Mutex<IpcShared>>,
 }
 
-impl IpcMpvBackend {
-    fn new(
-        on_eof: Arc<dyn Fn(u64) + Send + Sync>,
-        on_playback_restart: Arc<dyn Fn(u64) + Send + Sync>,
-    ) -> Result<Self> {
-        #[cfg(unix)]
-        let ipc_addr = {
-            let p = format!("/tmp/mpv-socket-{}", std::process::id());
-            if Path::new(&p).exists() {
-                let _ = std::fs::remove_file(&p);
+/// Crea (o reutiliza) un directorio accesible solo por el usuario para el
+/// socket de mpv: `$XDG_RUNTIME_DIR/freeplay` o uno nuevo en el temporal.
+#[cfg(unix)]
+fn private_ipc_dir() -> io::Result<(PathBuf, bool)> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if let Some(base) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        if base.is_absolute() {
+            if let Ok(base_meta) = std::fs::metadata(&base) {
+                let dir = base.join("freeplay");
+                let created = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+                if created.is_ok() || dir.is_dir() {
+                    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                        let private = meta.file_type().is_dir()
+                            && meta.uid() == base_meta.uid()
+                            && meta.permissions().mode() & 0o077 == 0;
+                        if private {
+                            return Ok((dir, false));
+                        }
+                    }
+                }
             }
-            p
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir();
+    for attempt in 0..16u32 {
+        let dir = tmp.join(format!("freeplay-{}-{nanos:x}-{attempt}", std::process::id()));
+        // `create` falla si ya existe: el directorio es nuevo y nuestro.
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok((dir, true)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no se pudo crear un directorio privado para el socket de mpv",
+    ))
+}
+
+impl IpcMpvBackend {
+    fn new(callbacks: BackendCallbacks) -> Result<Self> {
+        #[cfg(unix)]
+        let (ipc_addr, ipc_dir) = {
+            let (dir, owned) =
+                private_ipc_dir().context("No se pudo preparar el socket IPC de mpv")?;
+            let sock = dir.join(format!("mpv-{}.sock", std::process::id()));
+            // El directorio es privado: borrar un socket viejo aqui es seguro.
+            let _ = std::fs::remove_file(&sock);
+            (sock.to_string_lossy().into_owned(), owned.then_some(dir))
         };
         #[cfg(windows)]
-        let ipc_addr = format!(r"\\.\pipe\mpv-pipe-{}", std::process::id());
+        let ipc_addr = {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            format!(r"\\.\pipe\freeplay-mpv-{}-{nanos:x}", std::process::id())
+        };
 
         let ipc_arg = format!("--input-ipc-server={ipc_addr}");
         let mut cmd = Command::new(resolve_tool_bin("mpv"));
@@ -222,155 +346,131 @@ impl IpcMpvBackend {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .context("No se encontro o no se pudo iniciar 'mpv'. Instalalo en tu sistema.")?;
 
         let deadline = Instant::now() + Duration::from_secs(4);
-        let mut ready = false;
+        let mut event_stream = None;
         while Instant::now() < deadline {
-            if IpcStream::connect_event_listener(&ipc_addr).is_ok() {
-                ready = true;
+            if let Ok(s) = IpcStream::connect_event_listener(&ipc_addr) {
+                event_stream = Some(s);
+                break;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
                 break;
             }
             thread::sleep(Duration::from_millis(40));
         }
-        if !ready {
+        let Some(event_stream) = event_stream else {
+            // Sin socket no hay forma de controlar mpv: no dejarlo huerfano.
+            let _ = child.kill();
+            let _ = child.wait();
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&ipc_addr);
+                if let Some(dir) = &ipc_dir {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
             bail!("No se pudo inicializar el socket/pipe IPC de mpv.");
-        }
-
-        let running = Arc::new(AtomicBool::new(true));
-        let shared = Arc::new(Mutex::new(IpcShared {
-            play_seq: 0,
-            file_loaded: false,
-            pending_seek_sec: 0.0,
-        }));
-
-        let backend = Self {
-            ipc_addr: ipc_addr.clone(),
-            proc: Mutex::new(child),
-            cmd_sock: Mutex::new(None),
-            req_id: AtomicU64::new(0),
-            running: running.clone(),
-            shared: shared.clone(),
         };
 
-        let ev_ipc_addr = ipc_addr;
-        thread::spawn(move || {
-            let Ok(stream) = IpcStream::connect_event_listener(&ev_ipc_addr) else {
-                return;
-            };
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            while running.load(Ordering::Relaxed) {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                            continue;
-                        };
-                        let Some(ev_name) = msg.get("event").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        match ev_name {
-                            "start-file" => {
-                                if let Ok(mut s) = shared.lock() {
-                                    s.file_loaded = false;
-                                }
-                            }
-                            "file-loaded" => {
-                                let seek_target = if let Ok(mut s) = shared.lock() {
-                                    s.file_loaded = true;
-                                    let t = s.pending_seek_sec;
-                                    s.pending_seek_sec = 0.0;
-                                    t
-                                } else {
-                                    0.0
-                                };
-                                if seek_target > 0.2 {
-                                    if let Ok(mut cmd_s) = IpcStream::connect(&ev_ipc_addr) {
-                                        let payload = json!({
-                                            "command": ["seek", seek_target, "absolute"]
-                                        })
-                                        .to_string()
-                                            + "\n";
-                                        let _ = cmd_s.write_all(payload.as_bytes());
-                                    }
-                                }
-                            }
-                            "playback-restart" => {
-                                let seq = if let Ok(mut s) = shared.lock() {
-                                    s.file_loaded = true;
-                                    s.play_seq
-                                } else {
-                                    0
-                                };
-                                if seq > 0 {
-                                    on_playback_restart(seq);
-                                }
-                            }
-                            "end-file" => {
-                                let seq = if let Ok(mut s) = shared.lock() {
-                                    s.file_loaded = false;
-                                    s.play_seq
-                                } else {
-                                    0
-                                };
-                                let reason = msg.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                                if reason == "eof" && seq > 0 {
-                                    on_eof(seq);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        });
+        let running = Arc::new(AtomicBool::new(true));
+        let shared = Arc::<Mutex<IpcShared>>::default();
 
-        Ok(backend)
+        let (jobs_tx, jobs_rx) = mpsc::channel::<IpcJob>();
+        let cmd_addr = ipc_addr.clone();
+        thread::Builder::new()
+            .name("mpv-ipc-cmd".into())
+            .spawn(move || Self::command_loop(&cmd_addr, jobs_rx))
+            .context("No se pudo iniciar el hilo IPC de mpv")?;
+
+        let ev_running = running.clone();
+        let ev_shared = shared.clone();
+        thread::Builder::new()
+            .name("mpv-ipc-events".into())
+            .spawn(move || Self::event_loop(event_stream, ev_running, ev_shared, callbacks))
+            .context("No se pudo iniciar el hilo de eventos de mpv")?;
+
+        Ok(Self {
+            ipc_addr,
+            #[cfg(unix)]
+            ipc_dir,
+            proc: Mutex::new(Some(child)),
+            jobs: jobs_tx,
+            running,
+            shut_down: AtomicBool::new(false),
+            shared,
+        })
     }
 
-    fn command(&self, args: Value) -> Option<Value> {
-        let req_id = self.req_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let payload = json!({
-            "command": args,
-            "request_id": req_id
-        })
-        .to_string()
-            + "\n";
+    /// Backend sin proceso mpv, para pruebas de la logica de cola.
+    #[cfg(test)]
+    fn detached_for_test(jobs: mpsc::Sender<IpcJob>) -> Self {
+        Self {
+            ipc_addr: String::new(),
+            #[cfg(unix)]
+            ipc_dir: None,
+            proc: Mutex::new(None),
+            jobs,
+            running: Arc::new(AtomicBool::new(false)),
+            shut_down: AtomicBool::new(false),
+            shared: Arc::default(),
+        }
+    }
 
-        let mut sock_guard = self.cmd_sock.lock().ok()?;
-        for _attempt in 0..2 {
-            if sock_guard.is_none() {
-                let s = IpcStream::connect(&self.ipc_addr).ok()?;
-                *sock_guard = Some(s);
+    /// Hilo dueno de la conexion de comandos: escribe cada comando y lee con un
+    /// unico `BufReader` persistente hasta encontrar su respuesta, asi ninguna
+    /// trama leida de mas se pierde entre comandos.
+    fn command_loop(addr: &str, jobs: mpsc::Receiver<IpcJob>) {
+        let mut conn: Option<(IpcStream, BufReader<IpcStream>)> = None;
+        let mut next_id = 0u64;
+        while let Ok(IpcJob::Command { payload, reply }) = jobs.recv() {
+            next_id += 1;
+            let result = Self::exchange(addr, &mut conn, next_id, &payload);
+            if let Some(tx) = reply {
+                let _ = tx.send(result);
             }
-            if let Some(stream) = sock_guard.as_mut() {
-                if stream.write_all(payload.as_bytes()).is_err() {
-                    *sock_guard = None;
-                    continue;
-                }
-                let mut reader = BufReader::new(stream.try_clone().ok()?);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            *sock_guard = None;
-                            break;
-                        }
-                        Ok(_) => {
-                            if let Ok(msg) = serde_json::from_str::<Value>(line.trim()) {
-                                if msg.get("request_id").and_then(|v| v.as_u64()) == Some(req_id) {
-                                    return msg.get("data").cloned();
-                                }
-                            }
+        }
+    }
+
+    fn exchange(
+        addr: &str,
+        conn: &mut Option<(IpcStream, BufReader<IpcStream>)>,
+        req_id: u64,
+        payload: &Value,
+    ) -> Option<Value> {
+        let line = json!({ "command": payload, "request_id": req_id }).to_string() + "\n";
+        for _attempt in 0..2 {
+            if conn.is_none() {
+                let mut writer = IpcStream::connect(addr).ok()?;
+                let reader = BufReader::new(writer.try_clone().ok()?);
+                // Este canal solo necesita respuestas; los eventos van por el otro.
+                let _ = writer.write_all(b"{\"command\":[\"disable_event\",\"all\"],\"request_id\":0}\n");
+                *conn = Some((writer, reader));
+            }
+            let (writer, reader) = conn.as_mut()?;
+            if writer.write_all(line.as_bytes()).is_err() {
+                *conn = None;
+                continue;
+            }
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        // La respuesta se perdio: se reabre la conexion para no
+                        // emparejar respuestas viejas con comandos nuevos.
+                        *conn = None;
+                        return None;
+                    }
+                    Ok(_) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(buf.trim()) else {
+                            continue;
+                        };
+                        if msg.get("request_id").and_then(|v| v.as_u64()) == Some(req_id) {
+                            return Some(msg.get("data").cloned().unwrap_or(Value::Null));
                         }
                     }
                 }
@@ -379,6 +479,126 @@ impl IpcMpvBackend {
         None
     }
 
+    fn event_loop(
+        stream: IpcStream,
+        running: Arc<AtomicBool>,
+        shared: Arc<Mutex<IpcShared>>,
+        cb: BackendCallbacks,
+    ) {
+        if let Ok(mut writer) = stream.try_clone() {
+            for (id, name) in OBSERVED_PROPS {
+                let line = json!({ "command": ["observe_property", id, name] }).to_string() + "\n";
+                if writer.write_all(line.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        }
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while running.load(Ordering::Relaxed) {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(ev_name) = msg.get("event").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            match ev_name {
+                "property-change" => {
+                    let data = msg.get("data");
+                    let mut s = shared.lock_safe();
+                    match msg.get("name").and_then(|v| v.as_str()) {
+                        Some("pause") => s.snap.pause = data.and_then(Value::as_bool).unwrap_or(false),
+                        Some("core-idle") => {
+                            s.snap.core_idle = data.and_then(Value::as_bool).unwrap_or(true)
+                        }
+                        Some("idle-active") => {
+                            s.snap.idle = data.and_then(Value::as_bool).unwrap_or(true)
+                        }
+                        Some("playback-time") => s.snap.time_pos = data.and_then(Value::as_f64),
+                        Some("duration") => {
+                            s.snap.duration = data.and_then(Value::as_f64).unwrap_or(0.0)
+                        }
+                        _ => {}
+                    }
+                }
+                "start-file" => {
+                    let mut s = shared.lock_safe();
+                    s.file_loaded = false;
+                    s.snap.time_pos = None;
+                }
+                "file-loaded" => {
+                    shared.lock_safe().file_loaded = true;
+                }
+                "playback-restart" => {
+                    let seq = {
+                        let mut s = shared.lock_safe();
+                        s.file_loaded = true;
+                        s.play_seq
+                    };
+                    if seq > 0 {
+                        (cb.on_playback_restart)(seq);
+                    }
+                }
+                "end-file" => {
+                    let seq = {
+                        let mut s = shared.lock_safe();
+                        s.file_loaded = false;
+                        s.play_seq
+                    };
+                    let reason = msg.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                    if seq == 0 {
+                        continue;
+                    }
+                    match reason {
+                        "eof" => (cb.on_eof)(seq),
+                        "error" => {
+                            let detail = msg
+                                .get("file_error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("error de reproduccion")
+                                .to_string();
+                            (cb.on_error)(seq, detail);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Encola un comando sin esperar respuesta (no bloquea a quien llama).
+    fn send(&self, args: Value) {
+        let _ = self.jobs.send(IpcJob::Command {
+            payload: args,
+            reply: None,
+        });
+    }
+
+    /// Envia un comando y espera su respuesta como maximo `timeout`.
+    fn request(&self, args: Value, timeout: Duration) -> Option<Value> {
+        let (tx, rx) = mpsc::channel();
+        self.jobs
+            .send(IpcJob::Command {
+                payload: args,
+                reply: Some(tx),
+            })
+            .ok()?;
+        rx.recv_timeout(timeout).ok().flatten()
+    }
+
+    /// Carga una URL o archivo para la transicion `play_seq`. Se ignora si ya
+    /// llego una transicion mas nueva, de modo que una carga atrasada nunca
+    /// reemplaza a la vigente.
     fn play_url(
         &self,
         url: &str,
@@ -386,111 +606,123 @@ impl IpcMpvBackend {
         play_seq: u64,
         start_sec: f64,
     ) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.play_seq = play_seq;
-            s.file_loaded = false;
-            s.pending_seek_sec = start_sec.max(0.0);
+        let mut s = self.shared.lock_safe();
+        if play_seq < s.latest_seq {
+            return;
         }
+        s.latest_seq = play_seq;
+        s.latest_played = true;
+        s.play_seq = play_seq;
+        s.file_loaded = false;
+        s.snap.time_pos = None;
+        s.snap.pause = false;
+
         let header_list: Vec<String> = headers
             .iter()
+            .filter(|(k, v)| is_safe_header(k, v))
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
-        self.command(json!(["set_property", "http-header-fields", header_list]));
-        self.command(json!(["set_property", "pause", false]));
-        self.command(json!(["loadfile", url, "replace"]));
+        // Los comandos se encolan con el bloqueo tomado para que su orden
+        // coincida con el de las transiciones.
+        self.send(json!(["set_property", "http-header-fields", header_list]));
+        self.send(json!(["set_property", "pause", false]));
+        if start_sec > 0.05 {
+            // La posicion inicial va en el propio loadfile: mpv empieza a
+            // decodificar ahi y no suena un fragmento desde 0.
+            self.send(json!({
+                "name": "loadfile",
+                "url": url,
+                "flags": "replace",
+                "options": format!("start={start_sec:.3}"),
+            }));
+        } else {
+            self.send(json!(["loadfile", url, "replace"]));
+        }
+    }
+
+    /// Detiene la reproduccion para la transicion `seq`. No hace nada si la
+    /// transicion ya es vieja o si su `loadfile` ya se envio.
+    fn stop(&self, seq: u64) {
+        let mut s = self.shared.lock_safe();
+        if seq < s.latest_seq || (seq == s.latest_seq && s.latest_played) {
+            return;
+        }
+        s.latest_seq = seq;
+        s.latest_played = false;
+        s.play_seq = 0;
+        s.file_loaded = false;
+        s.snap.time_pos = None;
+        self.send(json!(["stop"]));
     }
 
     fn set_audio_filter(&self, af_chain: &str) {
-        self.command(json!(["set_property", "af", af_chain]));
+        self.send(json!(["set_property", "af", af_chain]));
     }
 
     fn set_pause(&self, paused: bool) {
-        self.command(json!(["set_property", "pause", paused]));
+        self.shared.lock_safe().snap.pause = paused;
+        self.send(json!(["set_property", "pause", paused]));
     }
 
     fn get_pause(&self) -> bool {
-        self.command(json!(["get_property", "pause"]))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    }
-
-    fn stop(&self) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.play_seq = 0;
-            s.file_loaded = false;
-            s.pending_seek_sec = 0.0;
-        }
-        self.command(json!(["stop"]));
+        self.shared.lock_safe().snap.pause
     }
 
     fn get_time_pos(&self) -> f64 {
-        self.command(json!(["get_property", "playback-time"]))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                self.command(json!(["get_property", "time-pos"]))
-                    .and_then(|v| v.as_f64())
-            })
-            .unwrap_or(0.0)
+        self.shared.lock_safe().snap.time_pos.unwrap_or(0.0)
     }
 
     fn get_duration(&self) -> f64 {
-        self.command(json!(["get_property", "duration"]))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
+        self.shared.lock_safe().snap.duration
     }
 
-    fn is_idle(&self) -> bool {
-        self.command(json!(["get_property", "idle-active"]))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
-    }
-
+    /// `(idle, pausado, core_idle, archivo_cargado, posicion, duracion)` sin E/S.
     fn get_playback_snapshot(&self) -> (bool, bool, bool, bool, Option<f64>, f64) {
-        let file_loaded = self.shared.lock().map(|s| s.file_loaded).unwrap_or(false);
-        let idle = self.is_idle();
-        if idle {
+        let s = self.shared.lock_safe();
+        if s.snap.idle {
             return (true, false, true, false, None, 0.0);
         }
-        let paused = self.get_pause();
-        let core_idle = self
-            .command(json!(["get_property", "core-idle"]))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let raw_time = self
-            .command(json!(["get_property", "playback-time"]))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                self.command(json!(["get_property", "time-pos"]))
-                    .and_then(|v| v.as_f64())
-            });
-        let duration = self.get_duration();
-        (false, paused, core_idle, file_loaded, raw_time, duration)
+        (
+            false,
+            s.snap.pause,
+            s.snap.core_idle,
+            s.file_loaded,
+            s.snap.time_pos,
+            s.snap.duration,
+        )
     }
 
     fn set_volume(&self, volume: i32) {
-        self.command(json!(["set_property", "volume", volume]));
+        self.send(json!(["set_property", "volume", volume]));
     }
 
     fn set_mute(&self, muted: bool) {
-        self.command(json!(["set_property", "mute", muted]));
+        self.send(json!(["set_property", "mute", muted]));
     }
 
     fn seek_absolute(&self, seconds: f64) {
-        self.command(json!(["seek", seconds.max(0.0), "absolute"]));
+        let target = seconds.max(0.0);
+        self.shared.lock_safe().snap.time_pos = Some(target);
+        self.send(json!(["seek", target, "absolute"]));
     }
 
     fn shutdown(&self) {
-        self.running.store(false, Ordering::Relaxed);
-        let _ = self.command(json!(["quit"]));
-        if let Ok(mut sock) = self.cmd_sock.lock() {
-            *sock = None;
+        if self.shut_down.swap(true, Ordering::SeqCst) {
+            return;
         }
-        if let Ok(mut child) = self.proc.lock() {
+        self.running.store(false, Ordering::Relaxed);
+        let _ = self.request(json!(["quit"]), IPC_REPLY_TIMEOUT);
+        if let Some(mut child) = self.proc.lock_safe().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.ipc_addr);
+        {
+            let _ = std::fs::remove_file(&self.ipc_addr);
+            if let Some(dir) = &self.ipc_dir {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
     }
 }
 
@@ -499,7 +731,7 @@ struct PlayerInner {
     unshuffled_context: Vec<Track>,
     recent_history: VecDeque<Track>,
     current_index: Option<usize>,
-    current_track: Option<Track>,
+    current_track: Option<Arc<Track>>,
     shuffle: bool,
     loop_mode: LoopMode,
     volume: i32,
@@ -515,6 +747,29 @@ struct PlayerInner {
     clock_mono: Instant,
     clock_dur: f64,
     clock_playing: bool,
+    /// Segundos efectivamente reproducidos de la pista actual (sin pausas
+    /// ni saltos), acumulados hasta `listen_since`.
+    listen_accum: f64,
+    listen_since: Option<Instant>,
+}
+
+impl PlayerInner {
+    /// Cambia el estado del reloj acumulando el tiempo realmente escuchado.
+    fn set_clock_playing(&mut self, playing: bool) {
+        let now = Instant::now();
+        if let Some(since) = self.listen_since.take() {
+            self.listen_accum += now.duration_since(since).as_secs_f64();
+        }
+        if playing {
+            self.listen_since = Some(now);
+        }
+        self.clock_playing = playing;
+    }
+
+    fn reset_listen(&mut self) {
+        self.listen_accum = 0.0;
+        self.listen_since = self.clock_playing.then(Instant::now);
+    }
 }
 
 pub struct AudioPlayer {
@@ -523,7 +778,7 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn new(on_track_finished: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+    pub fn new(on_event: Arc<dyn Fn(PlayerEvent) + Send + Sync>) -> Result<Self> {
         let inner = Arc::new(Mutex::new(PlayerInner {
             queue_items: Vec::new(),
             unshuffled_context: Vec::new(),
@@ -545,43 +800,75 @@ impl AudioPlayer {
             clock_mono: Instant::now(),
             clock_dur: 0.0,
             clock_playing: false,
+            listen_accum: 0.0,
+            listen_since: None,
         }));
 
         let eof_inner = inner.clone();
+        let eof_event = on_event.clone();
         let eof_cb = Arc::new(move |seq: u64| {
             let should_fire = {
-                let mut g = eof_inner.lock().unwrap();
-                if g.loading_stream || g.active_play_seq == 0 {
-                    false
-                } else if seq > 0 && seq != g.active_play_seq {
-                    false
-                } else if g.last_eof_dispatched_seq == g.active_play_seq {
+                let mut g = eof_inner.lock_safe();
+                if g.loading_stream
+                    || g.active_play_seq == 0
+                    || (seq > 0 && seq != g.active_play_seq)
+                    || g.last_eof_dispatched_seq == g.active_play_seq
+                {
                     false
                 } else {
                     g.last_eof_dispatched_seq = g.active_play_seq;
-                    g.clock_playing = false;
+                    g.set_clock_playing(false);
                     g.clock_mono = Instant::now();
                     true
                 }
             };
             if should_fire {
-                on_track_finished();
+                eof_event(PlayerEvent::TrackFinished);
+            }
+        });
+
+        let err_inner = inner.clone();
+        let err_event = on_event;
+        let error_cb = Arc::new(move |seq: u64, message: String| {
+            let failed = {
+                let mut g = err_inner.lock_safe();
+                if g.loading_stream
+                    || g.active_play_seq == 0
+                    || seq != g.active_play_seq
+                    || g.last_eof_dispatched_seq == seq
+                {
+                    None
+                } else {
+                    g.last_eof_dispatched_seq = seq;
+                    g.set_clock_playing(false);
+                    g.clock_mono = Instant::now();
+                    g.current_track.as_deref().cloned()
+                }
+            };
+            if let Some(track) = failed {
+                err_event(PlayerEvent::PlaybackError { track: Box::new(track), message });
             }
         });
 
         let restart_inner = inner.clone();
         let restart_cb = Arc::new(move |seq: u64| {
-            let mut g = restart_inner.lock().unwrap();
+            let mut g = restart_inner.lock_safe();
             if g.loading_stream || (seq > 0 && seq != g.active_play_seq) {
                 return;
             }
             if g.current_track.is_some() {
-                g.clock_playing = true;
+                if !g.clock_playing {
+                    g.set_clock_playing(true);
+                }
                 g.clock_mono = Instant::now();
             }
         });
 
-        let backend = Arc::new(IpcMpvBackend::new(eof_cb, restart_cb)?);
+        let backend = Arc::new(IpcMpvBackend::new(BackendCallbacks {
+            on_eof: eof_cb,
+            on_playback_restart: restart_cb,
+            on_error: error_cb,
+        })?);
         backend.set_volume(75);
         Ok(Self { inner, backend })
     }
@@ -596,80 +883,102 @@ impl AudioPlayer {
         inner.recent_history.push_back(track.clone());
     }
 
+    pub fn queue_len(&self) -> usize {
+        self.inner.lock_safe().queue_items.len()
+    }
+
+    /// Segundos realmente escuchados de la pista actual desde que empezo a
+    /// sonar (descuenta pausas y saltos con la barra).
+    pub fn played_seconds(&self) -> f64 {
+        let g = self.inner.lock_safe();
+        g.listen_accum + g.listen_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+    }
+
     pub fn queue(&self) -> Vec<Track> {
-        self.inner
-            .lock()
-            .unwrap()
-            .queue_items
-            .iter()
-            .map(|i| i.track.clone())
-            .collect()
+        self.inner.lock_safe().queue_items.iter().map(|i| i.track.clone()).collect()
     }
 
-    pub fn queue_items(&self) -> Vec<QueueItem> {
-        self.inner.lock().unwrap().queue_items.clone()
+
+    /// Estado completo para guardar la sesion, leido con un solo bloqueo.
+    pub fn session_state(&self, auto_radio: bool, offline_mode: bool) -> SessionState {
+        let g = self.inner.lock_safe();
+        let mut pos = 0.0;
+        if g.current_track.is_some() {
+            pos = g.clock_pos;
+            if g.clock_playing {
+                pos += g.clock_mono.elapsed().as_secs_f64();
+                if g.clock_dur > 0.0 {
+                    pos = pos.min(g.clock_dur);
+                }
+            }
+        }
+        SessionState {
+            queue: g
+                .queue_items
+                .iter()
+                .map(|i| SessionTrackEntry::from_track(&i.track, Some(i.source.as_str())))
+                .collect(),
+            unshuffled_context: g
+                .unshuffled_context
+                .iter()
+                .map(|t| SessionTrackEntry::from_track(t, None))
+                .collect(),
+            current_index: g.current_index.map_or(-1, |i| i as i64),
+            position_sec: pos.max(0.0),
+            volume: g.volume,
+            muted: g.muted,
+            shuffle: g.shuffle,
+            loop_mode: g.loop_mode.as_str().to_string(),
+            auto_radio,
+            offline_mode,
+            eq_gains: g.eq_gains.to_vec(),
+            eq_preset: g.eq_preset_name.clone(),
+        }
     }
 
-    pub fn unshuffled_context(&self) -> Vec<Track> {
-        self.inner.lock().unwrap().unshuffled_context.clone()
+    /// Origen de cada elemento de la cola, sin clonar las pistas.
+    pub fn queue_sources(&self) -> Vec<QueueSource> {
+        self.inner.lock_safe().queue_items.iter().map(|i| i.source).collect()
     }
 
     pub fn recent_history(&self) -> Vec<Track> {
-        self.inner
-            .lock()
-            .unwrap()
-            .recent_history
-            .iter()
-            .cloned()
-            .collect()
+        self.inner.lock_safe().recent_history.iter().cloned().collect()
     }
 
     pub fn current_index(&self) -> Option<usize> {
-        self.inner.lock().unwrap().current_index
+        self.inner.lock_safe().current_index
     }
 
     pub fn current_track(&self) -> Option<Track> {
-        self.inner.lock().unwrap().current_track.clone()
-    }
-
-    pub fn shuffle_enabled(&self) -> bool {
-        self.inner.lock().unwrap().shuffle
+        self.inner.lock_safe().current_track.as_deref().cloned()
     }
 
     pub fn loop_mode(&self) -> LoopMode {
-        self.inner.lock().unwrap().loop_mode
+        self.inner.lock_safe().loop_mode
     }
 
     pub fn eq_gains(&self) -> [i32; 5] {
-        self.inner.lock().unwrap().eq_gains
+        self.inner.lock_safe().eq_gains
     }
 
     pub fn eq_preset_name(&self) -> String {
-        self.inner.lock().unwrap().eq_preset_name.clone()
-    }
-
-    pub fn volume(&self) -> i32 {
-        self.inner.lock().unwrap().volume
-    }
-
-    pub fn is_muted(&self) -> bool {
-        self.inner.lock().unwrap().muted
+        self.inner.lock_safe().eq_preset_name.clone()
     }
 
     pub fn has_pending_resume(&self) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_safe();
         g.pending_resume_sec.is_some() && g.current_track.is_some()
     }
 
     pub fn consume_pending_resume(&self) -> f64 {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         g.pending_resume_sec.take().unwrap_or(0.0).max(0.0)
     }
 
     pub fn set_volume_and_mute(&self, volume: i32, muted: bool) {
         let clamped = volume.clamp(0, 100);
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             g.volume = clamped;
             g.muted = muted;
         }
@@ -678,7 +987,7 @@ impl AudioPlayer {
     }
 
     pub fn set_shuffle_and_loop(&self, shuffle: bool, loop_mode: LoopMode) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         g.shuffle = shuffle;
         g.loop_mode = loop_mode;
     }
@@ -690,7 +999,7 @@ impl AudioPlayer {
         unshuffled_context: Vec<Track>,
         position_sec: f64,
     ) -> Option<Track> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         if items.is_empty() {
             return None;
         }
@@ -712,12 +1021,13 @@ impl AudioPlayer {
         };
         g.queue_items = items;
         g.current_index = Some(idx);
-        g.current_track = Some(chosen.clone());
+        g.current_track = Some(Arc::new(chosen.clone()));
         g.loading_stream = false;
         g.active_play_seq = 0;
         g.clock_pos = pos;
         g.clock_dur = dur;
-        g.clock_playing = false;
+        g.set_clock_playing(false);
+        g.reset_listen();
         g.clock_mono = Instant::now();
         g.pending_resume_sec = Some(pos);
         Self::record_history_unlocked(&mut g, &chosen);
@@ -725,7 +1035,7 @@ impl AudioPlayer {
     }
 
     pub fn non_radio_remaining(&self) -> usize {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_safe();
         let Some(idx) = g.current_index else {
             return 0;
         };
@@ -737,7 +1047,7 @@ impl AudioPlayer {
     }
 
     pub fn radio_remaining(&self) -> usize {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_safe();
         let Some(idx) = g.current_index else {
             return 0;
         };
@@ -752,29 +1062,12 @@ impl AudioPlayer {
         let clamped = gains.map(|g| g.clamp(EQ_MIN_DB, EQ_MAX_DB));
         let af_str = build_mpv_equalizer_af(&clamped);
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             g.eq_gains = clamped;
             g.eq_preset_name = preset_name.to_string();
         }
         self.backend.set_audio_filter(&af_str);
         clamped
-    }
-
-    pub fn adjust_eq_band(&self, band_index: usize, delta_db: i32) -> [i32; 5] {
-        let updated = {
-            let g = self.inner.lock().unwrap();
-            let mut arr = g.eq_gains;
-            if band_index < arr.len() {
-                arr[band_index] = (arr[band_index] + delta_db).clamp(EQ_MIN_DB, EQ_MAX_DB);
-            }
-            arr
-        };
-        let matched = EQ_PRESETS
-            .iter()
-            .find(|(_, vals)| *vals == updated)
-            .map(|(name, _)| *name)
-            .unwrap_or("Personalizado");
-        self.set_eq_gains(updated, matched)
     }
 
     pub fn apply_eq_preset(&self, preset_name: &str) -> [i32; 5] {
@@ -787,23 +1080,23 @@ impl AudioPlayer {
     }
 
     pub fn start_single_track(&self, track: Track) -> Track {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         g.queue_items = vec![QueueItem {
             track: track.clone(),
             source: QueueSource::Context,
         }];
         g.unshuffled_context = vec![track.clone()];
         g.current_index = Some(0);
-        g.current_track = Some(track.clone());
+        g.current_track = Some(Arc::new(track.clone()));
         Self::record_history_unlocked(&mut g, &track);
         track
     }
 
     pub fn select_queue_index(&self, index: usize) -> Option<Track> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         let chosen = g.queue_items.get(index)?.track.clone();
         g.current_index = Some(index);
-        g.current_track = Some(chosen.clone());
+        g.current_track = Some(Arc::new(chosen.clone()));
         Self::record_history_unlocked(&mut g, &chosen);
         Some(chosen)
     }
@@ -813,7 +1106,7 @@ impl AudioPlayer {
             self.clear_queue();
             return None;
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         let idx = start_index.min(tracks.len() - 1);
         let chosen = tracks[idx].clone();
         g.unshuffled_context = tracks.clone();
@@ -824,7 +1117,7 @@ impl AudioPlayer {
                 .filter(|(i, _)| *i != idx)
                 .map(|(_, t)| t.clone())
                 .collect();
-            rest.shuffle(&mut rand::thread_rng());
+            rest.shuffle(&mut rand::rng());
             let mut items = Vec::with_capacity(tracks.len());
             items.push(QueueItem {
                 track: chosen.clone(),
@@ -848,13 +1141,13 @@ impl AudioPlayer {
                 .collect();
             g.current_index = Some(idx);
         }
-        g.current_track = Some(chosen.clone());
+        g.current_track = Some(Arc::new(chosen.clone()));
         Self::record_history_unlocked(&mut g, &chosen);
         Some(chosen)
     }
 
     pub fn enqueue_user(&self, track: Track) -> (usize, bool) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         if g.queue_items.is_empty() || g.current_track.is_none() || g.current_index.is_none() {
             if g.queue_items.is_empty() {
                 g.queue_items = vec![QueueItem {
@@ -871,7 +1164,7 @@ impl AudioPlayer {
                 g.unshuffled_context.push(track.clone());
                 g.current_index = Some(g.queue_items.len() - 1);
             }
-            g.current_track = Some(track.clone());
+            g.current_track = Some(Arc::new(track.clone()));
             Self::record_history_unlocked(&mut g, &track);
             return (0, true);
         }
@@ -903,7 +1196,7 @@ impl AudioPlayer {
     }
 
     pub fn enqueue_radio(&self, tracks: &[Track]) -> usize {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         let mut existing: std::collections::HashSet<String> = g
             .queue_items
             .iter()
@@ -927,25 +1220,48 @@ impl AudioPlayer {
         added
     }
 
+    /// Abre una transicion que solo detiene la reproduccion.
+    fn begin_stop_unlocked(inner: &mut PlayerInner) -> u64 {
+        inner.play_seq_counter += 1;
+        inner.active_play_seq = 0;
+        inner.loading_stream = false;
+        inner.set_clock_playing(false);
+        inner.clock_mono = Instant::now();
+        inner.play_seq_counter
+    }
+
+    /// Detiene el audio conservando la cola y la pista actual; al pulsar
+    /// reproducir se retoma desde `resume_at_sec`.
+    pub fn stop_with_resume(&self, resume_at_sec: f64) {
+        let seq = {
+            let mut g = self.inner.lock_safe();
+            if g.current_track.is_some() {
+                g.pending_resume_sec = Some(resume_at_sec.max(0.0));
+                g.clock_pos = resume_at_sec.max(0.0);
+            }
+            Self::begin_stop_unlocked(&mut g)
+        };
+        self.backend.stop(seq);
+    }
+
     pub fn clear_queue(&self) {
-        {
-            let mut g = self.inner.lock().unwrap();
+        let seq = {
+            let mut g = self.inner.lock_safe();
             g.queue_items.clear();
             g.unshuffled_context.clear();
             g.current_index = None;
             g.current_track = None;
             g.clock_pos = 0.0;
             g.clock_dur = 0.0;
-            g.clock_playing = false;
-            g.clock_mono = Instant::now();
-        }
-        self.backend.stop();
+            Self::begin_stop_unlocked(&mut g)
+        };
+        self.backend.stop(seq);
     }
 
     pub fn remove_from_queue(&self, index: usize) -> (bool, Option<Track>) {
-        let mut stop_needed = false;
+        let mut stop_seq = None;
         let res = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             if index >= g.queue_items.len() {
                 return (false, None);
             }
@@ -967,11 +1283,11 @@ impl AudioPlayer {
                 g.current_index = Some(cur_idx - 1);
                 (false, None)
             } else if index == cur_idx {
-                stop_needed = true;
+                stop_seq = Some(Self::begin_stop_unlocked(&mut g));
                 if index < g.queue_items.len() {
                     let nxt = g.queue_items[index].track.clone();
                     g.current_index = Some(index);
-                    g.current_track = Some(nxt.clone());
+                    g.current_track = Some(Arc::new(nxt.clone()));
                     Self::record_history_unlocked(&mut g, &nxt);
                     (true, Some(nxt))
                 } else {
@@ -983,20 +1299,20 @@ impl AudioPlayer {
                 (false, None)
             }
         };
-        if stop_needed {
-            self.backend.stop();
+        if let Some(seq) = stop_seq {
+            self.backend.stop(seq);
         }
         res
     }
 
     pub fn peek_next_track(&self, manual: bool) -> Option<Track> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_safe();
         if g.queue_items.is_empty() {
             return None;
         }
         if !manual && g.loop_mode == LoopMode::One {
             if let Some(cur) = &g.current_track {
-                return Some(cur.clone());
+                return Some(Track::clone(cur));
             }
         }
         let next_idx = g.current_index.map(|i| i + 1).unwrap_or(0);
@@ -1010,20 +1326,20 @@ impl AudioPlayer {
     }
 
     pub fn step_next(&self, manual: bool) -> Option<Track> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         if g.queue_items.is_empty() {
             return None;
         }
         if !manual && g.loop_mode == LoopMode::One {
-            if let Some(cur) = g.current_track.clone() {
-                return Some(cur);
+            if let Some(cur) = g.current_track.as_deref() {
+                return Some(cur.clone());
             }
         }
         let next_idx = g.current_index.map(|i| i + 1).unwrap_or(0);
         if next_idx < g.queue_items.len() {
             let chosen = g.queue_items[next_idx].track.clone();
             g.current_index = Some(next_idx);
-            g.current_track = Some(chosen.clone());
+            g.current_track = Some(Arc::new(chosen.clone()));
             Self::record_history_unlocked(&mut g, &chosen);
             return Some(chosen);
         }
@@ -1041,13 +1357,13 @@ impl AudioPlayer {
                     .filter(|i| i.source == QueueSource::Radio)
                     .cloned()
                     .collect();
-                non_radio.shuffle(&mut rand::thread_rng());
+                non_radio.shuffle(&mut rand::rng());
                 non_radio.extend(radio);
                 g.queue_items = non_radio;
             }
             let chosen = g.queue_items[0].track.clone();
             g.current_index = Some(0);
-            g.current_track = Some(chosen.clone());
+            g.current_track = Some(Arc::new(chosen.clone()));
             Self::record_history_unlocked(&mut g, &chosen);
             return Some(chosen);
         }
@@ -1056,14 +1372,14 @@ impl AudioPlayer {
     }
 
     pub fn step_previous(&self) -> Option<Track> {
-        let has_track = self.inner.lock().unwrap().current_track.is_some();
+        let has_track = self.inner.lock_safe().current_track.is_some();
         if has_track && self.backend.get_time_pos() > 4.0 {
             self.seek_to_seconds(0.0);
             return None;
         }
         let mut seek_zero = false;
         let res = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             if g.queue_items.is_empty() {
                 return None;
             }
@@ -1074,7 +1390,7 @@ impl AudioPlayer {
                     .unwrap_or(g.queue_items.len() - 1);
                 let chosen = g.queue_items[target].track.clone();
                 g.current_index = Some(target);
-                g.current_track = Some(chosen.clone());
+                g.current_track = Some(Arc::new(chosen.clone()));
                 Self::record_history_unlocked(&mut g, &chosen);
                 return Some(chosen);
             }
@@ -1083,19 +1399,19 @@ impl AudioPlayer {
                 let prev = cur_idx - 1;
                 let chosen = g.queue_items[prev].track.clone();
                 g.current_index = Some(prev);
-                g.current_track = Some(chosen.clone());
+                g.current_track = Some(Arc::new(chosen.clone()));
                 Self::record_history_unlocked(&mut g, &chosen);
                 Some(chosen)
             } else if matches!(g.loop_mode, LoopMode::Queue | LoopMode::One) {
                 let last = g.queue_items.len() - 1;
                 let chosen = g.queue_items[last].track.clone();
                 g.current_index = Some(last);
-                g.current_track = Some(chosen.clone());
+                g.current_track = Some(Arc::new(chosen.clone()));
                 Self::record_history_unlocked(&mut g, &chosen);
                 Some(chosen)
             } else {
                 g.current_index = Some(0);
-                g.current_track = Some(g.queue_items[0].track.clone());
+                g.current_track = Some(Arc::new(g.queue_items[0].track.clone()));
                 g.clock_pos = 0.0;
                 g.clock_mono = Instant::now();
                 seek_zero = true;
@@ -1108,42 +1424,49 @@ impl AudioPlayer {
         res
     }
 
-    fn arm_playback_unlocked(inner: &mut PlayerInner, track: &Track, pos: f64, dur: f64) -> u64 {
-        inner.play_seq_counter += 1;
-        let seq = inner.play_seq_counter;
+    /// Activa la reproduccion de la transicion `seq`. Devuelve `false` si
+    /// despues de ella ya empezo otra (cambio rapido de cancion).
+    fn arm_playback_unlocked(inner: &mut PlayerInner, seq: u64, track: &Track, pos: f64, dur: f64) -> bool {
+        if seq == 0 || seq != inner.play_seq_counter {
+            return false;
+        }
         inner.active_play_seq = seq;
         inner.loading_stream = false;
         inner.pending_resume_sec = None;
-        inner.current_track = Some(track.clone());
+        inner.current_track = Some(Arc::new(track.clone()));
         Self::record_history_unlocked(inner, track);
         inner.clock_pos = pos;
         inner.clock_dur = dur;
-        inner.clock_playing = false;
+        inner.set_clock_playing(false);
         inner.clock_mono = Instant::now();
-        seq
+        true
     }
 
+    /// Empieza el cambio a `track`: detiene lo que suena y devuelve el numero
+    /// de transicion que deben usar `play_local_if_available` o
+    /// `start_resolved_stream`.
     pub fn prepare_track_switch(&self, track: &Track, start_at_sec: f64) -> u64 {
         let pos = start_at_sec.max(0.0);
         let seq = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             g.play_seq_counter += 1;
             let seq = g.play_seq_counter;
             g.active_play_seq = 0;
             g.loading_stream = true;
             g.pending_resume_sec = None;
-            g.current_track = Some(track.clone());
+            g.current_track = Some(Arc::new(track.clone()));
             g.clock_pos = pos;
             g.clock_dur = track.duracion as f64;
-            g.clock_playing = false;
+            g.set_clock_playing(false);
+            g.reset_listen();
             g.clock_mono = Instant::now();
             seq
         };
-        self.backend.stop();
+        self.backend.stop(seq);
         seq
     }
 
-    pub fn play_local_if_available(&self, track: &Track, start_at_sec: f64) -> bool {
+    pub fn play_local_if_available(&self, track: &Track, start_at_sec: f64, seq: u64) -> bool {
         let Some(local) = &track.ruta_local else {
             return false;
         };
@@ -1152,24 +1475,29 @@ impl AudioPlayer {
             return false;
         }
         let pos = start_at_sec.max(0.0);
-        let seq = {
-            let mut g = self.inner.lock().unwrap();
-            Self::arm_playback_unlocked(&mut g, track, pos, track.duracion as f64)
+        let armed = {
+            let mut g = self.inner.lock_safe();
+            Self::arm_playback_unlocked(&mut g, seq, track, pos, track.duracion as f64)
         };
-        let empty = std::collections::HashMap::new();
-        self.backend.play_url(local, &empty, seq, pos);
-        true
+        if armed {
+            let empty = std::collections::HashMap::new();
+            self.backend.play_url(local, &empty, seq, pos);
+        }
+        armed
     }
 
+    /// Reproduce un stream ya resuelto. Devuelve `false` si la transicion
+    /// `seq` ya no es la vigente.
     pub fn start_resolved_stream(
         &self,
         track: &mut Track,
         resolved: &ResolvedStream,
         start_at_sec: f64,
-    ) {
+        seq: u64,
+    ) -> bool {
         let pos = start_at_sec.max(0.0);
-        let seq = {
-            let mut g = self.inner.lock().unwrap();
+        let armed = {
+            let mut g = self.inner.lock_safe();
             if resolved.duration > 0 && track.duracion == 0 {
                 track.duracion = resolved.duration;
             }
@@ -1178,21 +1506,25 @@ impl AudioPlayer {
             } else {
                 resolved.duration as f64
             };
-            Self::arm_playback_unlocked(&mut g, track, pos, dur)
+            Self::arm_playback_unlocked(&mut g, seq, track, pos, dur)
         };
-        self.backend
-            .play_url(&resolved.stream_url, &resolved.http_headers, seq, pos);
+        if armed {
+            self.backend
+                .play_url(&resolved.stream_url, &resolved.http_headers, seq, pos);
+        }
+        armed
     }
 
     pub fn toggle_pause(&self) -> bool {
         let paused = !self.backend.get_pause();
         self.backend.set_pause(paused);
         let now = Instant::now();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         if g.clock_playing {
             g.clock_pos += now.duration_since(g.clock_mono).as_secs_f64();
         }
-        g.clock_playing = !paused && g.current_track.is_some();
+        let playing = !paused && g.current_track.is_some();
+        g.set_clock_playing(playing);
         g.clock_mono = now;
         paused
     }
@@ -1200,7 +1532,7 @@ impl AudioPlayer {
     pub fn seek_to_seconds(&self, seconds: f64) {
         let target = seconds.max(0.0);
         self.backend.seek_absolute(target);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         g.clock_pos = target;
         g.clock_mono = Instant::now();
     }
@@ -1217,19 +1549,9 @@ impl AudioPlayer {
         }
     }
 
-    pub fn change_volume(&self, delta: i32) -> i32 {
-        let vol = {
-            let mut g = self.inner.lock().unwrap();
-            g.volume = (g.volume + delta).clamp(0, 100);
-            g.volume
-        };
-        self.backend.set_volume(vol);
-        vol
-    }
-
     pub fn toggle_mute(&self) -> bool {
         let muted = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             g.muted = !g.muted;
             g.muted
         };
@@ -1238,12 +1560,12 @@ impl AudioPlayer {
     }
 
     pub fn toggle_shuffle(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         g.shuffle = !g.shuffle;
         if g.queue_items.is_empty() {
             return g.shuffle;
         }
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         if g.current_track.is_none() || g.current_index.is_none() {
             let user_items: Vec<QueueItem> = g
@@ -1323,54 +1645,47 @@ impl AudioPlayer {
             next_q.extend(future_radio);
             g.queue_items = next_q;
             g.current_index = Some(past.len());
-        } else if current_item.source == QueueSource::Context {
-            if let Some(ctx_pos) = g
-                .unshuffled_context
-                .iter()
-                .position(|t| t.youtube_id == current_item.track.youtube_id)
-            {
-                let restored_past: Vec<QueueItem> = g.unshuffled_context[..ctx_pos]
-                    .iter()
-                    .cloned()
-                    .map(|t| QueueItem {
-                        track: t,
-                        source: QueueSource::Context,
-                    })
-                    .collect();
-                let restored_future: Vec<QueueItem> = g.unshuffled_context[ctx_pos + 1..]
-                    .iter()
-                    .cloned()
-                    .map(|t| QueueItem {
-                        track: t,
-                        source: QueueSource::Context,
-                    })
-                    .collect();
-                let past_len = restored_past.len();
-                let mut next_q = restored_past;
-                next_q.push(current_item);
-                next_q.extend_from_slice(user_block);
-                next_q.extend(extra_user);
-                next_q.extend(restored_future);
-                next_q.extend(future_radio);
-                g.queue_items = next_q;
-                g.current_index = Some(past_len);
-                return g.shuffle;
-            }
         } else {
-            let remaining_ids: std::collections::HashSet<String> = future_ctx
-                .iter()
-                .map(|i| i.track.youtube_id.clone())
-                .collect();
-            let ordered_ctx: Vec<QueueItem> = g
-                .unshuffled_context
-                .iter()
-                .filter(|t| remaining_ids.contains(&t.youtube_id))
-                .cloned()
-                .map(|t| QueueItem {
-                    track: t,
-                    source: QueueSource::Context,
-                })
-                .collect();
+            // Al desactivar el aleatorio se conserva lo ya reproducido (`past`),
+            // la pista actual y las de usuario/radio; solo las pistas de contexto
+            // pendientes vuelven a su orden original, continuando desde la
+            // posicion de la pista actual cuando esta es de contexto.
+            let mut pending: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for item in &future_ctx {
+                *pending.entry(item.track.youtube_id.clone()).or_default() += 1;
+            }
+            let ctx_len = g.unshuffled_context.len();
+            let start = if current_item.source == QueueSource::Context {
+                g.unshuffled_context
+                    .iter()
+                    .position(|t| t.youtube_id == current_item.track.youtube_id)
+                    .map(|p| p + 1)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut ordered_ctx: Vec<QueueItem> = Vec::with_capacity(future_ctx.len());
+            for k in 0..ctx_len {
+                let t = &g.unshuffled_context[(start + k) % ctx_len];
+                if let Some(n) = pending.get_mut(&t.youtube_id) {
+                    if *n > 0 {
+                        *n -= 1;
+                        ordered_ctx.push(QueueItem {
+                            track: t.clone(),
+                            source: QueueSource::Context,
+                        });
+                    }
+                }
+            }
+            // Pistas de contexto que no figuran en el orden original: al final.
+            for item in future_ctx {
+                if let Some(n) = pending.get_mut(&item.track.youtube_id) {
+                    if *n > 0 {
+                        *n -= 1;
+                        ordered_ctx.push(item);
+                    }
+                }
+            }
             let mut next_q = past.clone();
             next_q.push(current_item);
             next_q.extend_from_slice(user_block);
@@ -1384,7 +1699,7 @@ impl AudioPlayer {
     }
 
     pub fn cycle_loop(&self) -> LoopMode {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_safe();
         g.loop_mode = match g.loop_mode {
             LoopMode::Off => LoopMode::Queue,
             LoopMode::Queue => LoopMode::One,
@@ -1395,7 +1710,7 @@ impl AudioPlayer {
 
     pub fn get_audio_activity(&self) -> (bool, f32) {
         let (has_track, vol, muted, playing_clock) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_safe();
             (g.current_track.is_some(), g.volume, g.muted, g.clock_playing)
         };
         if !has_track || muted || vol <= 0 || !playing_clock {
@@ -1404,8 +1719,8 @@ impl AudioPlayer {
         (true, vol as f32 / 100.0)
     }
 
-    pub fn get_smooth_playback_state(&self) -> (Option<Track>, f64, f64, bool) {
-        let g = self.inner.lock().unwrap();
+    pub fn get_smooth_playback_state(&self) -> (Option<Arc<Track>>, f64, f64, bool) {
+        let g = self.inner.lock_safe();
         let Some(track) = g.current_track.clone() else {
             return (None, 0.0, 0.0, false);
         };
@@ -1421,7 +1736,7 @@ impl AudioPlayer {
 
     pub fn get_status(&self) -> PlayerStatus {
         let (track, vol, muted, shuffle, loop_mode, loading, pending_resume, saved_pos, seq_before) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_safe();
             (
                 g.current_track.clone(),
                 g.volume,
@@ -1435,67 +1750,43 @@ impl AudioPlayer {
             )
         };
 
-        let Some(track) = track else {
-            return PlayerStatus {
-                current_track: None,
-                is_playing: false,
-                is_paused: false,
-                time_pos: 0.0,
-                duration: 0.0,
-                progress_ratio: 0.0,
-                volume: vol,
-                muted,
-                shuffle,
-                loop_mode,
-            };
-        };
-
-        if let Some(resume_pos) = pending_resume {
-            let dur = track.duracion as f64;
-            let ratio = if dur > 0.0 {
-                (resume_pos / dur).clamp(0.0, 1.0)
+        let status = |current_track: Option<Arc<Track>>, is_playing, is_paused, time_pos: f64, duration: f64| {
+            let progress_ratio = if duration > 0.0 {
+                (time_pos / duration).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            return PlayerStatus {
-                current_track: Some(track),
-                is_playing: false,
-                is_paused: true,
-                time_pos: resume_pos,
-                duration: dur,
-                progress_ratio: ratio,
+            PlayerStatus {
+                current_track,
+                is_playing,
+                is_paused,
+                time_pos,
+                duration,
+                progress_ratio,
                 volume: vol,
                 muted,
                 shuffle,
                 loop_mode,
-            };
+            }
+        };
+
+        let Some(track) = track else {
+            return status(None, false, false, 0.0, 0.0);
+        };
+        let track_dur = track.duracion as f64;
+
+        if let Some(resume_pos) = pending_resume {
+            return status(Some(track), false, true, resume_pos, track_dur);
         }
 
         if loading {
-            let dur = track.duracion as f64;
-            let ratio = if dur > 0.0 {
-                (saved_pos / dur).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
             {
-                let mut g = self.inner.lock().unwrap();
-                g.clock_dur = dur;
-                g.clock_playing = false;
+                let mut g = self.inner.lock_safe();
+                g.clock_dur = track_dur;
+                g.set_clock_playing(false);
                 g.clock_mono = Instant::now();
             }
-            return PlayerStatus {
-                current_track: Some(track),
-                is_playing: false,
-                is_paused: false,
-                time_pos: saved_pos,
-                duration: dur,
-                progress_ratio: ratio,
-                volume: vol,
-                muted,
-                shuffle,
-                loop_mode,
-            };
+            return status(Some(track), false, false, saved_pos, track_dur);
         }
 
         let (idle, paused, core_idle, file_loaded, raw_time, mpv_dur) =
@@ -1503,7 +1794,7 @@ impl AudioPlayer {
         let duration = if file_loaded && mpv_dur > 0.0 {
             mpv_dur
         } else {
-            track.duracion as f64
+            track_dur
         };
         let (time_pos, actually_playing) = if !idle && file_loaded {
             if let Some(rt) = raw_time {
@@ -1514,35 +1805,20 @@ impl AudioPlayer {
         } else {
             (if idle { 0.0 } else { saved_pos }, false)
         };
-        let ui_playing = !idle && !paused;
-        let ratio = if duration > 0.0 {
-            (time_pos / duration).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
 
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_safe();
             if !g.loading_stream && g.active_play_seq == seq_before {
                 g.clock_pos = time_pos;
                 g.clock_dur = duration;
-                g.clock_playing = actually_playing;
+                if g.clock_playing != actually_playing {
+                    g.set_clock_playing(actually_playing);
+                }
                 g.clock_mono = Instant::now();
             }
         }
 
-        PlayerStatus {
-            current_track: Some(track),
-            is_playing: ui_playing,
-            is_paused: paused,
-            time_pos,
-            duration,
-            progress_ratio: ratio,
-            volume: vol,
-            muted,
-            shuffle,
-            loop_mode,
-        }
+        status(Some(track), !idle && !paused, paused, time_pos, duration)
     }
 
     pub fn shutdown(&self) {
@@ -1559,6 +1835,75 @@ impl Drop for AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(id: &str, source: QueueSource) -> QueueItem {
+        QueueItem {
+            track: Track::new(id, id, "c", 100, format!("https://www.youtube.com/watch?v={id}")),
+            source,
+        }
+    }
+
+    fn ids(items: &[QueueItem]) -> Vec<&str> {
+        items.iter().map(|i| i.track.youtube_id.as_str()).collect()
+    }
+
+    fn inner_with(queue: Vec<QueueItem>, ctx: Vec<&str>, cur: usize) -> PlayerInner {
+        PlayerInner {
+            current_track: Some(Arc::new(queue[cur].track.clone())),
+            queue_items: queue,
+            unshuffled_context: ctx
+                .into_iter()
+                .map(|id| Track::new(id, id, "c", 100, format!("https://www.youtube.com/watch?v={id}")))
+                .collect(),
+            recent_history: VecDeque::new(),
+            current_index: Some(cur),
+            shuffle: true,
+            loop_mode: LoopMode::Off,
+            volume: 75,
+            muted: false,
+            eq_gains: [0; 5],
+            eq_preset_name: String::new(),
+            play_seq_counter: 0,
+            active_play_seq: 0,
+            last_eof_dispatched_seq: 0,
+            loading_stream: false,
+            pending_resume_sec: None,
+            clock_pos: 0.0,
+            clock_mono: Instant::now(),
+            clock_dur: 0.0,
+            clock_playing: false,
+            listen_accum: 0.0,
+            listen_since: None,
+        }
+    }
+
+    #[test]
+    fn desactivar_aleatorio_conserva_historial() {
+        use QueueSource::*;
+        // Contexto original A..F; en aleatorio sonaron D, U (usuario) y B.
+        let queue = vec![item("D", Context), item("U", User), item("B", Context), item("F", Context), item("A", Context), item("E", Context), item("R", Radio)];
+        let mut g = inner_with(queue, vec!["A", "B", "C", "D", "E", "F"], 2);
+        // C ya no esta en la cola: sigue habiendo pendientes F, A, E.
+        unshuffle_for_test(&mut g);
+        assert_eq!(ids(&g.queue_items), vec!["D", "U", "B", "E", "F", "A", "R"]);
+        assert_eq!(g.current_index, Some(2));
+
+        // Pista actual que no esta en el contexto original: no se pierde nada.
+        let queue = vec![item("X", Context), item("F", Context), item("A", Context)];
+        let mut g = inner_with(queue, vec!["A", "F"], 0);
+        unshuffle_for_test(&mut g);
+        assert_eq!(ids(&g.queue_items), vec!["X", "A", "F"]);
+    }
+
+    fn unshuffle_for_test(g: &mut PlayerInner) {
+        let (tx, _rx) = mpsc::channel();
+        let player = AudioPlayer {
+            inner: Arc::new(Mutex::new(std::mem::replace(g, inner_with(vec![item("Z", QueueSource::Context)], vec![], 0)))),
+            backend: Arc::new(IpcMpvBackend::detached_for_test(tx)),
+        };
+        assert!(!player.toggle_shuffle());
+        *g = std::mem::replace(&mut *player.inner.lock_safe(), inner_with(vec![item("Z", QueueSource::Context)], vec![], 0));
+    }
 
     #[test]
     fn test_build_mpv_equalizer_af() {

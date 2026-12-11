@@ -5,18 +5,56 @@
 //! - Portadas propias:       `data_dir()/freeplay/custom_covers/`
 
 use std::fs;
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbImage};
 
 use crate::core::database::app_data_dir;
+use crate::core::net;
+use crate::core::youtube::is_valid_youtube_id;
 
 /// Lado maximo (px) de las portadas que se guardan en disco.
 const MAX_COVER_SIDE: u32 = 512;
 const JPEG_QUALITY: u8 = 90;
+/// Tamano maximo de una miniatura descargada.
+const MAX_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
+/// Tamano maximo de una imagen elegida por el usuario.
+const MAX_IMAGE_FILE_BYTES: u64 = 40 * 1024 * 1024;
+/// Dimensiones y memoria maximas al decodificar cualquier imagen.
+const MAX_DECODE_SIDE: u32 = 8192;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
+/// Decodifica una imagen en memoria con limites de dimensiones y memoria.
+fn decode_bytes_limited(bytes: &[u8]) -> Result<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(decode_limits());
+    Ok(reader.decode()?)
+}
+
+/// Abre y decodifica una imagen de disco con limites de tamano y memoria.
+fn decode_file_limited(path: &Path) -> Result<DynamicImage> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        bail!("La imagen supera el tamano maximo permitido");
+    }
+    let file = fs::File::open(path)?;
+    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    reader.limits(decode_limits());
+    Ok(reader.decode()?)
+}
 
 pub fn covers_cache_dir() -> PathBuf {
     dirs::cache_dir()
@@ -33,19 +71,11 @@ pub fn youtube_cover_path(youtube_id: &str) -> PathBuf {
     covers_cache_dir().join(format!("{youtube_id}.jpg"))
 }
 
-fn is_valid_youtube_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
 pub fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) FreePlayDesktop")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    net::build_http_client(
+        "Mozilla/5.0 (X11; Linux x86_64) FreePlayDesktop",
+        Duration::from_secs(15),
+    )
 }
 
 /// Descarga (si hace falta) la miniatura de YouTube, la recorta a un cuadrado
@@ -62,12 +92,18 @@ pub async fn fetch_youtube_cover(http: &reqwest::Client, youtube_id: &str) -> Re
     let mut last_err = None;
     for variant in ["maxresdefault", "hqdefault"] {
         let url = format!("https://i.ytimg.com/vi/{youtube_id}/{variant}.jpg");
-        match http.get(&url).send().await {
+        match net::send(http.get(&url)).await {
             Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await?;
+                let bytes = match net::read_limited(resp, MAX_THUMBNAIL_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
                 let dest_clone = dest.clone();
                 let res = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-                    let img = image::load_from_memory(&bytes)
+                    let img = decode_bytes_limited(&bytes)
                         .context("Miniatura con formato no soportado")?;
                     let square = square_crop(trim_letterbox(img));
                     save_jpeg_atomic(&square, &dest_clone)?;
@@ -80,7 +116,7 @@ pub async fn fetch_youtube_cover(http: &reqwest::Client, youtube_id: &str) -> Re
                 }
             }
             Ok(resp) => last_err = Some(anyhow::anyhow!("HTTP {} en {variant}", resp.status())),
-            Err(e) => last_err = Some(e.into()),
+            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No se pudo descargar la miniatura")))
@@ -89,7 +125,7 @@ pub async fn fetch_youtube_cover(http: &reqwest::Client, youtube_id: &str) -> Re
 /// Copia una imagen elegida por el usuario a `custom_covers/`, normalizada a
 /// un cuadrado. `key` identifica el destino (p. ej. `song_<id>` o `playlist_<id>`).
 pub fn import_custom_cover(src: &Path, key: &str) -> Result<PathBuf> {
-    let img = image::open(src)
+    let img = decode_file_limited(src)
         .with_context(|| format!("No se pudo abrir la imagen {}", src.display()))?;
     let square = square_crop(img);
     let stamp = SystemTime::now()
@@ -105,10 +141,25 @@ pub fn import_custom_cover(src: &Path, key: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// `true` si `path` es un archivo regular (no un enlace simbolico) que vive
+/// realmente dentro de `custom_covers/`, una vez resueltos `..` y enlaces.
+fn is_inside_custom_covers(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let (Ok(base), Ok(target)) = (fs::canonicalize(custom_covers_dir()), fs::canonicalize(path)) else {
+        return false;
+    };
+    target.parent() == Some(base.as_path())
+}
+
 /// Borra una portada personalizada solo si vive dentro de `custom_covers/`.
 pub fn remove_custom_cover_file(path: &str) {
     let p = Path::new(path);
-    if p.starts_with(custom_covers_dir()) {
+    if is_inside_custom_covers(p) {
         let _ = fs::remove_file(p);
     }
 }
@@ -167,15 +218,30 @@ fn save_jpeg_atomic(img: &RgbImage, dest: &Path) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("No se pudo crear {}", parent.display()))?;
     }
-    let tmp = dest.with_extension("jpg.part");
-    {
+    // Nombre temporal unico por operacion: dos descargas simultaneas de la
+    // misma portada no deben pisarse el archivo parcial.
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("{}.{n}.part", std::process::id()));
+    let write = || -> Result<()> {
         let file = fs::File::create(&tmp)?;
         let mut writer = std::io::BufWriter::new(file);
         let mut enc =
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY);
         enc.encode_image(img)?;
+        std::io::Write::flush(&mut writer)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, dest)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        if !dest.is_file() {
+            return Err(e.into());
+        }
+    }
     Ok(())
 }
 
@@ -189,7 +255,7 @@ pub struct DecodedCover {
 }
 
 pub fn decode_cover(path: &Path) -> Result<DecodedCover> {
-    let img = image::open(path)
+    let img = decode_file_limited(path)
         .with_context(|| format!("No se pudo decodificar {}", path.display()))?;
     let img = if img.width() > MAX_COVER_SIDE || img.height() > MAX_COVER_SIDE {
         img.resize(MAX_COVER_SIDE, MAX_COVER_SIDE, FilterType::Triangle)
@@ -280,6 +346,26 @@ mod tests {
         let sq = square_crop(trimmed);
         assert_eq!(sq.width(), sq.height());
         assert_eq!(sq.get_pixel(0, 0).0, [200, 40, 60]);
+    }
+
+    #[test]
+    fn remove_rechaza_rutas_fuera_de_custom_covers() {
+        let base = custom_covers_dir();
+        fs::create_dir_all(&base).unwrap();
+        let name = format!("fp_outside_{}.txt", std::process::id());
+        let outside = app_data_dir().join(&name);
+        fs::write(&outside, b"x").unwrap();
+        // Lexicamente empieza por custom_covers/, pero apunta fuera.
+        let sneaky = base.join("..").join(&name);
+        assert!(sneaky.starts_with(&base));
+        remove_custom_cover_file(&sneaky.to_string_lossy());
+        assert!(outside.is_file());
+        let _ = fs::remove_file(&outside);
+
+        let inside = base.join(format!("fp_test_{}.jpg", std::process::id()));
+        fs::write(&inside, b"x").unwrap();
+        remove_custom_cover_file(&inside.to_string_lossy());
+        assert!(!inside.exists());
     }
 
     #[test]

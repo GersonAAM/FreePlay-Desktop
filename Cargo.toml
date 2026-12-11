@@ -1,6 +1,6 @@
 [package]
 name = "freeplay-desktop"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 authors = ["Gerson Aaron Arjona May <gersonaam05@gmail.com>"]
 description = "FreePlay Desktop :: Reproductor de musica nativo multiplataforma (Linux & Windows) estilo Apple Music / Spotify con Radio Anti-Clones, Offline, EQ 5 Bandas y Visualizador FFT"
@@ -8,15 +8,17 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
-dirs = "5.0"
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+dirs = "6.0"
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-rand = "0.8"
+rand = "0.9"
 regex = "1.11"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 rustfft = "6.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

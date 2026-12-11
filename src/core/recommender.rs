@@ -17,7 +17,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::core::database::Track;
-use crate::core::youtube::{limpiar_canal, limpiar_titulo, sim_ratio, split_artist_song};
+use crate::core::youtube::{limpiar_canal, limpiar_titulo, sim_ratio, split_artist_song, variant_tags};
 
 pub const NUM_DIMS: usize = 5;
 pub type DimScores = [f64; NUM_DIMS];
@@ -49,10 +49,6 @@ const TASA_APRENDIZAJE: f64 = 0.05;
 const PESO_MIN: f64 = 0.05;
 const PESO_MAX: f64 = 0.90;
 
-const VARIANTES: &[&str] = &[
-    "live", "en vivo", "cover", "karaoke", "remix", "instrumental", "8d", "sped up", "slowed",
-    "nightcore", "reverb", "acustico", "acoustic",
-];
 
 // ---------------------------------------------------------------------------
 // Configuracion
@@ -194,13 +190,23 @@ impl RecommenderSettings {
     }
 }
 
-/// Escala `idx` para que sumen `budget` sin que ninguno quede bajo el piso:
-/// los que caerian debajo se fijan en `PESO_MIN` y el resto se reparte lo demas.
+/// Escala `idx` para que sumen exactamente `budget`, manteniendo cada uno
+/// entre un piso y un techo. Si el presupuesto no alcanza para dar `PESO_MIN`
+/// a todos, el piso efectivo baja a `budget / n`; si sobra, el techo sube a
+/// `budget / n`, de modo que la suma nunca excede ni queda corta.
 fn redistribute(share: &mut [f64; NUM_DIMS], idx: &[usize], budget: f64) {
+    if idx.is_empty() {
+        return;
+    }
+    let budget = budget.max(0.0);
+    let even = budget / idx.len() as f64;
+    let floor = PESO_MIN.min(even);
+    let ceil = PESO_MAX.max(even);
+
     let mut free: Vec<usize> = idx.to_vec();
     let mut budget = budget;
     while !free.is_empty() {
-        let total: f64 = free.iter().map(|&i| share[i]).sum();
+        let total: f64 = free.iter().map(|&i| share[i].max(0.0)).sum();
         if total <= 0.0 {
             let each = budget / free.len() as f64;
             for &i in &free {
@@ -209,18 +215,34 @@ fn redistribute(share: &mut [f64; NUM_DIMS], idx: &[usize], budget: f64) {
             return;
         }
         let scale = budget / total;
-        let low: Vec<usize> = free.iter().copied().filter(|&i| share[i] * scale < PESO_MIN).collect();
-        if low.is_empty() {
-            for &i in &free {
-                share[i] *= scale;
+        let low: Vec<usize> = free.iter().copied().filter(|&i| share[i].max(0.0) * scale < floor).collect();
+        let fixed = if !low.is_empty() {
+            for &i in &low {
+                share[i] = floor;
             }
-            return;
+            low
+        } else {
+            let high: Vec<usize> = free.iter().copied().filter(|&i| share[i] * scale > ceil).collect();
+            if high.is_empty() {
+                for &i in &free {
+                    share[i] *= scale;
+                }
+                return;
+            }
+            for &i in &high {
+                share[i] = ceil;
+            }
+            high
+        };
+        budget -= fixed.len() as f64 * share[fixed[0]];
+        free.retain(|i| !fixed.contains(i));
+        if free.is_empty() && budget.abs() > 1e-12 {
+            // Ajuste final por redondeo: se reparte el residuo entre los fijados.
+            let each = budget / fixed.len() as f64;
+            for &i in &fixed {
+                share[i] += each;
+            }
         }
-        for &i in &low {
-            share[i] = PESO_MIN;
-            budget -= PESO_MIN;
-        }
-        free.retain(|i| !low.contains(i));
     }
 }
 
@@ -338,8 +360,7 @@ fn same_artist(a: &str, b: &str) -> bool {
 }
 
 fn variant_words(title: &str) -> HashSet<&'static str> {
-    let lower = title.to_lowercase();
-    VARIANTES.iter().copied().filter(|v| lower.contains(v)).collect()
+    variant_tags(title)
 }
 
 fn similitud(cand_artist: &str, seed_artist: &str, mix_pos: usize, mix_len: usize) -> f64 {
@@ -582,6 +603,44 @@ mod tests {
         for i in 0..NUM_DIMS {
             assert!(s.effective_share(i) >= PESO_MIN - 1e-9);
         }
+    }
+
+    #[test]
+    fn candados_altos_no_superan_100() {
+        let mut s = RecommenderSettings { mode: WeightMode::Hibrido, ..Default::default() };
+        s.dims = [
+            DimSetting { active: true, locked: true, weight: 95.0, configured: 95.0 },
+            DimSetting { active: true, locked: false, weight: 2.0, configured: 2.0 },
+            DimSetting { active: true, locked: false, weight: 1.0, configured: 1.0 },
+            DimSetting { active: true, locked: false, weight: 1.0, configured: 1.0 },
+            DimSetting { active: true, locked: false, weight: 1.0, configured: 1.0 },
+        ];
+        for _ in 0..10 {
+            s.learn(&[0.1, 0.9, 0.5, 0.2, 0.4], 1.0);
+        }
+        let total: f64 = s.dims.iter().map(|d| d.weight).sum();
+        assert!((total - 100.0).abs() < 1e-6, "{total}");
+        assert!((s.effective_share(0) - 0.95).abs() < 1e-9);
+        for i in 1..NUM_DIMS {
+            assert!(s.dims[i].weight >= 0.0);
+        }
+    }
+
+    #[test]
+    fn redistribuir_respeta_techo() {
+        let mut share = [0.99, 0.003, 0.003, 0.002, 0.002];
+        redistribute(&mut share, &[0, 1, 2, 3, 4], 1.0);
+        let total: f64 = share.iter().sum();
+        assert!((total - 1.0).abs() < 1e-9);
+        assert!(share[0] <= PESO_MAX + 1e-9);
+        assert!(share.iter().all(|&v| v >= PESO_MIN - 1e-9));
+    }
+
+    #[test]
+    fn variantes_sin_falsos_positivos() {
+        assert!(variant_words("Alive").is_empty());
+        assert!(variant_words("Believe").is_empty());
+        assert!(variant_words("Song (Live)").contains("live"));
     }
 
     #[test]

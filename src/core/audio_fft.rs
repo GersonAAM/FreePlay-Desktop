@@ -12,6 +12,8 @@ use rustfft::num_complex::Complex;
 #[cfg(target_os = "linux")]
 use rustfft::FftPlanner;
 
+use crate::core::sync::LockExt;
+
 pub const SAMPLE_RATE: usize = 44_100;
 pub const FFT_WINDOW_SIZE: usize = 2048;
 pub const CHUNK_SAMPLES: usize = 735; // ~16.67 ms a 44.1 kHz (~60 FPS)
@@ -83,6 +85,15 @@ impl SolidColorPreset {
             SolidColorPreset::Cian => "Cian",
             SolidColorPreset::Esmeralda => "Esmeralda",
             SolidColorPreset::Ambar => "Ambar",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            SolidColorPreset::Lavanda => SolidColorPreset::Cian,
+            SolidColorPreset::Cian => SolidColorPreset::Esmeralda,
+            SolidColorPreset::Esmeralda => SolidColorPreset::Ambar,
+            SolidColorPreset::Ambar => SolidColorPreset::Lavanda,
         }
     }
 
@@ -216,7 +227,10 @@ struct EngineState {
     running: bool,
     generation: u64,
     latest: SpectrumSnapshot,
-    active_child_pid: Option<u32>,
+    /// Proceso `parec` de la generacion indicada. Se guarda el `Child` (no un
+    /// PID suelto) para terminarlo sin riesgo de reutilizacion de PID.
+    #[cfg(target_os = "linux")]
+    active_child: Option<(u64, Child)>,
 }
 
 pub struct AudioCaptureEngine {
@@ -233,7 +247,8 @@ impl AudioCaptureEngine {
                 running: false,
                 generation: 0,
                 latest: SpectrumSnapshot::default(),
-                active_child_pid: None,
+                #[cfg(target_os = "linux")]
+                active_child: None,
             })),
             start_instant: Instant::now(),
         }
@@ -241,7 +256,7 @@ impl AudioCaptureEngine {
 
     pub fn start(&self) {
         let gen = {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.state.lock_safe();
             if g.running {
                 return;
             }
@@ -260,26 +275,28 @@ impl AudioCaptureEngine {
     }
 
     pub fn stop(&self) {
-        let pid = {
-            let mut g = self.state.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        let child = {
+            let mut g = self.state.lock_safe();
             g.running = false;
             g.generation += 1;
-            g.active_child_pid.take()
+            g.active_child.take()
         };
-        #[cfg(target_os = "linux")]
-        if let Some(pid) = pid {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
         #[cfg(not(target_os = "linux"))]
-        let _ = pid;
+        {
+            let mut g = self.state.lock_safe();
+            g.running = false;
+            g.generation += 1;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((_, mut child)) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn get_snapshot(&self) -> SpectrumSnapshot {
-        self.state.lock().unwrap().latest.clone()
+        self.state.lock_safe().latest.clone()
     }
 }
 
@@ -291,12 +308,12 @@ impl Drop for AudioCaptureEngine {
 
 #[cfg(target_os = "linux")]
 fn is_current(state: &Arc<Mutex<EngineState>>, generation: u64) -> bool {
-    let g = state.lock().unwrap();
+    let g = state.lock_safe();
     g.running && g.generation == generation
 }
 
 fn publish(state: &Arc<Mutex<EngineState>>, generation: u64, snap: SpectrumSnapshot) -> bool {
-    let mut g = state.lock().unwrap();
+    let mut g = state.lock_safe();
     if !g.running || g.generation != generation {
         return false;
     }
@@ -304,16 +321,27 @@ fn publish(state: &Arc<Mutex<EngineState>>, generation: u64, snap: SpectrumSnaps
     true
 }
 
+/// Monitor de la salida de audio por defecto en este momento.
+#[cfg(target_os = "linux")]
+fn default_monitor_source() -> Option<String> {
+    let out = Command::new("pactl")
+        .arg("get-default-sink")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sink.is_empty() && !sink.contains(' ')).then(|| format!("{sink}.monitor"))
+}
+
 #[cfg(target_os = "linux")]
 fn discover_monitor_sources() -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Ok(out) = Command::new("pactl").arg("get-default-sink").output() {
-        if out.status.success() {
-            let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !sink.is_empty() && !sink.contains(' ') {
-                candidates.push(format!("{sink}.monitor"));
-            }
-        }
+    if let Some(def) = default_monitor_source() {
+        candidates.push(def);
     }
     if let Ok(out) = Command::new("pactl").args(["list", "short", "sources"]).output() {
         if out.status.success() {
@@ -432,138 +460,166 @@ fn capture_loop(
     let mut ring = vec![0.0f32; FFT_WINDOW_SIZE];
     let mut running_peak = 0.08_f32;
 
-    let sources = discover_monitor_sources();
-    let mut child_opt: Option<Child> = None;
-    for src in &sources {
+    // Cada vuelta conecta parec al monitor de la salida por defecto. Si el
+    // usuario cambia de salida (audifonos Bluetooth/USB), se detecta silencio
+    // mientras suena musica y se reconecta al nuevo monitor.
+    loop {
         if !is_current(&state, generation) {
             return;
         }
-        if let Some(c) = spawn_parec(src) {
-            child_opt = Some(c);
-            break;
+        let sources = discover_monitor_sources();
+        let mut spawned: Option<(String, Child)> = None;
+        for src in &sources {
+            if !is_current(&state, generation) {
+                return;
+            }
+            if let Some(c) = spawn_parec(src) {
+                spawned = Some((src.clone(), c));
+                break;
+            }
         }
-    }
-
-    if let Some(mut child) = child_opt {
+        let Some((device, mut child)) = spawned else {
+            break;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        };
         {
-            let mut g = state.lock().unwrap();
+            let mut g = state.lock_safe();
             if !g.running || g.generation != generation {
+                drop(g);
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
             }
-            g.active_child_pid = Some(child.id());
+            g.active_child = Some((generation, child));
         }
 
-        if let Some(mut stdout) = child.stdout.take() {
-            let mut raw = vec![0u8; CHUNK_BYTES];
-            let mut silent_while_playing = 0usize;
+        let mut raw = vec![0u8; CHUNK_BYTES];
+        let mut silent_while_playing = 0usize;
+        let mut switch_device = false;
 
-            while is_current(&state, generation) {
-                if stdout.read_exact(&mut raw).is_err() {
-                    break;
+        while is_current(&state, generation) {
+            if stdout.read_exact(&mut raw).is_err() {
+                break;
+            }
+            let samples_count = CHUNK_SAMPLES;
+            ring.copy_within(samples_count.., 0);
+            let tail_start = FFT_WINDOW_SIZE - samples_count;
+            for (idx, pair) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let s = i16::from_le_bytes(*pair) as f32 / 32768.0;
+                ring[tail_start + idx] = s;
+            }
+
+            let sum_sq: f32 = ring.iter().map(|x| x * x).sum();
+            let rms = (sum_sq / (FFT_WINDOW_SIZE as f32)).sqrt();
+
+            let mut snap = if rms < 1.5e-4 {
+                running_peak = (running_peak * 0.995).max(0.05);
+                SpectrumSnapshot::default()
+            } else {
+                for i in 0..FFT_WINDOW_SIZE {
+                    fft_buf[i] = Complex::new(ring[i] * window[i], 0.0);
                 }
-                let samples_count = CHUNK_SAMPLES;
-                ring.copy_within(samples_count.., 0);
-                let tail_start = FFT_WINDOW_SIZE - samples_count;
-                for (idx, chunk) in raw.chunks_exact(2).enumerate() {
-                    let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
-                    ring[tail_start + idx] = s;
+                fft.process(&mut fft_buf);
+
+                let scale = 1.0 / (FFT_WINDOW_SIZE as f32 * 0.5);
+                let mut compressed = [0.0f32; NUM_BANDS];
+                let mut frame_max = 0.0f32;
+                for (i, &(lo, hi)) in band_slices.iter().enumerate() {
+                    let mut mx = 0.0f32;
+                    let mut sum = 0.0f32;
+                    for bin in &fft_buf[lo..hi] {
+                        let mag = bin.norm() * scale;
+                        if mag > mx {
+                            mx = mag;
+                        }
+                        sum += mag;
+                    }
+                    let mean = sum / ((hi - lo) as f32);
+                    let raw_band = (0.65 * mx + 0.35 * mean) * band_tilt[i];
+                    let c = (1.0 + raw_band * 42.0).log10();
+                    if c > frame_max {
+                        frame_max = c;
+                    }
+                    compressed[i] = c;
+                }
+                running_peak = (running_peak * 0.992).max(0.12).max(frame_max);
+
+                let mut bands = [0.0f32; NUM_BANDS];
+                for i in 0..NUM_BANDS {
+                    bands[i] = (compressed[i] / running_peak).clamp(0.0, 1.0);
                 }
 
-                let sum_sq: f32 = ring.iter().map(|x| x * x).sum();
-                let rms = (sum_sq / (FFT_WINDOW_SIZE as f32)).sqrt();
-
-                let mut snap = if rms < 1.5e-4 {
-                    running_peak = (running_peak * 0.995).max(0.05);
-                    SpectrumSnapshot::default()
-                } else {
-                    for i in 0..FFT_WINDOW_SIZE {
-                        fft_buf[i] = Complex::new(ring[i] * window[i], 0.0);
-                    }
-                    fft.process(&mut fft_buf);
-
-                    let scale = 1.0 / (FFT_WINDOW_SIZE as f32 * 0.5);
-                    let mut compressed = [0.0f32; NUM_BANDS];
-                    let mut frame_max = 0.0f32;
-                    for (i, &(lo, hi)) in band_slices.iter().enumerate() {
-                        let mut mx = 0.0f32;
-                        let mut sum = 0.0f32;
-                        for bin in &fft_buf[lo..hi] {
-                            let mag = bin.norm() * scale;
-                            if mag > mx {
-                                mx = mag;
-                            }
-                            sum += mag;
+                let band_stat = |range: std::ops::Range<usize>| -> f32 {
+                    let mut mx = 0.0f32;
+                    let mut sum = 0.0f32;
+                    for &v in &bands[range.clone()] {
+                        if v > mx {
+                            mx = v;
                         }
-                        let mean = sum / ((hi - lo) as f32);
-                        let raw_band = (0.65 * mx + 0.35 * mean) * band_tilt[i];
-                        let c = (1.0 + raw_band * 42.0).log10();
-                        if c > frame_max {
-                            frame_max = c;
-                        }
-                        compressed[i] = c;
+                        sum += v;
                     }
-                    running_peak = (running_peak * 0.992).max(0.12).max(frame_max);
-
-                    let mut bands = [0.0f32; NUM_BANDS];
-                    for i in 0..NUM_BANDS {
-                        bands[i] = (compressed[i] / running_peak).clamp(0.0, 1.0);
-                    }
-
-                    let band_stat = |range: std::ops::Range<usize>| -> f32 {
-                        let mut mx = 0.0f32;
-                        let mut sum = 0.0f32;
-                        for &v in &bands[range.clone()] {
-                            if v > mx {
-                                mx = v;
-                            }
-                            sum += v;
-                        }
-                        0.65 * mx + 0.35 * (sum / (range.len().max(1) as f32))
-                    };
-
-                    SpectrumSnapshot {
-                        bands,
-                        sub_bass: band_stat(0..6),
-                        bass: band_stat(6..15),
-                        mids: band_stat(15..34),
-                        highs: band_stat(34..NUM_BANDS),
-                        rms,
-                    }
+                    0.65 * mx + 0.35 * (sum / (range.len().max(1) as f32))
                 };
 
-                if snap.rms < 1e-5 {
-                    let (playing, gain) = audio_state_fn();
-                    if playing && gain > 0.02 {
-                        silent_while_playing += 1;
-                        if silent_while_playing > 75 {
-                            snap = synthetic_amplitude_snapshot(
-                                origin.elapsed().as_secs_f32(),
-                                &*audio_state_fn,
-                            );
-                        }
-                    } else {
-                        silent_while_playing = 0;
+                SpectrumSnapshot {
+                    bands,
+                    sub_bass: band_stat(0..6),
+                    bass: band_stat(6..15),
+                    mids: band_stat(15..34),
+                    highs: band_stat(34..NUM_BANDS),
+                    rms,
+                }
+            };
+
+            if snap.rms < 1e-5 {
+                let (playing, gain) = audio_state_fn();
+                if playing && gain > 0.02 {
+                    silent_while_playing += 1;
+                    // Tras ~1.25 s de silencio, y luego cada ~2 s, se revisa si
+                    // cambio la salida por defecto antes de usar la animacion.
+                    let recheck = silent_while_playing == 75
+                        || (silent_while_playing > 75 && silent_while_playing.is_multiple_of(120));
+                    if recheck && default_monitor_source().is_some_and(|d| d != device) {
+                        switch_device = true;
+                        break;
+                    }
+                    if silent_while_playing > 75 {
+                        snap = synthetic_amplitude_snapshot(
+                            origin.elapsed().as_secs_f32(),
+                            &*audio_state_fn,
+                        );
                     }
                 } else {
                     silent_while_playing = 0;
                 }
+            } else {
+                silent_while_playing = 0;
+            }
 
-                if !publish(&state, generation, snap) {
-                    break;
-                }
+            if !publish(&state, generation, snap) {
+                break;
             }
         }
 
-        {
-            let mut g = state.lock().unwrap();
-            if g.active_child_pid == Some(child.id()) {
-                g.active_child_pid = None;
+        let own_child = {
+            let mut g = state.lock_safe();
+            if matches!(g.active_child, Some((gen, _)) if gen == generation) {
+                g.active_child.take().map(|(_, c)| c)
+            } else {
+                None
             }
+        };
+        if let Some(mut child) = own_child {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if !switch_device {
+            break;
+        }
     }
 
     while is_current(&state, generation) {
@@ -584,7 +640,7 @@ fn capture_loop(
 ) {
     loop {
         {
-            let mut g = state.lock().unwrap();
+            let mut g = state.lock_safe();
             if !g.running || g.generation != generation {
                 break;
             }

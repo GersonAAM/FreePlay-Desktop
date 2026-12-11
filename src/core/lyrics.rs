@@ -7,11 +7,19 @@ use serde_json::Value;
 use strsim::jaro_winkler;
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
+
+use url::Url;
 
 use crate::core::database::Track;
-use crate::core::youtube::{configure_tokio_cmd, resolve_tool_bin};
+use crate::core::net;
+use crate::core::text::{brackets_re as bracket_noise_re, collapse_spaces, multi_space_re, strip_accents as strip_combining_accents, TITLE_SEPARATORS};
+use crate::core::youtube::{
+    canonical_video_url, configure_tokio_cmd, normalize_youtube_url, resolve_tool_bin,
+    TargetKind, YTDLP_QUERY_TIMEOUT,
+};
+
+/// Tamano maximo de una respuesta JSON de letras o subtitulos.
+const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 const USER_AGENT: &str = "FreePlay/2.0.0 (https://github.com/GersonAAM/freeplay)";
 pub const LYRICS_CACHE_TAG: &str = "[fp_ver:2]";
@@ -54,13 +62,6 @@ fn feat_extract_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\b(?:feat|ft|featuring)\.?\s+([^\)\]\n]+)").unwrap())
 }
 
-fn bracket_noise_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|\u3010[^\u3011]*\u3011)").unwrap()
-    })
-}
-
 fn video_noise_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -96,11 +97,6 @@ fn non_word_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}_\s]+").unwrap())
 }
 
-fn multi_space_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
-}
-
 fn version_mods() -> &'static [(&'static str, Regex)] {
     static MODS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     MODS.get_or_init(|| {
@@ -134,7 +130,6 @@ pub struct LyricWord {
 #[derive(Debug, Clone)]
 pub struct LyricLine {
     pub start_sec: f64,
-    pub end_sec: f64,
     pub text: String,
     pub words: Vec<LyricWord>,
 }
@@ -191,10 +186,6 @@ pub fn max_lrc_timestamp(raw_text: &str) -> f64 {
     best
 }
 
-fn strip_combining_accents(text: &str) -> String {
-    text.nfkd().filter(|c| !is_combining_mark(*c)).collect()
-}
-
 fn extract_version_flags(raw_text: &str) -> HashSet<&'static str> {
     let lowered = strip_combining_accents(&raw_text.to_lowercase());
     version_mods()
@@ -212,20 +203,20 @@ fn norm_song_title(raw: &str, strip_brackets: bool) -> String {
     }
     text = video_noise_re().replace_all(&text, " ").into_owned();
     text = non_word_re().replace_all(&text, " ").into_owned();
-    let cleaned = multi_space_re().replace_all(&text, " ").trim().to_string();
+    let cleaned = collapse_spaces(&text);
     if !cleaned.is_empty() {
         return cleaned;
     }
     let fb = strip_combining_accents(&raw.to_lowercase());
     let fb2 = non_word_re().replace_all(&fb, " ");
-    multi_space_re().replace_all(&fb2, " ").trim().to_string()
+    collapse_spaces(&fb2)
 }
 
 fn norm_artist_name(raw: &str) -> String {
     let text = strip_combining_accents(&raw.to_lowercase());
     let text = channel_suffix_re().replace_all(&text, " ");
     let text = non_word_re().replace_all(&text, " ");
-    multi_space_re().replace_all(&text, " ").trim().to_string()
+    collapse_spaces(&text)
 }
 
 fn extract_artists(raw_artist: &str) -> Vec<String> {
@@ -320,10 +311,7 @@ fn artist_similarity(allowed_artists: &[String], cand_artist_raw: &str) -> f64 {
 fn clean_lyric_text(raw: &str) -> String {
     let no_sym = music_symbol_re().replace_all(raw, "");
     let no_zw = no_sym.replace('\u{200b}', "");
-    multi_space_re()
-        .replace_all(no_zw.trim(), " ")
-        .trim()
-        .to_string()
+    collapse_spaces(no_zw.trim())
 }
 
 fn interpolate_words(text: &str, start_sec: f64, next_start: f64) -> Vec<LyricWord> {
@@ -331,14 +319,18 @@ fn interpolate_words(text: &str, start_sec: f64, next_start: f64) -> Vec<LyricWo
     if tokens.is_empty() {
         return Vec::new();
     }
-    let natural_span: f64 = tokens.iter().map(|w| 0.14 + 0.068 * (w.len() as f64)).sum();
+    // Se cuentan caracteres, no bytes: "canción" pesa 7, no 8.
+    let natural_span: f64 = tokens
+        .iter()
+        .map(|w| 0.14 + 0.068 * (w.chars().count() as f64))
+        .sum();
     let available = (next_start - start_sec - 0.08).max(0.35);
     let sung_span = available.min((natural_span * 1.45).max(1.1));
 
     let weights: Vec<f64> = tokens
         .iter()
         .map(|w| {
-            let base = (w.len() as f64).max(1.5);
+            let base = (w.chars().count() as f64).max(1.5);
             let pause = if w.ends_with([',', '.', ';', '?', '!']) {
                 1.1
             } else {
@@ -457,14 +449,8 @@ pub fn parse_lyrics_payload(
                 } else {
                     text_parts.join(" ")
                 };
-                let end_sec = words
-                    .last()
-                    .map(|w| w.end_sec)
-                    .unwrap_or(next_start)
-                    .max(start_sec + 0.2);
                 lines.push(LyricLine {
                     start_sec,
-                    end_sec,
                     text: full_text,
                     words,
                 });
@@ -480,21 +466,14 @@ pub fn parse_lyrics_payload(
                     }
                     lines.push(LyricLine {
                         start_sec,
-                        end_sec: next_start,
                         text: "[ ~ ~ ~ ]".to_string(),
                         words: Vec::new(),
                     });
                     continue;
                 }
                 let words = interpolate_words(&text, start_sec, next_start);
-                let end_sec = words
-                    .last()
-                    .map(|w| w.end_sec)
-                    .unwrap_or(next_start)
-                    .max(start_sec + 0.2);
                 lines.push(LyricLine {
                     start_sec,
-                    end_sec,
                     text,
                     words,
                 });
@@ -539,7 +518,6 @@ pub fn parse_lyrics_payload(
         .enumerate()
         .map(|(i, ln)| LyricLine {
             start_sec: t_begin + (i as f64) * step,
-            end_sec: t_begin + ((i + 1) as f64) * step,
             text: ln,
             words: Vec::new(),
         })
@@ -616,19 +594,17 @@ impl LyricsCache {
 #[derive(Clone)]
 pub struct LyricsService {
     cache: Arc<Mutex<LyricsCache>>,
+    /// Busquedas en curso por video, para no repetir la misma en paralelo.
+    inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     http: reqwest::Client,
 }
 
 impl LyricsService {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
         Self {
             cache: Arc::new(Mutex::new(LyricsCache::default())),
-            http,
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            http: net::build_http_client(USER_AGENT, Duration::from_secs(5)),
         }
     }
 
@@ -703,7 +679,7 @@ impl LyricsService {
         }
 
         let title_no_brackets = bracket_noise_re().replace_all(raw_title, " ");
-        for sep in [" - ", " – ", " — ", " | "] {
+        for sep in TITLE_SEPARATORS {
             if let Some((left, right)) = title_no_brackets.split_once(sep) {
                 let n_left = norm_song_title(left, true);
                 let n_right = norm_song_title(right, true);
@@ -844,14 +820,14 @@ impl LyricsService {
     }
 
     async fn http_get_json(&self, url: &str) -> Option<Value> {
-        let resp = self
-            .http
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
+        let resp = net::send(self.http.get(url).header("Accept", "application/json"))
             .await
             .ok()?;
-        resp.json::<Value>().await.ok()
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = net::read_limited(resp, MAX_JSON_BYTES).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     async fn search_lrclib(
@@ -891,11 +867,17 @@ impl LyricsService {
                 .map(|u| u.to_string())
                 .unwrap_or_default();
 
-            for url in [u1, u2] {
+            // Las dos consultas de cada variante van en paralelo.
+            let fetch = |url: String| async move {
                 if url.is_empty() {
-                    continue;
+                    None
+                } else {
+                    self.http_get_json(&url).await
                 }
-                let Some(payload) = self.http_get_json(&url).await else {
+            };
+            let (r1, r2) = tokio::join!(fetch(u1), fetch(u2));
+            for payload in [r1, r2] {
+                let Some(payload) = payload else {
                     continue;
                 };
                 network_ok = true;
@@ -943,6 +925,15 @@ impl LyricsService {
         &self,
         track: &Track,
     ) -> (Option<String>, Option<String>, Option<String>, bool) {
+        // Nunca se pasa la URL guardada tal cual: se reconstruye la canonica a
+        // partir de un ID validado y va despues de `--`.
+        let video_url = match normalize_youtube_url(&track.url_permanente) {
+            Ok(n) if n.kind == TargetKind::Video => n.canonical_url,
+            _ => match canonical_video_url(&track.youtube_id) {
+                Ok(u) => u,
+                Err(_) => return (None, None, None, false),
+            },
+        };
         let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
         cmd.args([
             "--dump-single-json",
@@ -950,10 +941,11 @@ impl LyricsService {
             "--quiet",
             "--no-warnings",
             "--no-playlist",
-            &track.url_permanente,
+            "--",
+            &video_url,
         ]);
         configure_tokio_cmd(&mut cmd);
-        let output = match cmd.output().await {
+        let output = match net::run_online_cmd(&mut cmd, YTDLP_QUERY_TIMEOUT).await {
             Ok(o) if o.status.success() => o,
             _ => return (None, None, None, false),
         };
@@ -997,8 +989,10 @@ impl LyricsService {
                 for fmt in fmts {
                     if fmt.get("ext").and_then(|v| v.as_str()) == Some("json3") {
                         if let Some(u) = fmt.get("url").and_then(|v| v.as_str()) {
-                            json3_url = Some(u.to_string());
-                            break;
+                            if is_trusted_subtitle_url(u) {
+                                json3_url = Some(u.to_string());
+                                break;
+                            }
                         }
                     }
                 }
@@ -1061,11 +1055,38 @@ impl LyricsService {
         duration_hint: f64,
         force_refresh: bool,
     ) -> LyricsDocument {
-        if force_refresh {
-            self.invalidate(&track.youtube_id).await;
-        } else if let Some(cached) = self.get_cached(&track.youtube_id).await {
-            return cached;
+        let vid = track.youtube_id.clone();
+        let lock = {
+            let mut map = self.inflight.lock().await;
+            map.entry(vid.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let doc = {
+            let _guard = lock.lock().await;
+            // Tras esperar a otra peticion del mismo video, su resultado ya esta
+            // en la cache y se reutiliza.
+            let fresh = if force_refresh {
+                self.invalidate(&vid).await;
+                None
+            } else {
+                self.get_cached(&vid).await
+            };
+            match fresh {
+                Some(cached) => cached,
+                None => self.fetch_lyrics_uncached(track, duration_hint).await,
+            }
+        };
+        {
+            let mut map = self.inflight.lock().await;
+            if Arc::strong_count(&lock) <= 2 {
+                map.remove(&vid);
+            }
         }
+        doc
+    }
+
+    async fn fetch_lyrics_uncached(&self, track: &Track, duration_hint: f64) -> LyricsDocument {
 
         let dur = if duration_hint > 0.0 {
             duration_hint
@@ -1123,13 +1144,6 @@ impl LyricsService {
             return doc;
         }
 
-        if let Some(ref yl) = yt_lrc {
-            let tagged = tag_verified_lyrics(yl);
-            let doc = parse_lyrics_payload(&track.youtube_id, &tagged, dur, "YouTube");
-            self.put_cached(doc.clone()).await;
-            return doc;
-        }
-
         if let Some(ref p) = plain_txt {
             let tagged = tag_verified_lyrics(p);
             let doc = parse_lyrics_payload(&track.youtube_id, &tagged, dur, "Texto");
@@ -1153,6 +1167,13 @@ impl LyricsService {
     }
 }
 
+/// URL de subtitulos de YouTube: https, sin credenciales y en un dominio oficial.
+fn is_trusted_subtitle_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .map(|u| net::is_safe_https_url(&u, &["youtube.com"]))
+        .unwrap_or(false)
+}
+
 impl Default for LyricsService {
     fn default() -> Self {
         Self::new()
@@ -1173,5 +1194,20 @@ mod tests {
         assert_eq!(find_active_line_index(&doc, 10.5), 0);
         assert_eq!(find_active_line_index(&doc, 21.0), 1);
         assert_eq!(doc.lines[1].words.len(), 2);
+    }
+
+    #[test]
+    fn test_interpolacion_cuenta_caracteres() {
+        let a = interpolate_words("canción ab", 0.0, 10.0);
+        let b = interpolate_words("cancion ab", 0.0, 10.0);
+        assert!((a[0].end_sec - b[0].end_sec).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_url_subtitulos() {
+        assert!(is_trusted_subtitle_url("https://www.youtube.com/api/timedtext?v=x&fmt=json3"));
+        assert!(!is_trusted_subtitle_url("http://www.youtube.com/api/timedtext"));
+        assert!(!is_trusted_subtitle_url("https://evil.example/api/timedtext"));
+        assert!(!is_trusted_subtitle_url("file:///etc/passwd"));
     }
 }

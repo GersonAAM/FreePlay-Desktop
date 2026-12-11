@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -13,21 +13,23 @@ use tokio::sync::mpsc;
 use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
 use crate::core::covers::{build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file};
 use crate::core::database::{
-    format_seconds, MusicDatabase, Playlist, SessionState, SessionTrackEntry, Track,
+    format_seconds, MusicDatabase, Playlist, Track,
 };
 use crate::core::lyrics::{
     find_active_line_index, is_verified_lyrics_payload, parse_lyrics_payload, tag_verified_lyrics,
     LyricsDocument, LyricsService,
 };
 use crate::core::player::{
-    AudioPlayer, LoopMode, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS, EQ_MAX_DB,
-    EQ_MIN_DB, EQ_PRESETS,
+    AudioPlayer, LoopMode, PlayerEvent, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS,
+    EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
 };
-use crate::core::importer::{self, ImportedTracks};
+use crate::core::importer::{self, ImportSource, ImportedTracks};
+use crate::core::{net, share};
 use crate::core::recommender::{
     artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext, RecommenderSettings,
     WeightMode, DIM_DESCRIPTIONS, DIM_NAMES, NUM_DIMS,
 };
+use crate::core::audio_fft::ColorMode;
 use crate::core::youtube::{
     is_youtube_url, rank_search_results, titulo_indica_letra, ResolvedStream, SearchCandidate, YouTubeService,
 };
@@ -70,6 +72,10 @@ const ROW_H: f32 = 58.0;
 const SEARCH_BLOCK: usize = 20;
 /// Canciones de Spotify/Apple Music que se buscan en YouTube a la vez al importar.
 const IMPORT_CONCURRENCY: usize = 4;
+/// Intervalos de repintado: animaciones fluidas, barra de progreso e inactivo.
+const REPAINT_ANIMATION: Duration = Duration::from_millis(16);
+const REPAINT_PLAYING: Duration = Duration::from_millis(250);
+const REPAINT_ROW_ANIMATION: Duration = Duration::from_millis(50);
 
 /// Modo edicion de una playlist: nombre, portada y orden de canciones.
 /// Los cambios de nombre y orden se aplican al pulsar Guardar.
@@ -136,6 +142,7 @@ enum RowAction {
     ResetCover(Track),
     RemoveFromPlaylist(i64),
     Dislike(Track),
+    DeleteFromLibrary(Track),
 }
 
 enum PlaylistAction {
@@ -144,19 +151,29 @@ enum PlaylistAction {
     ResetCover(i64),
     TogglePin(i64, bool),
     Rename(i64, String),
+    Share(i64),
     Delete(Playlist),
 }
 
 enum GuiEvent {
     TrackFinished,
+    /// mpv no pudo reproducir la pista (archivo danado, URL caducada...).
+    PlaybackFailed {
+        track: Track,
+        message: String,
+    },
     SearchDone {
+        token: u64,
         label: String,
         tracks: Vec<Track>,
         is_playlist: bool,
         /// Consulta de texto para pedir mas bloques; `None` si fue un enlace.
         query: Option<String>,
     },
-    SearchError(String),
+    SearchError {
+        token: u64,
+        err: String,
+    },
     SearchMore {
         token: u64,
         tracks: Vec<Track>,
@@ -178,6 +195,7 @@ enum GuiEvent {
     ImportError(String),
     StreamResolved {
         token: u64,
+        seq: u64,
         track: Track,
         resolved: ResolvedStream,
         start_at_sec: f64,
@@ -212,6 +230,42 @@ enum GuiEvent {
     },
 }
 
+/// Emisor de eventos hacia la interfaz que ademas la despierta, para que la
+/// GUI pueda quedarse quieta mientras no hay nada que pintar.
+#[derive(Clone)]
+struct EventTx {
+    tx: mpsc::UnboundedSender<GuiEvent>,
+    ctx: Arc<OnceLock<egui::Context>>,
+}
+
+impl EventTx {
+    fn send(&self, ev: GuiEvent) -> std::result::Result<(), mpsc::error::SendError<GuiEvent>> {
+        let res = self.tx.send(ev);
+        if let Some(ctx) = self.ctx.get() {
+            ctx.request_repaint();
+        }
+        res
+    }
+}
+
+/// Galerias de texto de la vista de letras, reutilizadas entre frames.
+struct LyricsLayoutCache {
+    youtube_id: String,
+    line_count: usize,
+    wrap_w: f32,
+    font_size: f32,
+    active: isize,
+    galleys: Vec<Arc<egui::Galley>>,
+}
+
+/// Modal de texto (crear o renombrar playlist).
+struct NameModal {
+    playlist_id: Option<i64>,
+    name: String,
+    /// Pedir el foco solo en el primer frame tras abrirlo.
+    focus_pending: bool,
+}
+
 struct FreePlayGui {
     rt: tokio::runtime::Handle,
     db: MusicDatabase,
@@ -223,22 +277,24 @@ struct FreePlayGui {
     covers: CoverCache,
     logo: Option<egui::TextureHandle>,
 
-    tx: mpsc::UnboundedSender<GuiEvent>,
+    tx: EventTx,
     rx: mpsc::UnboundedReceiver<GuiEvent>,
+    ui_ctx: Arc<OnceLock<egui::Context>>,
 
     search_mode: SearchMode,
     search_input: String,
     active_view: ViewKind,
     view_before_immersive: ViewKind,
 
-    show_new_playlist_modal: bool,
-    new_playlist_name: String,
-    rename_playlist_modal: Option<(i64, String)>,
+    new_playlist_modal: Option<NameModal>,
+    rename_playlist_modal: Option<NameModal>,
     delete_playlist_modal: Option<Playlist>,
+    delete_song_modal: Option<Track>,
     save_modal_track: Option<Track>,
     save_modal_new_pl: String,
+    save_modal_error: Option<String>,
 
-    playlists: Vec<Playlist>,
+    playlists: Arc<Vec<Playlist>>,
     playlist_first_track: HashMap<i64, Track>,
     custom_song_covers: HashMap<String, String>,
     active_playlist_id: Option<i64>,
@@ -261,11 +317,16 @@ struct FreePlayGui {
     radio_fetching: bool,
     preloaded_target_id: Option<String>,
     consecutive_errors: usize,
+    /// Pistas sin descargar saltadas seguidas en modo sin conexion.
+    offline_skips: usize,
+    /// Pista cuyo stream ya se reintento tras un error de reproduccion.
+    stream_retry_id: Option<String>,
 
     lyrics_token: u64,
     current_lyrics: Option<LyricsDocument>,
     lyrics_loading: bool,
     lyrics_offset_sec: f64,
+    lyrics_layout: Option<LyricsLayoutCache>,
 
     downloading_playlists: HashSet<i64>,
     status_banner: Option<(String, Color32, Instant)>,
@@ -276,6 +337,8 @@ struct FreePlayGui {
     seek_drag: Option<f32>,
     header_tint: Color32,
     ambient: [Color32; 2],
+    /// Hay una transicion de color de fondo en curso (necesita repintado).
+    tint_animating: bool,
     show_eq_detail: bool,
     cover_dialog_open: bool,
     settings_offline_songs: Vec<Track>,
@@ -289,6 +352,8 @@ struct FreePlayGui {
 struct ActiveListen {
     track: Track,
     started_at: f64,
+    /// Segundos escuchados en tramos anteriores (al reanudar la misma pista).
+    base_secs: f64,
 }
 
 fn unix_now() -> f64 {
@@ -303,11 +368,21 @@ impl FreePlayGui {
         let db = MusicDatabase::open_default()?;
         let yt = YouTubeService::default_service();
         let lyrics_service = LyricsService::new();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (raw_tx, rx) = mpsc::unbounded_channel();
+        let ui_ctx = Arc::new(OnceLock::new());
+        let tx = EventTx {
+            tx: raw_tx,
+            ctx: ui_ctx.clone(),
+        };
 
-        let eof_tx = tx.clone();
-        let player = Arc::new(AudioPlayer::new(Arc::new(move || {
-            let _ = eof_tx.send(GuiEvent::TrackFinished);
+        let ev_tx = tx.clone();
+        let player = Arc::new(AudioPlayer::new(Arc::new(move |ev| {
+            let _ = ev_tx.send(match ev {
+                PlayerEvent::TrackFinished => GuiEvent::TrackFinished,
+                PlayerEvent::PlaybackError { track, message } => {
+                    GuiEvent::PlaybackFailed { track: *track, message }
+                }
+            });
         }))?);
 
         let act_player = player.clone();
@@ -334,17 +409,19 @@ impl FreePlayGui {
             logo: None,
             tx,
             rx,
+            ui_ctx,
             search_mode: SearchMode::Youtube,
             search_input: String::new(),
             active_view: ViewKind::Explore,
             view_before_immersive: ViewKind::Explore,
-            show_new_playlist_modal: false,
-            new_playlist_name: String::new(),
+            new_playlist_modal: None,
             rename_playlist_modal: None,
             delete_playlist_modal: None,
+            delete_song_modal: None,
             save_modal_track: None,
             save_modal_new_pl: String::new(),
-            playlists: Vec::new(),
+            save_modal_error: None,
+            playlists: Arc::new(Vec::new()),
             playlist_first_track: HashMap::new(),
             custom_song_covers: HashMap::new(),
             active_playlist_id: None,
@@ -366,10 +443,13 @@ impl FreePlayGui {
             radio_fetching: false,
             preloaded_target_id: None,
             consecutive_errors: 0,
+            offline_skips: 0,
+            stream_retry_id: None,
             lyrics_token: 0,
             current_lyrics: None,
             lyrics_loading: false,
             lyrics_offset_sec: 0.0,
+            lyrics_layout: None,
             downloading_playlists: HashSet::new(),
             status_banner: None,
             last_session_save: Instant::now(),
@@ -378,6 +458,7 @@ impl FreePlayGui {
             seek_drag: None,
             header_tint: darken(ACCENT_PRIMARY, 0.35),
             ambient: [PAL_PLUM, PAL_BASE],
+            tint_animating: false,
             show_eq_detail: false,
             cover_dialog_open: false,
             settings_offline_songs: Vec::new(),
@@ -420,14 +501,27 @@ impl FreePlayGui {
 
     fn refresh_playlists(&mut self) {
         if let Ok(pls) = self.db.list_playlists() {
-            self.playlist_first_track = pls
-                .iter()
-                .filter_map(|pl| {
-                    let first = self.db.get_playlist_songs(pl.id, "").ok()?.into_iter().next()?;
-                    Some((pl.id, first))
-                })
-                .collect();
-            self.playlists = pls;
+            self.playlist_first_track = self.db.playlist_first_tracks().unwrap_or_default();
+            self.playlists = Arc::new(pls);
+        }
+    }
+
+    /// Vuelve a cargar la lista visible si muestra la biblioteca o la playlist
+    /// indicada (tras guardar o borrar canciones).
+    fn refresh_visible_collection(&mut self, changed_playlist: Option<i64>) {
+        match self.active_view {
+            ViewKind::Library | ViewKind::Explore => self.load_library_tracks(""),
+            ViewKind::Playlist => {
+                let same = changed_playlist.is_none() || self.active_playlist_id == changed_playlist;
+                if let (true, Some(id)) = (same, self.active_playlist_id) {
+                    if let Some(pl) = self.db.get_playlist(id).ok().flatten() {
+                        let mut tracks = self.db.get_playlist_songs(pl.id, "").unwrap_or_default();
+                        let _ = self.db.hydrate_local_paths(&mut tracks);
+                        self.displayed_tracks = tracks;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -461,41 +555,10 @@ impl FreePlayGui {
         self.sync_capture_engine();
     }
 
+    /// Guarda la sesion en segundo plano para no bloquear la interfaz.
     fn save_session(&mut self) {
-        let items = self.player.queue_items();
-        let queue_entries: Vec<SessionTrackEntry> = items
-            .iter()
-            .map(|i| SessionTrackEntry::from_track(&i.track, Some(i.source.as_str())))
-            .collect();
-        let ctx_entries: Vec<SessionTrackEntry> = self
-            .player
-            .unshuffled_context()
-            .iter()
-            .map(|t| SessionTrackEntry::from_track(t, None))
-            .collect();
-        let (_, pos, _, _) = self.player.get_smooth_playback_state();
-        let state = SessionState {
-            queue: queue_entries,
-            unshuffled_context: ctx_entries,
-            current_index: self
-                .player
-                .current_index()
-                .map(|i| i as i64)
-                .unwrap_or(-1),
-            position_sec: pos,
-            volume: self.player.volume(),
-            muted: self.player.is_muted(),
-            shuffle: self.player.shuffle_enabled(),
-            loop_mode: self.player.loop_mode().as_str().to_string(),
-            auto_radio: self.auto_radio_enabled,
-            eq_gains: self.player.eq_gains().to_vec(),
-            eq_preset: self.player.eq_preset_name(),
-            origin: String::new(),
-            origin_playlist_id: None,
-            origin_playlist_name: String::new(),
-            last_search_query: String::new(),
-        };
-        self.db.save_session_state(&state);
+        let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
+        self.rt.spawn_blocking(self.db.session_writer(state));
         self.last_session_save = Instant::now();
     }
 
@@ -503,6 +566,7 @@ impl FreePlayGui {
         let Some(data) = self.db.load_session_state() else {
             return;
         };
+        net::set_offline(data.offline_mode);
         self.player.set_volume_and_mute(data.volume, data.muted);
         self.player.set_shuffle_and_loop(
             data.shuffle,
@@ -524,7 +588,7 @@ impl FreePlayGui {
             self.player.set_eq_gains(gains, preset);
         }
         self.auto_radio_enabled = data.auto_radio;
-        let items: Vec<QueueItem> = data
+        let mut items: Vec<QueueItem> = data
             .queue
             .into_iter()
             .filter_map(|e| e.into_track())
@@ -533,6 +597,9 @@ impl FreePlayGui {
                 source: QueueSource::from_str_lossy(&src),
             })
             .collect();
+        for item in items.iter_mut() {
+            item.track.refresh_local_ok();
+        }
         if items.is_empty() {
             return;
         }
@@ -569,8 +636,14 @@ impl FreePlayGui {
         if q.is_empty() {
             return;
         }
+        if net::is_offline() {
+            self.notify("Sin conexión: buscando en tu biblioteca", ACCENT_CYAN);
+            self.load_library(&q);
+            return;
+        }
         self.notify(&format!("Buscando en YouTube: {q}..."), ACCENT_CYAN);
         self.search_token += 1;
+        let token = self.search_token;
         self.search_loading_more = false;
         let yt = self.yt.clone();
         let db = self.db.clone();
@@ -588,6 +661,7 @@ impl FreePlayGui {
                     let _ = db.hydrate_local_paths(&mut tracks);
                     let is_pl = label.starts_with("Playlist YT:");
                     let _ = tx.send(GuiEvent::SearchDone {
+                        token,
                         label,
                         tracks,
                         is_playlist: is_pl,
@@ -595,7 +669,7 @@ impl FreePlayGui {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::SearchError(e.to_string()));
+                    let _ = tx.send(GuiEvent::SearchError { token, err: e.to_string() });
                 }
             }
         });
@@ -603,7 +677,11 @@ impl FreePlayGui {
 
     /// Pide el siguiente bloque de resultados en segundo plano.
     fn load_more_search_results(&mut self) {
-        if !self.search_has_more || self.search_loading_more || self.search_query.is_empty() {
+        if !self.search_has_more
+            || self.search_loading_more
+            || self.search_query.is_empty()
+            || net::is_offline()
+        {
             return;
         }
         self.search_loading_more = true;
@@ -632,8 +710,13 @@ impl FreePlayGui {
         if url.is_empty() || self.import_busy {
             return;
         }
-        if importer::detect_source(&url).is_none() {
-            self.notify("Enlace no reconocido: usa Spotify, YouTube Music o Apple Music", ACCENT_RED);
+        let Some(source) = importer::detect_source(&url) else {
+            self.notify("Enlace no reconocido: usa Spotify, YouTube Music, Apple Music o un código de FreePlay", ACCENT_RED);
+            return;
+        };
+        // Un codigo de FreePlay se lee sin conexion; los enlaces necesitan red.
+        if net::is_offline() && source != ImportSource::FreePlay {
+            self.notify("Desactiva el modo sin conexión para importar enlaces", ACCENT_CYAN);
             return;
         }
         self.import_busy = true;
@@ -738,26 +821,6 @@ impl FreePlayGui {
     }
 
     fn start_playback(&mut self, mut track: Track, start_at_sec: f64) {
-        let resuming = start_at_sec > 0.0
-            && self.listening_now.as_ref().is_some_and(|l| l.track.youtube_id == track.youtube_id);
-        if !resuming {
-            let replay = start_at_sec <= 0.0
-                && self.player.loop_mode() != LoopMode::One
-                && self.listening_now.as_ref().is_some_and(|l| l.track.youtube_id == track.youtube_id);
-            if replay {
-                self.listening_now = None;
-                self.apply_feedback(&track.youtube_id, ListenEvent::LikeOrReplay);
-            } else {
-                self.close_listening(false);
-            }
-        }
-        self.play_token += 1;
-        let token = self.play_token;
-        self.preloaded_target_id = None;
-        self.player.prepare_track_switch(&track, start_at_sec);
-        self.load_lyrics_for_track(&track, false);
-        self.covers.ensure_youtube(&track.youtube_id);
-
         if track.ruta_local.is_none() {
             if let Ok(Some(db_track)) = self.db.get_song_by_youtube_id(&track.youtube_id) {
                 if db_track.tiene_archivo_local() {
@@ -772,8 +835,43 @@ impl FreePlayGui {
                 }
             }
         }
+        track.refresh_local_ok();
+        if net::is_offline() && !track.local_ok {
+            self.skip_unavailable_offline(&track);
+            return;
+        }
+        self.offline_skips = 0;
 
-        if self.player.play_local_if_available(&track, start_at_sec) {
+        let resuming = start_at_sec > 0.0
+            && self.listening_now.as_ref().is_some_and(|l| l.track.youtube_id == track.youtube_id);
+        if resuming {
+            let played = self.player.played_seconds();
+            if let Some(l) = self.listening_now.as_mut() {
+                l.base_secs += played;
+            }
+        } else {
+            let replay = start_at_sec <= 0.0
+                && self.player.loop_mode() != LoopMode::One
+                && self.listening_now.as_ref().is_some_and(|l| l.track.youtube_id == track.youtube_id);
+            if replay {
+                self.listening_now = None;
+                self.apply_feedback(&track.youtube_id, ListenEvent::LikeOrReplay);
+            } else {
+                self.close_listening();
+            }
+        }
+        if self.stream_retry_id.as_deref() != Some(track.youtube_id.as_str()) {
+            self.stream_retry_id = None;
+        }
+        self.play_token += 1;
+        let token = self.play_token;
+        self.preloaded_target_id = None;
+        let seq = self.player.prepare_track_switch(&track, start_at_sec);
+        self.load_lyrics_for_track(&track, false);
+        self.covers.ensure_youtube(&track.youtube_id);
+
+
+        if self.player.play_local_if_available(&track, start_at_sec, seq) {
             self.consecutive_errors = 0;
             self.open_listening(&track);
             self.maybe_replenish_radio();
@@ -781,15 +879,64 @@ impl FreePlayGui {
             return;
         }
 
+        self.resolve_and_play(track, start_at_sec, token, seq, false);
+        self.save_session();
+    }
+
+    /// En modo sin conexion salta a la siguiente cancion descargada de la cola;
+    /// si no hay ninguna, detiene la reproduccion.
+    fn skip_unavailable_offline(&mut self, track: &Track) {
+        self.offline_skips += 1;
+        if self.offline_skips <= self.player.queue_len() {
+            if let Some(next) = self.player.step_next(true) {
+                self.notify(&format!("Sin conexión: «{}» no está descargada", track.titulo), ACCENT_CYAN);
+                self.start_playback(next, 0.0);
+                return;
+            }
+        }
+        self.offline_skips = 0;
+        self.close_listening();
+        self.play_token += 1;
+        self.player.stop_with_resume(0.0);
+        self.notify("Sin conexión: no hay canciones descargadas en la cola", ACCENT_CYAN);
+    }
+
+    /// Activa o desactiva el modo sin conexion: con el activado la app no usa
+    /// la red (busquedas, streaming, radio, letras, portadas ni descargas).
+    fn set_offline_mode(&mut self, on: bool) {
+        if on == net::is_offline() {
+            return;
+        }
+        net::set_offline(on);
+        self.preloaded_target_id = None;
+        if on {
+            // Lo que suena por streaming seguiria descargando: se pasa a una
+            // cancion descargada.
+            let streaming = self.player.current_track().filter(|t| {
+                !t.local_ok && !self.player.has_pending_resume()
+            });
+            if let Some(track) = streaming {
+                self.start_playback(track, 0.0);
+            }
+            self.notify("Modo sin conexión: solo canciones descargadas, sin uso de red", ACCENT_GREEN);
+        } else {
+            self.covers.retry_failed_youtube();
+            self.notify("Conexión reactivada", ACCENT_CYAN);
+        }
+        self.save_session();
+    }
+
+    /// Resuelve el stream de la pista en segundo plano y lo reproduce al llegar.
+    fn resolve_and_play(&mut self, track: Track, start_at_sec: f64, token: u64, seq: u64, force_refresh: bool) {
         let yt = self.yt.clone();
         let tx = self.tx.clone();
-        let tr = track.clone();
         self.rt.spawn(async move {
-            match yt.resolve_audio_stream(&tr, false).await {
+            match yt.resolve_audio_stream(&track, force_refresh).await {
                 Ok(resolved) => {
                     let _ = tx.send(GuiEvent::StreamResolved {
                         token,
-                        track: tr,
+                        seq,
+                        track,
                         resolved,
                         start_at_sec,
                     });
@@ -797,13 +944,48 @@ impl FreePlayGui {
                 Err(e) => {
                     let _ = tx.send(GuiEvent::StreamError {
                         token,
-                        track_title: tr.titulo,
+                        track_title: track.titulo,
                         err: e.to_string(),
                     });
                 }
             }
         });
-        self.save_session();
+    }
+
+    /// mpv no pudo reproducir la pista actual: se reintenta una vez con un
+    /// stream recien resuelto (la URL pudo caducar o el archivo local estar
+    /// danado); si vuelve a fallar se avisa y se pasa a la siguiente.
+    fn handle_playback_failure(&mut self, track: Track, message: String) {
+        let is_current = self
+            .player
+            .current_track()
+            .is_some_and(|c| c.youtube_id == track.youtube_id);
+        if !is_current {
+            return;
+        }
+        if self.stream_retry_id.as_deref() != Some(track.youtube_id.as_str()) && !net::is_offline() {
+            self.stream_retry_id = Some(track.youtube_id.clone());
+            self.notify(&format!("Reintentando '{}'…", track.titulo), ACCENT_CYAN);
+            let (_, pos, _, _) = self.player.get_smooth_playback_state();
+            let played = self.player.played_seconds();
+            if let Some(l) = self.listening_now.as_mut() {
+                l.base_secs += played;
+            }
+            self.play_token += 1;
+            let token = self.play_token;
+            let seq = self.player.prepare_track_switch(&track, pos);
+            let mut streamed = track;
+            // Si fallo el archivo local, se intenta por streaming.
+            streamed.ruta_local = None;
+            streamed.local_ok = false;
+            self.resolve_and_play(streamed, pos, token, seq, true);
+            return;
+        }
+        self.consecutive_errors += 1;
+        self.notify(&format!("No se pudo reproducir '{}': {message}", track.titulo), ACCENT_RED);
+        if self.consecutive_errors < 3 {
+            self.next_track();
+        }
     }
 
     fn maybe_replenish_radio(&mut self) {
@@ -847,26 +1029,26 @@ impl FreePlayGui {
             self.listening_now = Some(ActiveListen {
                 track: track.clone(),
                 started_at: unix_now(),
+                base_secs: 0.0,
             });
         }
     }
 
     /// Cierra la escucha en curso: la guarda en el historial y, si la cancion
-    /// vino de la radio, ajusta los pesos segun cuanto se escucho.
-    fn close_listening(&mut self, finished: bool) {
+    /// vino de la radio, ajusta los pesos segun cuanto se escucho. Cuenta el
+    /// tiempo realmente reproducido, no la posicion de la barra: adelantar
+    /// hasta el final no registra una escucha completa.
+    fn close_listening(&mut self) {
         let Some(listen) = self.listening_now.take() else {
             return;
         };
-        let (_, pos, dur, _) = self.player.get_smooth_playback_state();
+        let (_, _, dur, _) = self.player.get_smooth_playback_state();
         let dur = if dur > 0.0 { dur } else { listen.track.duracion as f64 };
-        let seconds = if finished { dur.max(pos) } else { pos };
-        let fraction = if finished {
-            1.0
-        } else if dur > 0.0 {
-            (pos / dur).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let mut seconds = listen.base_secs + self.player.played_seconds();
+        if dur > 0.0 {
+            seconds = seconds.min(dur);
+        }
+        let fraction = if dur > 0.0 { (seconds / dur).clamp(0.0, 1.0) } else { 0.0 };
         let artist = artist_key(&listen.track);
         let _ = self
             .db
@@ -884,7 +1066,7 @@ impl FreePlayGui {
     }
 
     fn trigger_radio(&mut self, seed: Track, session_token: u64, auto_play: bool) {
-        if !self.auto_radio_enabled || self.radio_fetching {
+        if !self.auto_radio_enabled || self.radio_fetching || net::is_offline() {
             return;
         }
         self.radio_fetching = true;
@@ -941,6 +1123,10 @@ impl FreePlayGui {
         }
 
         self.current_lyrics = None;
+        if net::is_offline() {
+            self.lyrics_loading = false;
+            return;
+        }
         self.lyrics_loading = true;
         let ls = self.lyrics_service.clone();
         let db = self.db.clone();
@@ -1038,6 +1224,10 @@ impl FreePlayGui {
         if self.downloading_playlists.contains(&pl_id) {
             return;
         }
+        if net::is_offline() {
+            self.notify("Desactiva el modo sin conexión para descargar", ACCENT_CYAN);
+            return;
+        }
         let tracks = self.db.get_playlist_songs(pl_id, "").unwrap_or_default();
         if tracks.is_empty() {
             return;
@@ -1052,6 +1242,9 @@ impl FreePlayGui {
             let http = build_http_client();
             let mut ok_count = 0usize;
             for (idx, tr) in tracks.iter().enumerate() {
+                if net::is_offline() {
+                    break;
+                }
                 // La portada se guarda en cache para que este disponible sin conexion.
                 let _ = fetch_youtube_cover(&http, &tr.youtube_id).await;
                 if let Ok(path) = yt.download_track_offline(tr).await {
@@ -1076,8 +1269,14 @@ impl FreePlayGui {
     fn process_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                GuiEvent::PlaybackFailed { track, message } => {
+                    self.handle_playback_failure(track, message);
+                    if self.active_view == ViewKind::Queue {
+                        self.load_queue();
+                    }
+                }
                 GuiEvent::TrackFinished => {
-                    self.close_listening(true);
+                    self.close_listening();
                     if let Some(nxt) = self.player.step_next(false) {
                         self.start_playback(nxt, 0.0);
                         self.maybe_replenish_radio();
@@ -1089,11 +1288,16 @@ impl FreePlayGui {
                     }
                 }
                 GuiEvent::SearchDone {
+                    token,
                     label,
                     tracks,
                     is_playlist,
                     query,
                 } => {
+                    // Una busqueda anterior que llega tarde no pisa la actual.
+                    if token != self.search_token {
+                        continue;
+                    }
                     let count = tracks.len();
                     self.search_has_more = query.is_some() && count >= SEARCH_BLOCK;
                     self.search_query = query.unwrap_or_default();
@@ -1106,8 +1310,10 @@ impl FreePlayGui {
                     self.sync_capture_engine();
                     self.notify(&format!("{count} resultados encontrados"), ACCENT_GREEN);
                 }
-                GuiEvent::SearchError(e) => {
-                    self.notify(&format!("Error de busqueda: {e}"), ACCENT_RED);
+                GuiEvent::SearchError { token, err } => {
+                    if token == self.search_token {
+                        self.notify(&format!("Error de busqueda: {err}"), ACCENT_RED);
+                    }
                 }
                 GuiEvent::SearchMore { token, tracks } => {
                     if token == self.search_token {
@@ -1163,14 +1369,17 @@ impl FreePlayGui {
                 }
                 GuiEvent::StreamResolved {
                     token,
+                    seq,
                     mut track,
                     resolved,
                     start_at_sec,
                 } => {
-                    if token == self.play_token {
+                    if token == self.play_token
+                        && self
+                            .player
+                            .start_resolved_stream(&mut track, &resolved, start_at_sec, seq)
+                    {
                         self.consecutive_errors = 0;
-                        self.player
-                            .start_resolved_stream(&mut track, &resolved, start_at_sec);
                         self.open_listening(&track);
                         self.maybe_replenish_radio();
                     }
@@ -1261,14 +1470,11 @@ impl FreePlayGui {
             }
         }
 
-        let snap = self.audio_engine.get_snapshot();
-        self.viz_state.physics.step(&snap);
-
         let status = self.player.get_status();
         if status.is_playing && self.last_session_save.elapsed() >= Duration::from_secs(15) {
             self.save_session();
         }
-        if status.is_playing && status.progress_ratio >= 0.80 {
+        if status.is_playing && status.progress_ratio >= 0.80 && !net::is_offline() {
             if let Some(nxt) = self.player.peek_next_track(false) {
                 if self.preloaded_target_id.as_deref() != Some(&nxt.youtube_id) {
                     self.preloaded_target_id = Some(nxt.youtube_id.clone());
@@ -1296,8 +1502,8 @@ impl FreePlayGui {
     }
 
     fn cover_for(&mut self, track: &Track) -> Option<CoverArt> {
-        let custom = self.custom_song_covers.get(&track.youtube_id).cloned();
-        self.covers.for_track(track, custom.as_deref())
+        let custom = self.custom_song_covers.get(&track.youtube_id).map(String::as_str);
+        self.covers.for_track(track, custom)
     }
 
     fn playlist_art(&mut self, playlist_id: i64) -> Option<CoverArt> {
@@ -1305,14 +1511,13 @@ impl FreePlayGui {
             .playlists
             .iter()
             .find(|p| p.id == playlist_id)
-            .and_then(|p| p.cover_path.clone());
-        if let Some(path) = custom {
-            if let Some(art) = self.covers.from_path(&path) {
-                return Some(art);
-            }
+            .and_then(|p| p.cover_path.as_deref());
+        if let Some(art) = custom.and_then(|path| self.covers.from_path(path)) {
+            return Some(art);
         }
-        let first = self.playlist_first_track.get(&playlist_id).cloned()?;
-        self.cover_for(&first)
+        let first = self.playlist_first_track.get(&playlist_id)?;
+        let custom = self.custom_song_covers.get(&first.youtube_id).map(String::as_str);
+        self.covers.for_track(first, custom)
     }
 
     fn has_custom_cover(&self, target: &CoverTarget) -> bool {
@@ -1391,6 +1596,25 @@ impl FreePlayGui {
         if let Some(old) = old {
             self.covers.invalidate(&old);
             remove_custom_cover_file(&old);
+        }
+    }
+
+    fn delete_song_from_library(&mut self, track: &Track) {
+        let Some(song_id) = track.id else {
+            return;
+        };
+        match self.db.delete_song(song_id) {
+            Ok(cover) => {
+                if let Some(path) = cover.or_else(|| self.custom_song_covers.get(&track.youtube_id).cloned()) {
+                    self.covers.invalidate(&path);
+                    remove_custom_cover_file(&path);
+                }
+                self.reload_custom_covers();
+                self.refresh_playlists();
+                self.refresh_visible_collection(None);
+                self.notify(&format!("'{}' eliminada de la biblioteca", track.titulo), ACCENT_CYAN);
+            }
+            Err(e) => self.notify(&format!("No se pudo eliminar: {e}"), ACCENT_RED),
         }
     }
 
@@ -1490,7 +1714,23 @@ impl FreePlayGui {
                     .current_track()
                     .is_some_and(|c| c.youtube_id == tr.youtube_id);
                 if is_current {
-                    self.next_track();
+                    // Se quita de la cola para que no vuelva a sonar con "repetir cola".
+                    self.close_listening();
+                    let removed = self
+                        .player
+                        .current_index()
+                        .map(|idx| self.player.remove_from_queue(idx));
+                    match removed {
+                        Some((_, Some(next))) => {
+                            self.start_playback(next, 0.0);
+                            self.maybe_replenish_radio();
+                        }
+                        Some((_, None)) => self.continue_with_radio(),
+                        None => self.next_track(),
+                    }
+                    if self.active_view == ViewKind::Queue {
+                        self.load_queue();
+                    }
                 } else {
                     let after = self.player.current_index().map(|i| i + 1).unwrap_or(0);
                     if let Some(idx) = self
@@ -1513,6 +1753,10 @@ impl FreePlayGui {
             RowAction::Save(tr) => {
                 self.save_modal_track = Some(tr);
                 self.save_modal_new_pl.clear();
+                self.save_modal_error = None;
+            }
+            RowAction::DeleteFromLibrary(tr) => {
+                self.delete_song_modal = Some(tr);
             }
             RowAction::ChangeCover(tr) => self.pick_cover(CoverTarget::Song(tr)),
             RowAction::ResetCover(tr) => self.reset_cover(CoverTarget::Song(tr)),
@@ -1540,26 +1784,34 @@ impl FreePlayGui {
         resp.context_menu(|ui| {
             if ui.button("Reproducir").clicked() {
                 actions.push(PlaylistAction::Play(pl.id));
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui.button("Cambiar portada…").clicked() {
                 actions.push(PlaylistAction::ChangeCover(pl.id));
-                ui.close_menu();
+                ui.close();
             }
             if has_custom && ui.button("Restaurar portada").clicked() {
                 actions.push(PlaylistAction::ResetCover(pl.id));
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             let pin_label = if pl.pinned { "Desfijar" } else { "Fijar" };
             if ui.button(pin_label).clicked() {
                 actions.push(PlaylistAction::TogglePin(pl.id, !pl.pinned));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("Editar nombre…").clicked() {
                 actions.push(PlaylistAction::Rename(pl.id, pl.nombre.clone()));
-                ui.close_menu();
+                ui.close();
+            }
+            if ui
+                .button("Compartir (copiar código)")
+                .on_hover_text("Copia un código con las canciones para pegarlo en «Importar playlist»")
+                .clicked()
+            {
+                actions.push(PlaylistAction::Share(pl.id));
+                ui.close();
             }
             ui.separator();
             if ui
@@ -1567,9 +1819,29 @@ impl FreePlayGui {
                 .clicked()
             {
                 actions.push(PlaylistAction::Delete(pl.clone()));
-                ui.close_menu();
+                ui.close();
             }
         });
+    }
+
+    /// Copia al portapapeles el codigo para compartir la playlist.
+    fn share_playlist(&mut self, playlist_id: i64) {
+        let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() else {
+            return;
+        };
+        let tracks = self.db.get_playlist_songs(playlist_id, "").unwrap_or_default();
+        match share::encode(&pl.nombre, &tracks) {
+            Ok(code) => {
+                if let Some(ctx) = self.ui_ctx.get() {
+                    ctx.copy_text(code);
+                }
+                self.notify(
+                    &format!("Código de «{}» copiado: pégalo en «Importar playlist»", pl.nombre),
+                    ACCENT_GREEN,
+                );
+            }
+            Err(e) => self.notify(&format!("No se pudo compartir: {e}"), ACCENT_RED),
+        }
     }
 
     fn apply_playlist_actions(&mut self, actions: Vec<PlaylistAction>) {
@@ -1594,8 +1866,13 @@ impl FreePlayGui {
                     }
                 }
                 PlaylistAction::Rename(id, name) => {
-                    self.rename_playlist_modal = Some((id, name));
+                    self.rename_playlist_modal = Some(NameModal {
+                        playlist_id: Some(id),
+                        name,
+                        focus_pending: true,
+                    });
                 }
+                PlaylistAction::Share(id) => self.share_playlist(id),
                 PlaylistAction::Delete(pl) => {
                     self.delete_playlist_modal = Some(pl);
                 }
@@ -1656,7 +1933,7 @@ impl FreePlayGui {
                         if nav_item(ui, "Biblioteca", self.active_view == ViewKind::Library) {
                             self.load_library("");
                         }
-                        let q_lbl = format!("Cola  ·  {}", self.player.queue().len());
+                        let q_lbl = format!("Cola  ·  {}", self.player.queue_len());
                         if nav_item(ui, &q_lbl, self.active_view == ViewKind::Queue) {
                             self.load_queue();
                         }
@@ -1676,8 +1953,11 @@ impl FreePlayGui {
                                     .fill(Color32::TRANSPARENT)
                                     .corner_radius(CornerRadius::same(12));
                                 if ui.add(add).on_hover_text("Crear playlist").clicked() {
-                                    self.new_playlist_name.clear();
-                                    self.show_new_playlist_modal = true;
+                                    self.new_playlist_modal = Some(NameModal {
+                                        playlist_id: None,
+                                        name: String::new(),
+                                        focus_pending: true,
+                                    });
                                 }
                                 let import_lbl = if self.import_busy { "Importando..." } else { "Importar" };
                                 let import = egui::Button::new(RichText::new(import_lbl).size(12.0).color(TEXT_SECONDARY))
@@ -1708,9 +1988,10 @@ impl FreePlayGui {
                                             .size(12.0),
                                     );
                                 }
-                                for pl in self.playlists.clone() {
-                                    if self.sidebar_playlist_row(ui, &pl, &mut pl_actions) {
-                                        open_pl = Some(pl);
+                                let playlists = self.playlists.clone();
+                                for pl in playlists.iter() {
+                                    if self.sidebar_playlist_row(ui, pl, &mut pl_actions) {
+                                        open_pl = Some(pl.clone());
                                     }
                                 }
                             });
@@ -1789,13 +2070,24 @@ impl FreePlayGui {
                     darken(PAL_BASE, 0.7),
                 );
                 let full = ui.max_rect();
-                let left_w = (full.width() * 0.27).clamp(190.0, 330.0);
-                let right_w = (full.width() * 0.32).clamp(240.0, 440.0);
+                // En ventanas estrechas (mosaico, HiDPI) las columnas se reparten
+                // el ancho disponible sin invertirse ni solaparse.
+                let avail = full.width().max(0.0);
+                let mut left_w = (avail * 0.27).clamp(190.0, 330.0);
+                let mut right_w = (avail * 0.32).clamp(240.0, 440.0);
+                let min_center = 220.0;
+                let overflow = left_w + right_w + 32.0 + min_center - avail;
+                if overflow > 0.0 {
+                    let scale = ((left_w + right_w - overflow) / (left_w + right_w)).max(0.0);
+                    left_w *= scale;
+                    right_w *= scale;
+                }
                 let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
                 let right = Rect::from_min_max(pos2(full.right() - right_w, full.top()), full.max);
+                let center_l = left.right() + 16.0;
                 let center = Rect::from_min_max(
-                    pos2(left.right() + 16.0, full.top()),
-                    pos2(right.left() - 16.0, full.bottom()),
+                    pos2(center_l, full.top()),
+                    pos2((right.left() - 16.0).max(center_l), full.bottom()),
                 );
                 ui.scope_builder(
                     UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)),
@@ -1845,7 +2137,7 @@ impl FreePlayGui {
             if title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 open = true;
             }
-            let tag = if tr.tiene_archivo_local() {
+            let tag = if tr.local_ok {
                 "Offline"
             } else if self.auto_radio_enabled {
                 "Radio"
@@ -2075,6 +2367,7 @@ impl FreePlayGui {
 
                 let target = self.view_tint();
                 self.header_tint = lerp_color(self.header_tint, target, 0.10);
+                self.tint_animating = color_distance(self.header_tint, target) > 3;
                 let panel = ui.max_rect().expand2(vec2(26.0, 18.0));
                 let grad_h = 380.0_f32.min(panel.height());
                 let tint_r = if self.active_view == ViewKind::Explore {
@@ -2154,9 +2447,10 @@ impl FreePlayGui {
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        let mut toggle_offline = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let input_w = (ui.available_width() - 270.0).clamp(180.0, 560.0);
+            let input_w = (ui.available_width() - 420.0).clamp(180.0, 560.0);
             let mut enter = false;
             egui::Frame::new()
                 .fill(Color32::from_white_alpha(16))
@@ -2204,7 +2498,38 @@ impl FreePlayGui {
             if ui.add(search).clicked() || enter {
                 self.run_search();
             }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let offline = net::is_offline();
+                let (label, fill, text_col, hint) = if offline {
+                    (
+                        "●  Sin conexión",
+                        ACCENT_GREEN,
+                        Color32::BLACK,
+                        "Modo sin conexión activo: no se usa la red. Solo suenan canciones descargadas. \
+                         Clic para volver a conectarte.",
+                    )
+                } else {
+                    (
+                        "○  Modo sin conexión",
+                        Color32::from_white_alpha(12),
+                        TEXT_SECONDARY,
+                        "No consumir nada de red (ideal para juegos en línea): solo canciones descargadas, \
+                         sin búsquedas, radio, letras ni portadas nuevas.",
+                    )
+                };
+                let btn = egui::Button::new(RichText::new(label).size(12.5).color(text_col).strong())
+                    .fill(fill)
+                    .corner_radius(CornerRadius::same(18))
+                    .min_size(vec2(140.0, 34.0));
+                if ui.add(btn).on_hover_text(hint).clicked() {
+                    toggle_offline = Some(!offline);
+                }
+            });
         });
+        if let Some(on) = toggle_offline {
+            self.set_offline_mode(on);
+        }
     }
 
     fn render_explore(&mut self, ui: &mut egui::Ui) {
@@ -2228,7 +2553,8 @@ impl FreePlayGui {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        for pl in self.playlists.clone() {
+                        let playlists = self.playlists.clone();
+                        for pl in playlists.iter() {
                             let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::click());
                             if !ui.is_rect_visible(rect) {
                                 continue;
@@ -2265,7 +2591,7 @@ impl FreePlayGui {
                                 );
                                 play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE).clicked();
                             }
-                            self.show_playlist_context_menu(&resp, &pl, &mut pl_actions);
+                            self.show_playlist_context_menu(&resp, pl, &mut pl_actions);
                             if play_hit {
                                 play = Some(pl.id);
                             } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -2418,6 +2744,12 @@ impl FreePlayGui {
                         if outline_button(ui, "Editar").on_hover_text("Cambiar nombre, portada y orden").clicked() {
                             start_edit = true;
                         }
+                        if outline_button(ui, "Compartir")
+                            .on_hover_text("Copia un código con las canciones para pegarlo en «Importar playlist»")
+                            .clicked()
+                        {
+                            pl_actions.push(PlaylistAction::Share(pl.id));
+                        }
                     }
                 });
             });
@@ -2546,7 +2878,7 @@ impl FreePlayGui {
             .map(|t| t.youtube_id.clone())
             .unwrap_or_default();
         let playing = self.cached_status.is_playing;
-        let queue_items = (self.active_view == ViewKind::Queue).then(|| self.player.queue_items());
+        let queue_sources = (self.active_view == ViewKind::Queue).then(|| self.player.queue_sources());
         let in_playlist = (self.active_view == ViewKind::Playlist)
             .then_some(self.active_playlist_id)
             .flatten();
@@ -2573,7 +2905,7 @@ impl FreePlayGui {
                     near_end = range.end + 5 >= tracks.len();
                     for i in range {
                         let tr = &tracks[i];
-                        let source = queue_items.as_ref().and_then(|q| q.get(i).map(|qi| qi.source));
+                        let source = queue_sources.as_ref().and_then(|q| q.get(i).copied());
                         self.track_row(ui, i, tr, tr.youtube_id == cur_vid, playing, now_t, source, in_playlist, &mut actions);
                     }
                 });
@@ -2809,6 +3141,9 @@ impl FreePlayGui {
         let idx_c = pos2(row.left() + 22.0, row.center().y);
         if is_cur {
             paint_playing_bars(&painter, Rect::from_center_size(idx_c, vec2(14.0, 14.0)), now_t, playing, ACCENT_PRIMARY);
+            if playing {
+                ui.ctx().request_repaint_after(REPAINT_ROW_ANIMATION);
+            }
         } else if hovered {
             crate::gui::widgets::paint_icon(&painter, Rect::from_center_size(idx_c, Vec2::splat(18.0)), Icon::Play, TEXT_PRIMARY);
         } else {
@@ -2835,7 +3170,7 @@ impl FreePlayGui {
             let (badge_txt, badge_fg) = match source {
                 Some(QueueSource::User) => ("Cola", ACCENT_CYAN),
                 Some(QueueSource::Radio) => ("Radio", PAL_ORCHID),
-                _ if tr.tiene_archivo_local() => ("Offline", ACCENT_GREEN),
+                _ if tr.local_ok => ("Offline", ACCENT_GREEN),
                 _ => ("Stream", TEXT_MUTED),
             };
             let badge = pill(&painter, pos2(right_edge, row.center().y), badge_txt, badge_fg, badge_fg.gamma_multiply(0.14));
@@ -2869,37 +3204,48 @@ impl FreePlayGui {
         }
         let has_custom = self.custom_song_covers.contains_key(&tr.youtube_id);
         let is_radio_pick = self.rec_scores.contains_key(&tr.youtube_id);
+        let in_library = matches!(self.active_view, ViewKind::Library | ViewKind::Explore) && tr.id.is_some();
         resp.context_menu(|ui| {
             if ui.button("Reproducir").clicked() {
                 actions.push(RowAction::Play(i));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("Agregar a la cola").clicked() {
                 actions.push(RowAction::Enqueue(tr.clone()));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("Guardar en playlist…").clicked() {
                 actions.push(RowAction::Save(tr.clone()));
-                ui.close_menu();
+                ui.close();
             }
             if is_radio_pick && ui.button("No me gusta").clicked() {
                 actions.push(RowAction::Dislike(tr.clone()));
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui.button("Cambiar portada…").clicked() {
                 actions.push(RowAction::ChangeCover(tr.clone()));
-                ui.close_menu();
+                ui.close();
             }
             if has_custom && ui.button("Restaurar portada").clicked() {
                 actions.push(RowAction::ResetCover(tr.clone()));
-                ui.close_menu();
+                ui.close();
             }
             if let (Some(_), Some(song_id)) = (in_playlist, tr.id) {
                 ui.separator();
                 if ui.button("Quitar de esta playlist").clicked() {
                     actions.push(RowAction::RemoveFromPlaylist(song_id));
-                    ui.close_menu();
+                    ui.close();
+                }
+            }
+            if in_library {
+                ui.separator();
+                if ui
+                    .button(RichText::new("Eliminar de la biblioteca…").color(ACCENT_RED))
+                    .clicked()
+                {
+                    actions.push(RowAction::DeleteFromLibrary(tr.clone()));
+                    ui.close();
                 }
             }
         });
@@ -2925,6 +3271,7 @@ impl FreePlayGui {
         };
         self.ambient[0] = lerp_color(self.ambient[0], tp, 0.06);
         self.ambient[1] = lerp_color(self.ambient[1], ts, 0.06);
+        self.tint_animating = color_distance(self.ambient[0], tp) > 3 || color_distance(self.ambient[1], ts) > 3;
         let [a0, a1] = self.ambient;
 
         // Fondo ambiental
@@ -2968,6 +3315,19 @@ impl FreePlayGui {
                     if soft_button(ui, "-0.5 s", false, Color32::WHITE).clicked() {
                         self.lyrics_offset_sec -= 0.5;
                     }
+                    let source = self
+                        .current_lyrics
+                        .as_ref()
+                        .filter(|d| !d.lines.is_empty())
+                        .map(|d| d.source.clone());
+                    if let Some(source) = source {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Fuente: {source}"))
+                                .color(Color32::from_white_alpha(110))
+                                .size(12.0),
+                        );
+                    }
                 });
             },
         );
@@ -2975,7 +3335,9 @@ impl FreePlayGui {
             self.close_now_playing();
             return;
         }
-        if resync {
+        if resync && net::is_offline() {
+            self.notify("Sin conexión: no se pueden buscar letras", ACCENT_CYAN);
+        } else if resync {
             if let Some(tr) = self.player.current_track() {
                 let _ = self.db.clear_song_lyrics(&tr.youtube_id);
                 self.load_lyrics_for_track(&tr, true);
@@ -2988,11 +3350,20 @@ impl FreePlayGui {
             pos2(full.right() - 36.0, full.bottom() - 20.0),
         );
         let gap = 40.0;
-        let left_w = ((body.width() - gap) * 0.5).max(300.0);
-        let left = Rect::from_min_size(body.min, vec2(left_w, body.height()));
-        let right = Rect::from_min_max(pos2(left.right() + gap, body.top()), body.max);
+        let body = if body.is_positive() { body } else { Rect::from_min_size(body.min, Vec2::ZERO) };
+        // Si no caben dos columnas, la letra va debajo de la portada.
+        let (left, right) = if body.width() >= 300.0 * 2.0 + gap {
+            let left_w = (body.width() - gap) * 0.5;
+            let left = Rect::from_min_size(body.min, vec2(left_w, body.height()));
+            (left, Rect::from_min_max(pos2(left.right() + gap, body.top()), body.max))
+        } else {
+            let left_h = (body.height() * 0.55).max(0.0);
+            let left = Rect::from_min_size(body.min, vec2(body.width(), left_h));
+            let right_top = (left.bottom() + 12.0).min(body.bottom());
+            (left, Rect::from_min_max(pos2(body.left(), right_top), body.max))
+        };
 
-        let side = 280.0_f32.min(left.width() - 20.0).min(left.height() - 190.0).max(120.0);
+        let side = 280.0_f32.min(left.width() - 20.0).min(left.height() - 190.0).max(80.0);
         let block_h = side + 180.0;
         let y0 = (left.center().y - block_h / 2.0).max(left.top());
         let cover_rect = Rect::from_center_size(pos2(left.center().x, y0 + side / 2.0), Vec2::splat(side));
@@ -3009,7 +3380,7 @@ impl FreePlayGui {
         let seed = cur.as_ref().map(|t| t.titulo.clone()).unwrap_or_else(|| "FreePlay".into());
         paint_cover(ui, cover_rect, art.as_ref(), 14, &seed);
 
-        let ctrl_w = side.max(320.0).min(left.width());
+        let ctrl_w = side.max(320.0).min(left.width()).max(1.0);
         let ctrl = Rect::from_min_size(
             pos2(left.center().x - ctrl_w / 2.0, cover_rect.bottom() + 22.0),
             vec2(ctrl_w, 170.0),
@@ -3037,6 +3408,9 @@ impl FreePlayGui {
         );
 
         let lyrics_time = smooth_pos + self.lyrics_offset_sec;
+        if !right.is_positive() {
+            return;
+        }
         if let Some(seek_to) = self.paint_immersive_lyrics(ui, right, smooth_track, lyrics_time) {
             self.player.seek_to_seconds((seek_to - self.lyrics_offset_sec).max(0.0));
         }
@@ -3045,7 +3419,7 @@ impl FreePlayGui {
     /// Letras sincronizadas estilo Apple Music. Devuelve un instante al que
     /// saltar si el usuario hizo clic en una linea.
     fn paint_immersive_lyrics(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         track: Option<&Track>,
@@ -3104,39 +3478,74 @@ impl FreePlayGui {
 
         let active = find_active_line_index(doc, t);
         let gap = font_size * 0.6;
-        let mut galleys = Vec::with_capacity(doc.lines.len());
-        let mut ys = Vec::with_capacity(doc.lines.len());
-        let mut y = 0.0;
-        for (i, line) in doc.lines.iter().enumerate() {
-            let is_active = i as isize == active;
-            let dist = (i as isize - active).unsigned_abs();
-            let base_alpha = if is_active {
-                255
-            } else {
-                match dist {
-                    1 => 110,
-                    2 => 80,
-                    _ => 58,
-                }
-            };
-            let font = FontId::proportional(font_size);
-            let text = if line.text.trim().is_empty() { "• • •" } else { line.text.as_str() };
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = wrap_w;
-            if is_active && !line.words.is_empty() {
+        let font = FontId::proportional(font_size);
+
+        // Las lineas solo se vuelven a maquetar cuando cambia la cancion, el
+        // ancho, el tamano de letra o el verso activo.
+        let cache_valid = self.lyrics_layout.as_ref().is_some_and(|c| {
+            c.youtube_id == doc.youtube_id
+                && c.line_count == doc.lines.len()
+                && c.wrap_w == wrap_w
+                && c.font_size == font_size
+                && c.active == active
+        });
+        if !cache_valid {
+            let galleys = doc
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let dist = (i as isize - active).unsigned_abs();
+                    let alpha = match dist {
+                        0 => 255,
+                        1 => 110,
+                        2 => 80,
+                        _ => 58,
+                    };
+                    let text = if line.text.trim().is_empty() { "• • •" } else { line.text.as_str() };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = wrap_w;
+                    job.append(text, 0.0, egui::TextFormat::simple(font.clone(), Color32::from_white_alpha(alpha)));
+                    ui.fonts_mut(|f| f.layout_job(job))
+                })
+                .collect();
+            self.lyrics_layout = Some(LyricsLayoutCache {
+                youtube_id: doc.youtube_id.clone(),
+                line_count: doc.lines.len(),
+                wrap_w,
+                font_size,
+                active,
+                galleys,
+            });
+        }
+        let mut galleys = self
+            .lyrics_layout
+            .as_ref()
+            .map(|c| c.galleys.clone())
+            .unwrap_or_default();
+
+        // El verso activo con palabras se colorea segun el avance: se rehace
+        // en cada frame, pero es una sola linea.
+        if active >= 0 {
+            let line = &doc.lines[active as usize];
+            if !line.words.is_empty() {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = wrap_w;
                 for (wi, w) in line.words.iter().enumerate() {
                     let sung = t >= w.start_sec;
                     let col = if sung { Color32::WHITE } else { Color32::from_white_alpha(140) };
                     let txt = if wi + 1 < line.words.len() { format!("{} ", w.text.trim()) } else { w.text.trim().to_string() };
                     job.append(&txt, 0.0, egui::TextFormat::simple(font.clone(), col));
                 }
-            } else {
-                job.append(text, 0.0, egui::TextFormat::simple(font, Color32::from_white_alpha(base_alpha)));
+                galleys[active as usize] = ui.fonts_mut(|f| f.layout_job(job));
             }
-            let galley = ui.fonts(|f| f.layout_job(job));
+        }
+
+        let mut ys = Vec::with_capacity(galleys.len());
+        let mut y = 0.0;
+        for galley in &galleys {
             ys.push(y);
             y += galley.size().y + gap;
-            galleys.push(galley);
         }
 
         let target = if active >= 0 {
@@ -3194,6 +3603,11 @@ impl FreePlayGui {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Visualizador").size(30.0).color(TEXT_PRIMARY).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.viz_state.color_mode == ColorMode::Solido
+                    && outline_button(ui, &format!("Tono: {}", self.viz_state.solid_preset.as_str())).clicked()
+                {
+                    self.viz_state.solid_preset = self.viz_state.solid_preset.cycle();
+                }
                 if outline_button(ui, &format!("Color: {}", self.viz_state.color_mode.as_str())).clicked() {
                     self.viz_state.color_mode = self.viz_state.color_mode.cycle();
                 }
@@ -3205,7 +3619,9 @@ impl FreePlayGui {
         });
         ui.add_space(12.0);
         let rect = ui.available_rect_before_wrap();
+        // La fisica del espectro solo avanza mientras esta vista se dibuja.
         let snap = self.audio_engine.get_snapshot();
+        self.viz_state.physics.step(&snap);
         paint_visualizer(
             ui,
             rect,
@@ -3499,7 +3915,8 @@ impl FreePlayGui {
         if self.playlists.is_empty() {
             ui.label(RichText::new("Aún no tienes playlists.").color(TEXT_MUTED).size(12.5));
         }
-        for pl in self.playlists.clone() {
+        let playlists = self.playlists.clone();
+        for pl in playlists.iter() {
             let sub = format!(
                 "{} canciones · {}",
                 pl.total_canciones,
@@ -3523,17 +3940,32 @@ impl FreePlayGui {
                     .size(12.5),
             );
         }
-        for tr in self.settings_offline_songs.clone() {
-            let title = tr.titulo.clone();
-            let sub = tr.canal.clone();
-            self.cover_manager_row(ui, CoverTarget::Song(tr), &title, &sub);
+        // Lista virtualizada: solo se construyen las filas visibles.
+        const COVER_ROW_H: f32 = 80.0;
+        let total = self.settings_offline_songs.len();
+        if total > 0 {
+            egui::ScrollArea::vertical()
+                .id_salt("settings_offline_songs")
+                .max_height((COVER_ROW_H * 6.0).min(COVER_ROW_H * total as f32))
+                .auto_shrink([false, true])
+                .show_rows(ui, COVER_ROW_H, total, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for i in range {
+                        let Some(tr) = self.settings_offline_songs.get(i).cloned() else {
+                            break;
+                        };
+                        let title = tr.titulo.clone();
+                        let sub = tr.canal.clone();
+                        self.cover_manager_row(ui, CoverTarget::Song(tr), &title, &sub);
+                    }
+                });
         }
     }
 
     fn cover_manager_row(&mut self, ui: &mut egui::Ui, target: CoverTarget, title: &str, subtitle: &str) {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(w, 80.0), Sense::hover());
-        if !ui.is_rect_visible(rect) {
+        if !ui.is_rect_visible(rect) || rect.width() < 320.0 {
             return;
         }
         let painter = ui.painter().clone();
@@ -3602,7 +4034,10 @@ impl FreePlayGui {
                 .show(ctx, |ui| {
                     ui.set_width(440.0);
                     ui.label(
-                        RichText::new("Trae tus playlists de Spotify, YouTube Music o Apple Music sin iniciar sesión.")
+                        RichText::new(
+                            "Trae tus playlists de Spotify, YouTube Music o Apple Music sin iniciar sesión, \
+                             o pega un código de FreePlay que te hayan compartido.",
+                        )
                             .color(TEXT_SECONDARY)
                             .size(13.0),
                     );
@@ -3619,11 +4054,16 @@ impl FreePlayGui {
                         ],
                     );
                     import_step(ui, 3, "Copia el enlace", &["Toca Compartir → «Copiar enlace»."]);
-                    import_step(ui, 4, "Pega el enlace aquí", &[]);
+                    import_step(
+                        ui,
+                        4,
+                        "Pega el enlace aquí",
+                        &["¿Te compartieron un código «freeplay:…»? Pégalo aquí; no necesita conexión."],
+                    );
                     ui.add_space(4.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut modal.url)
-                            .hint_text("https://open.spotify.com/playlist/...")
+                            .hint_text("https://open.spotify.com/playlist/... o freeplay:...")
                             .desired_width(f32::INFINITY),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -3673,65 +4113,105 @@ impl FreePlayGui {
             }
         }
 
-        if self.show_new_playlist_modal {
+        if let Some(mut modal) = self.new_playlist_modal.take() {
+            let mut keep = true;
             egui::Window::new("Nueva playlist")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_playlist_name)
+                        egui::TextEdit::singleline(&mut modal.name)
                             .hint_text("Nombre de la playlist")
                             .desired_width(260.0),
                     );
-                    resp.request_focus();
+                    if modal.focus_pending {
+                        resp.request_focus();
+                        modal.focus_pending = false;
+                    }
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Crear").clicked() || enter) && !self.new_playlist_name.trim().is_empty() {
-                            match self.db.create_playlist(&self.new_playlist_name) {
+                        if (ui.button("Crear").clicked() || enter) && !modal.name.trim().is_empty() {
+                            match self.db.create_playlist(&modal.name) {
                                 Ok(pl) => {
                                     self.refresh_playlists();
                                     self.notify(&format!("Playlist '{}' creada", pl.nombre), ACCENT_GREEN);
+                                    keep = false;
                                 }
-                                Err(e) => self.notify(&format!("No se pudo crear: {e}"), ACCENT_RED),
+                                Err(e) => self.notify(&playlist_name_error(&e, modal.name.trim()), ACCENT_RED),
                             }
-                            self.show_new_playlist_modal = false;
                         }
                         if ui.button("Cancelar").clicked() {
-                            self.show_new_playlist_modal = false;
+                            keep = false;
                         }
                     });
                 });
+            if keep {
+                self.new_playlist_modal = Some(modal);
+            }
         }
 
-        if let Some((pl_id, mut draft)) = self.rename_playlist_modal.take() {
+        if let Some(mut modal) = self.rename_playlist_modal.take() {
             let mut keep = true;
+            let pl_id = modal.playlist_id.unwrap_or_default();
             egui::Window::new("Editar playlist")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut draft)
+                        egui::TextEdit::singleline(&mut modal.name)
                             .hint_text("Nombre de la playlist")
                             .desired_width(260.0),
                     );
-                    resp.request_focus();
+                    if modal.focus_pending {
+                        resp.request_focus();
+                        modal.focus_pending = false;
+                    }
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Guardar").clicked() || enter) && !draft.trim().is_empty() {
-                            match self.db.rename_playlist(pl_id, &draft) {
+                        if (ui.button("Guardar").clicked() || enter) && !modal.name.trim().is_empty() {
+                            match self.db.rename_playlist(pl_id, &modal.name) {
                                 Ok(new_name) => {
                                     if self.active_playlist_id == Some(pl_id) {
                                         self.active_playlist_name = new_name.clone();
                                     }
                                     self.refresh_playlists();
                                     self.notify(&format!("Playlist renombrada a '{new_name}'"), ACCENT_GREEN);
+                                    keep = false;
                                 }
-                                Err(e) => self.notify(&format!("No se pudo renombrar: {e}"), ACCENT_RED),
+                                Err(e) => self.notify(&playlist_name_error(&e, modal.name.trim()), ACCENT_RED),
                             }
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if keep {
+                self.rename_playlist_modal = Some(modal);
+            }
+        }
+
+        if let Some(track) = self.delete_song_modal.take() {
+            let mut keep = true;
+            egui::Window::new("Eliminar de la biblioteca")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(format!("¿Eliminar «{}» de tu biblioteca?", track.titulo)).strong());
+                    ui.label(
+                        RichText::new("También se quitará de todas tus playlists.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Eliminar").color(ACCENT_RED)).clicked() {
+                            self.delete_song_from_library(&track);
                             keep = false;
                         }
                         if ui.button("Cancelar").clicked() {
@@ -3740,7 +4220,7 @@ impl FreePlayGui {
                     });
                 });
             if keep {
-                self.rename_playlist_modal = Some((pl_id, draft));
+                self.delete_song_modal = Some(track);
             }
         }
 
@@ -3790,7 +4270,7 @@ impl FreePlayGui {
 
         if let Some(track) = self.save_modal_track.clone() {
             let mut close = false;
-            let mut liked = false;
+            let mut saved_to: Option<Option<i64>> = None;
             egui::Window::new("Guardar canción")
                 .collapsible(false)
                 .resizable(false)
@@ -3799,43 +4279,93 @@ impl FreePlayGui {
                     ui.label(RichText::new(&track.titulo).strong());
                     ui.separator();
                     if ui.button("Solo en Biblioteca").clicked() {
-                        let _ = self.db.upsert_song(&track);
-                        liked = true;
-                        self.notify("Guardada en Biblioteca", ACCENT_GREEN);
-                        close = true;
+                        match self.db.upsert_song(&track) {
+                            Ok(_) => {
+                                self.notify("Guardada en Biblioteca", ACCENT_GREEN);
+                                saved_to = Some(None);
+                                close = true;
+                            }
+                            Err(e) => self.save_modal_error = Some(format!("No se pudo guardar: {e}")),
+                        }
                     }
-                    for pl in self.playlists.clone() {
+                    let playlists = self.playlists.clone();
+                    for pl in playlists.iter() {
                         if ui.button(&pl.nombre).clicked() {
-                            let _ = self.db.add_song_to_playlist(pl.id, &track);
-                            self.refresh_playlists();
-                            self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
-                            liked = true;
-                            close = true;
+                            match self.db.add_song_to_playlist(pl.id, &track) {
+                                Ok(added) => {
+                                    let msg = if added {
+                                        format!("Guardada en '{}'", pl.nombre)
+                                    } else {
+                                        format!("Ya estaba en '{}'", pl.nombre)
+                                    };
+                                    self.notify(&msg, ACCENT_GREEN);
+                                    saved_to = Some(Some(pl.id));
+                                    close = true;
+                                }
+                                Err(e) => self.save_modal_error = Some(format!("No se pudo guardar: {e}")),
+                            }
                         }
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.text_edit_singleline(&mut self.save_modal_new_pl);
                         if ui.button("Crear y Guardar").clicked() && !self.save_modal_new_pl.trim().is_empty() {
-                            if let Ok(pl) = self.db.create_playlist(&self.save_modal_new_pl) {
-                                let _ = self.db.add_song_to_playlist(pl.id, &track);
-                                self.refresh_playlists();
-                                self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
-                                liked = true;
+                            let name = self.save_modal_new_pl.trim().to_string();
+                            match self.db.create_playlist(&name) {
+                                Ok(pl) => match self.db.add_song_to_playlist(pl.id, &track) {
+                                    Ok(_) => {
+                                        self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
+                                        saved_to = Some(Some(pl.id));
+                                        close = true;
+                                    }
+                                    Err(e) => {
+                                        self.save_modal_error =
+                                            Some(format!("Playlist creada, pero no se pudo guardar la canción: {e}"))
+                                    }
+                                },
+                                Err(e) => self.save_modal_error = Some(playlist_name_error(&e, &name)),
                             }
-                            close = true;
+                            self.refresh_playlists();
                         }
                     });
+                    if let Some(err) = &self.save_modal_error {
+                        ui.label(RichText::new(err).color(ACCENT_RED).size(12.0));
+                    }
                     if ui.button("Cancelar").clicked() {
                         close = true;
                     }
                 });
-            if liked {
+            if let Some(target) = saved_to {
                 self.apply_feedback(&track.youtube_id, ListenEvent::LikeOrReplay);
+                self.refresh_playlists();
+                self.refresh_visible_collection(target);
             }
             if close {
                 self.save_modal_track = None;
+                self.save_modal_error = None;
             }
+        }
+    }
+
+    /// Pide el siguiente repintado segun lo que hay en pantalla: 60 FPS solo
+    /// con el visualizador o las letras animadas sonando, ~4 FPS para la barra
+    /// de progreso y, en pausa, solo ante eventos o entrada del usuario.
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        let playing = self.cached_status.is_playing;
+        // Cargando o arrancando una pista: hay que seguir consultando el estado.
+        let active = self.cached_status.current_track.is_some() && !self.cached_status.is_paused;
+        let animated_view = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+        if playing && animated_view {
+            ctx.request_repaint_after(REPAINT_ANIMATION);
+        } else if playing || active {
+            ctx.request_repaint_after(REPAINT_PLAYING);
+        }
+        // Transicion de colores de fondo en curso.
+        if self.tint_animating {
+            ctx.request_repaint_after(REPAINT_ANIMATION);
+        }
+        if let Some((_, _, exp)) = &self.status_banner {
+            ctx.request_repaint_after(exp.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -3876,10 +4406,21 @@ impl FreePlayGui {
 /// Ordena un bloque de resultados por niveles. Una pista cuenta "con letra" si su
 /// titulo lo indica o si ya hay letra guardada para ella en la biblioteca.
 fn rank_candidates(db: &MusicDatabase, query: &str, cands: Vec<SearchCandidate>) -> Vec<Track> {
+    let with_lyrics = db
+        .ids_with_lyrics(cands.iter().map(|c| c.track.youtube_id.as_str()))
+        .unwrap_or_default();
     rank_search_results(query, cands, |t| {
-        titulo_indica_letra(&t.titulo)
-            || db.get_song_lyrics(&t.youtube_id).ok().flatten().is_some()
+        titulo_indica_letra(&t.titulo) || with_lyrics.contains(&t.youtube_id)
     })
+}
+
+/// Mensaje legible para errores al crear o renombrar playlists.
+fn playlist_name_error(e: &anyhow::Error, name: &str) -> String {
+    if e.to_string().contains("UNIQUE") {
+        format!("Ya existe una playlist llamada '{name}'")
+    } else {
+        format!("No se pudo guardar la playlist: {e}")
+    }
 }
 
 fn import_step(ui: &mut egui::Ui, n: usize, title: &str, details: &[&str]) {
@@ -4053,6 +4594,12 @@ fn db_label(v: i32) -> String {
     }
 }
 
+fn color_distance(a: Color32, b: Color32) -> u32 {
+    let [ar, ag, ab, _] = a.to_array();
+    let [br, bg, bb, _] = b.to_array();
+    ar.abs_diff(br) as u32 + ag.abs_diff(bg) as u32 + ab.abs_diff(bb) as u32
+}
+
 fn human_duration(total_secs: u64) -> String {
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
@@ -4106,9 +4653,10 @@ fn apply_theme(ctx: &egui::Context) {
 
 impl eframe::App for FreePlayGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _ = self.ui_ctx.set(ctx.clone());
         self.process_events();
         self.covers.poll(ctx);
-        ctx.request_repaint_after(Duration::from_millis(16)); // ~60 FPS
+        self.schedule_repaint(ctx);
 
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.toggle_pause_or_resume();
@@ -4119,13 +4667,16 @@ impl eframe::App for FreePlayGui {
 
         self.render_player_bar(ctx);
         self.render_sidebar(ctx);
-        self.render_central(ctx, now_t, smooth_track.as_ref(), smooth_pos);
+        self.render_central(ctx, now_t, smooth_track.as_deref(), smooth_pos);
         self.render_modals(ctx);
         self.render_toast(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_session();
+        self.close_listening();
+        // Al salir se escribe en este hilo: el runtime puede cerrarse antes.
+        let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
+        (self.db.session_writer(state))();
         self.audio_engine.stop();
         self.player.shutdown();
     }

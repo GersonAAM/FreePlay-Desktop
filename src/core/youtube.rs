@@ -1,21 +1,34 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde_json::Value;
 use strsim::{jaro_winkler, normalized_levenshtein};
 use tokio::process::Command;
-use tokio::sync::Mutex;
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
+use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
-use crate::core::database::Track;
+use crate::core::database::{app_data_dir, Track};
+use crate::core::net;
+use crate::core::text::{brackets_re, collapse_spaces, strip_accents, TITLE_SEPARATORS};
 
 const MAX_STREAM_CACHE: usize = 24;
+/// Consultas de busqueda cuyos resultados se conservan para paginar.
+const MAX_SEARCH_CACHE: usize = 8;
+
+/// Plazos maximos para los procesos externos.
+pub const YTDLP_QUERY_TIMEOUT: Duration = Duration::from_secs(45);
+const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const TOOL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Extensiones de audio que puede dejar yt-dlp en la carpeta offline.
+const OFFLINE_EXTENSIONS: &[&str] = &[
+    "opus", "m4a", "ogg", "webm", "mp3", "mp4", "aac", "mka", "mkv", "flac", "wav",
+];
 
 pub fn resolve_tool_bin(name: &str) -> PathBuf {
     #[cfg(windows)]
@@ -39,18 +52,28 @@ pub fn resolve_tool_bin(name: &str) -> PathBuf {
 }
 
 pub fn configure_tokio_cmd(cmd: &mut Command) {
+    // Si la tarea se cancela, se agota el plazo o se cierra la app, el
+    // subproceso se termina en lugar de quedar huerfano.
+    cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    let _ = cmd;
 }
 
-fn video_id_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap())
+/// Ejecuta el comando y espera su salida como maximo `timeout`.
+pub async fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(res) => Ok(res?),
+        Err(_) => bail!("El proceso excedio el tiempo maximo de {} s", timeout.as_secs()),
+    }
+}
+
+/// ID de video de YouTube: 11 caracteres de `[A-Za-z0-9_-]`.
+pub fn is_valid_youtube_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn playlist_id_re() -> &'static Regex {
@@ -62,13 +85,6 @@ fn youtube_host_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?i)^(?:https?://)?(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/").unwrap()
-    })
-}
-
-fn brackets_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|\u3010[^\u3011]*\u3011|«[^»]*»)").unwrap()
     })
 }
 
@@ -88,12 +104,8 @@ fn channel_noise_re() -> &'static Regex {
 
 fn non_alnum_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-z0-9\s]+").unwrap())
-}
-
-fn multi_space_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+    // Conserva letras y numeros de cualquier alfabeto (japones, cirilico, etc.).
+    RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}\s]+").unwrap())
 }
 
 fn scheme_re() -> &'static Regex {
@@ -102,12 +114,59 @@ fn scheme_re() -> &'static Regex {
 }
 
 pub fn default_offline_dir() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/termusic/offline")
+    app_data_dir().join("offline")
 }
 
-fn strip_accents(text: &str) -> String {
-    text.nfkd().filter(|c| !is_combining_mark(*c)).collect()
+/// Carpeta usada por versiones anteriores; solo se lee.
+fn legacy_offline_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".local/share/termusic/offline"))
+}
+
+/// Etiquetas de version alternativa ("live", "cover", ...) presentes en un
+/// titulo, comparando palabras completas para no confundir "Alive" con "live".
+pub fn variant_tags(title: &str) -> HashSet<&'static str> {
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let res = RES.get_or_init(|| {
+        const VARIANTS: &[&str] = &[
+            "live", "en vivo", "cover", "karaoke", "remix", "instrumental", "8d", "sped up",
+            "slowed", "nightcore", "reverb", "acustico", "acoustic",
+        ];
+        VARIANTS
+            .iter()
+            .map(|v| {
+                let pat = regex::escape(v).replace(' ', r"\s+");
+                (*v, Regex::new(&format!(r"(?i)\b{pat}\b")).unwrap())
+            })
+            .collect()
+    });
+    let normalized = strip_accents(&title.to_lowercase());
+    res.iter()
+        .filter(|(_, re)| re.is_match(&normalized))
+        .map(|(v, _)| *v)
+        .collect()
+}
+
+/// Parametro `list` de un enlace de YouTube, si lo tiene y es valido.
+pub fn youtube_playlist_param(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let cleaned = if scheme_re().is_match(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = Url::parse(&cleaned).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    if !matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+    ) {
+        return None;
+    }
+    let list = parsed
+        .query_pairs()
+        .find(|(k, v)| k == "list" && !v.is_empty())
+        .map(|(_, v)| v.into_owned())?;
+    playlist_id_re().is_match(&list).then_some(list)
 }
 
 pub fn limpiar_titulo(titulo: &str) -> String {
@@ -115,27 +174,24 @@ pub fn limpiar_titulo(titulo: &str) -> String {
     let without_brackets = brackets_re().replace_all(&lowered, " ");
     let without_tags = noise_tags_re().replace_all(&without_brackets, " ");
     let alnum = non_alnum_re().replace_all(&without_tags, " ");
-    let cleaned = multi_space_re().replace_all(&alnum, " ").trim().to_string();
+    let cleaned = collapse_spaces(&alnum);
     if !cleaned.is_empty() {
         return cleaned;
     }
     let fallback_alnum = non_alnum_re().replace_all(&lowered, " ");
-    multi_space_re()
-        .replace_all(&fallback_alnum, " ")
-        .trim()
-        .to_string()
+    collapse_spaces(&fallback_alnum)
 }
 
 pub(crate) fn limpiar_canal(canal: &str) -> String {
     let lowered = strip_accents(&canal.to_lowercase());
     let no_noise = channel_noise_re().replace_all(&lowered, " ");
     let alnum = non_alnum_re().replace_all(&no_noise, " ");
-    multi_space_re().replace_all(&alnum, " ").trim().to_string()
+    collapse_spaces(&alnum)
 }
 
 pub(crate) fn split_artist_song(raw_title: &str) -> Option<(String, String)> {
     let no_brackets = brackets_re().replace_all(raw_title, " ");
-    for sep in [" - ", " – ", " — ", " | "] {
+    for sep in TITLE_SEPARATORS {
         if let Some((left, right)) = no_brackets.split_once(sep) {
             let c_left = limpiar_titulo(left);
             let c_right = limpiar_titulo(right);
@@ -237,7 +293,7 @@ pub struct SearchCandidate {
 fn normalizar_busqueda(text: &str) -> String {
     let lowered = strip_accents(&text.to_lowercase());
     let alnum = non_alnum_re().replace_all(&lowered, " ");
-    multi_space_re().replace_all(&alnum, " ").trim().to_string()
+    collapse_spaces(&alnum)
 }
 
 /// Fraccion (0..1) de palabras de la consulta presentes en el titulo o el canal.
@@ -340,7 +396,7 @@ fn now_unix_secs() -> f64 {
 }
 
 pub fn canonical_video_url(video_id: &str) -> Result<String> {
-    if !video_id_re().is_match(video_id) {
+    if !is_valid_youtube_id(video_id) {
         bail!("ID de video de YouTube invalido: {video_id:?}");
     }
     Ok(format!("https://www.youtube.com/watch?v={video_id}"))
@@ -466,7 +522,9 @@ fn parse_stream_expiry(stream_url: &str) -> f64 {
         for (k, v) in parsed.query_pairs() {
             if k == "expire" {
                 if let Ok(exp) = v.parse::<f64>() {
-                    return (now_unix_secs() + 30.0).max(exp - 90.0);
+                    // Margen de 90 s antes de que caduque; si ya esta vencida o a
+                    // punto de vencer, la entrada queda caducada en la cache.
+                    return exp - 90.0;
                 }
             }
         }
@@ -506,11 +564,36 @@ impl StreamCache {
     }
 }
 
+/// Resultados ya obtenidos de una busqueda, para servir bloques sucesivos.
+struct SearchPages {
+    results: Vec<SearchCandidate>,
+    exhausted: bool,
+}
+
+#[derive(Default)]
+struct SearchCache {
+    map: HashMap<String, SearchPages>,
+    order: VecDeque<String>,
+}
+
+impl SearchCache {
+    fn touch(&mut self, key: &str) {
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_string());
+        while self.order.len() > MAX_SEARCH_CACHE {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct YouTubeService {
     offline_dir: PathBuf,
     cache: Arc<Mutex<StreamCache>>,
     inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    search_cache: Arc<Mutex<SearchCache>>,
 }
 
 impl YouTubeService {
@@ -519,6 +602,7 @@ impl YouTubeService {
             offline_dir,
             cache: Arc::new(Mutex::new(StreamCache::default())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            search_cache: Arc::new(Mutex::new(SearchCache::default())),
         }
     }
 
@@ -534,12 +618,23 @@ impl YouTubeService {
             .clone()
     }
 
-    async fn run_ytdlp_json(&self, args: &[&str]) -> Result<Value> {
+    /// Quita la entrada de `inflight` si nadie mas la esta usando.
+    async fn release_track_lock(&self, vid: &str, lock: Arc<Mutex<()>>) {
+        let mut guard = self.inflight.lock().await;
+        // Una referencia en el mapa y otra en `lock`: no hay otros esperando.
+        if Arc::strong_count(&lock) <= 2 {
+            guard.remove(vid);
+        }
+    }
+
+    /// Ejecuta yt-dlp con `opts` y un unico argumento posicional `target`,
+    /// separado por `--` para que nunca se interprete como opcion.
+    async fn run_ytdlp_json(&self, opts: &[&str], target: &str) -> Result<Value> {
+        net::ensure_online()?;
         let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
-        cmd.args(args);
+        cmd.args(opts).arg("--").arg(target);
         configure_tokio_cmd(&mut cmd);
-        let output = cmd
-            .output()
+        let output = net::run_online_cmd(&mut cmd, YTDLP_QUERY_TIMEOUT)
             .await
             .context("No se pudo ejecutar 'yt-dlp'. Asegurate de tenerlo instalado en PATH.")?;
         if !output.status.success() {
@@ -564,7 +659,7 @@ impl YouTubeService {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if !video_id_re().is_match(&vid) {
+        if !is_valid_youtube_id(&vid) {
             let url_candidate = obj
                 .get("url")
                 .and_then(|v| v.as_str())
@@ -578,7 +673,7 @@ impl YouTubeService {
                 }
             }
         }
-        if !video_id_re().is_match(&vid) {
+        if !is_valid_youtube_id(&vid) {
             return None;
         }
 
@@ -651,8 +746,7 @@ impl YouTubeService {
                         "--quiet",
                         "--no-warnings",
                         "--ignore-errors",
-                        &target.canonical_url,
-                    ])
+                    ], &target.canonical_url)
                     .await?;
                 let pl_title = info
                     .get("title")
@@ -674,8 +768,7 @@ impl YouTubeService {
                     "--dump-single-json",
                     "--quiet",
                     "--no-warnings",
-                    &target.canonical_url,
-                ])
+                ], &target.canonical_url)
                 .await?;
             if let Some(obj) = info.as_object_mut() {
                 obj.insert("id".to_string(), Value::String(target.resource_id.clone()));
@@ -693,8 +786,7 @@ impl YouTubeService {
                 "--quiet",
                 "--no-warnings",
                 "--ignore-errors",
-                &search_target,
-            ])
+            ], &search_target)
             .await?;
         let tracks = info
             .get("entries")
@@ -705,8 +797,9 @@ impl YouTubeService {
     }
 
     /// Obtiene un bloque de resultados de busqueda empezando en `offset`.
-    /// yt-dlp solo extrae los elementos del rango pedido, asi cada bloque
-    /// tarda lo mismo sin importar cuantos se hayan cargado antes.
+    /// yt-dlp siempre recorre la busqueda desde el primer resultado, asi que
+    /// los resultados se guardan y cada nueva consulta pide el doble de lo
+    /// que ya habia: el costo total crece de forma lineal, no cuadratica.
     pub async fn search_candidates(
         &self,
         query: &str,
@@ -718,8 +811,26 @@ impl YouTubeService {
             return Ok(Vec::new());
         }
         let end = offset + count;
-        let search_target = format!("ytsearch{end}:{raw}");
-        let items = format!("{}:{}", offset + 1, end);
+        let key = raw.to_lowercase();
+
+        let fetch_n = {
+            let mut cache = self.search_cache.lock().await;
+            if offset == 0 {
+                // Una busqueda nueva siempre trae resultados frescos.
+                cache.map.remove(&key);
+            }
+            match cache.map.get(&key) {
+                Some(p) if p.exhausted || p.results.len() >= end => {
+                    let out = p.results.iter().skip(offset).take(count).cloned().collect();
+                    cache.touch(&key);
+                    return Ok(out);
+                }
+                Some(p) => end.max(p.results.len() * 2),
+                None => end,
+            }
+        };
+
+        let search_target = format!("ytsearch{fetch_n}:{raw}");
         let info = self
             .run_ytdlp_json(&[
                 "--flat-playlist",
@@ -727,16 +838,30 @@ impl YouTubeService {
                 "--quiet",
                 "--no-warnings",
                 "--ignore-errors",
-                "--playlist-items",
-                &items,
-                &search_target,
-            ])
+            ], &search_target)
             .await?;
-        Ok(info
+        let results: Vec<SearchCandidate> = info
             .get("entries")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(Self::entry_to_candidate).collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let raw_count = info
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+
+        let out: Vec<SearchCandidate> = results.iter().skip(offset).take(count).cloned().collect();
+        let mut cache = self.search_cache.lock().await;
+        cache.map.insert(
+            key.clone(),
+            SearchPages {
+                exhausted: raw_count < fetch_n,
+                results,
+            },
+        );
+        cache.touch(&key);
+        Ok(out)
     }
 
     /// Igual que `search_candidates`, pero en el orden original de YouTube.
@@ -758,23 +883,18 @@ impl YouTubeService {
             format!("{} - {}", artist.trim(), title.trim())
         };
         let candidates = self.search_block(&query, 0, 5).await.ok()?;
-        let original = title.to_lowercase();
-        const VARIANTS: &[&str] = &["live", "en vivo", "cover", "karaoke", "remix", "instrumental", "8d", "sped up", "slowed"];
+        let original = variant_tags(title);
 
         candidates
             .into_iter()
             .enumerate()
             .map(|(rank, tr)| {
-                let cand = tr.titulo.to_lowercase();
                 let mut score = rank as f64 * 4.0;
                 if duration_secs > 0 && tr.duracion > 0 {
                     score += (tr.duracion as f64 - duration_secs as f64).abs();
                 }
-                for v in VARIANTS {
-                    if cand.contains(v) && !original.contains(v) {
-                        score += 60.0;
-                    }
-                }
+                let extra = variant_tags(&tr.titulo).difference(&original).count();
+                score += 60.0 * extra as f64;
                 (score, tr)
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
@@ -790,7 +910,7 @@ impl YouTubeService {
         max_extract: usize,
         similarity_threshold: f64,
     ) -> Vec<Track> {
-        if !video_id_re().is_match(video_id) {
+        if !is_valid_youtube_id(video_id) {
             return Vec::new();
         }
         let mix_url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}");
@@ -805,8 +925,7 @@ impl YouTubeService {
                 "--quiet",
                 "--no-warnings",
                 "--ignore-errors",
-                &mix_url,
-            ])
+            ], &mix_url)
             .await
             .ok()
             .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
@@ -824,8 +943,7 @@ impl YouTubeService {
                             "--quiet",
                             "--no-warnings",
                             "--ignore-errors",
-                            &target,
-                        ])
+                        ], &target)
                         .await
                         .ok()
                         .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
@@ -872,39 +990,35 @@ impl YouTubeService {
         recomendadas
     }
 
+    /// Busca un archivo offline ya descargado (tambien en la carpeta antigua).
     pub fn find_existing_offline_file(&self, youtube_id: &str) -> Option<PathBuf> {
-        if !self.offline_dir.is_dir() {
-            return None;
-        }
-        for ext in ["opus", "m4a", "ogg", "webm", "mp3"] {
-            let cand = self.offline_dir.join(format!("{youtube_id}.{ext}"));
-            if cand.is_file() {
-                if let Ok(meta) = cand.metadata() {
-                    if meta.len() > 0 {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-        None
+        find_offline_in(&self.offline_dir, youtube_id)
+            .or_else(|| legacy_offline_dir().and_then(|d| find_offline_in(&d, youtube_id)))
     }
 
     pub async fn download_track_offline(&self, track: &Track) -> Result<PathBuf> {
-        if let Some(local) = &track.ruta_local {
-            let p = PathBuf::from(local);
-            if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                return Ok(p);
-            }
-        }
         let norm = normalize_youtube_url(&track.url_permanente)?;
         let vid = norm.resource_id;
-        std::fs::create_dir_all(&self.offline_dir)?;
-
-        if let Some(existing) = self.find_existing_offline_file(&vid) {
-            return Ok(existing);
+        let offline_dir = self.offline_dir.clone();
+        let local = track.ruta_local.clone();
+        let svc = self.clone();
+        let vid_c = vid.clone();
+        let existing = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+            if let Some(local) = local {
+                let p = PathBuf::from(local);
+                if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    return Ok(Some(p));
+                }
+            }
+            std::fs::create_dir_all(&offline_dir)?;
+            Ok(svc.find_existing_offline_file(&vid_c))
+        })
+        .await??;
+        if let Some(p) = existing {
+            return Ok(p);
         }
 
-        let has_ffmpeg = which_exists("ffmpeg").await;
+        let has_ffmpeg = ffmpeg_available().await;
         let outtmpl = self.offline_dir.join(format!("{vid}.%(ext)s"));
         let outtmpl_str = outtmpl.to_string_lossy().to_string();
 
@@ -912,6 +1026,9 @@ impl YouTubeService {
             "--no-playlist",
             "--quiet",
             "--no-warnings",
+            "--no-simulate",
+            "--print",
+            "after_move:filepath",
             "-o",
             &outtmpl_str,
         ];
@@ -920,26 +1037,34 @@ impl YouTubeService {
         } else {
             args.extend_from_slice(&["-f", "bestaudio[ext=m4a]/bestaudio/best"]);
         }
-        args.push(&norm.canonical_url);
 
         let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
-        cmd.args(&args);
+        cmd.args(&args).arg("--").arg(&norm.canonical_url);
         configure_tokio_cmd(&mut cmd);
-        let status = cmd
-            .status()
+        net::ensure_online()?;
+        let output = net::run_online_cmd(&mut cmd, YTDLP_DOWNLOAD_TIMEOUT)
             .await
             .context("No se pudo ejecutar yt-dlp para descarga offline")?;
-        if !status.success() {
+        if !output.status.success() {
             bail!("Fallo la descarga offline de '{}'", track.titulo);
         }
 
-        if let Some(downloaded) = self.find_existing_offline_file(&vid) {
-            return Ok(downloaded);
-        }
-        bail!(
-            "No se pudo guardar el archivo offline para '{}'.",
-            track.titulo
-        )
+        // Ruta real que reporta yt-dlp (la extension depende del formato).
+        let printed = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(PathBuf::from);
+        let offline_dir = self.offline_dir.clone();
+        let svc = self.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            printed
+                .filter(|p| p.starts_with(&offline_dir) && p.is_file())
+                .or_else(|| svc.find_existing_offline_file(&vid))
+        })
+        .await?;
+        found.with_context(|| format!("No se pudo guardar el archivo offline para '{}'.", track.titulo))
     }
 
     pub async fn resolve_audio_stream(
@@ -947,12 +1072,27 @@ impl YouTubeService {
         track: &Track,
         force_refresh: bool,
     ) -> Result<ResolvedStream> {
+        // Incluso una URL ya resuelta haria que mpv descargue el audio.
+        net::ensure_online()?;
         let norm = normalize_youtube_url(&track.url_permanente)?;
-        let vid = norm.resource_id;
+        let vid = norm.resource_id.clone();
 
         let lock = self.track_lock(&vid).await;
-        let _guard = lock.lock().await;
+        let result = {
+            let _guard = lock.lock().await;
+            self.resolve_locked(track, &norm, force_refresh).await
+        };
+        self.release_track_lock(&vid, lock).await;
+        result
+    }
 
+    async fn resolve_locked(
+        &self,
+        track: &Track,
+        norm: &NormalizedTarget,
+        force_refresh: bool,
+    ) -> Result<ResolvedStream> {
+        let vid = norm.resource_id.clone();
         if !force_refresh {
             let mut cache = self.cache.lock().await;
             if let Some(hit) = cache.get(&vid) {
@@ -968,8 +1108,7 @@ impl YouTubeService {
                 "--no-playlist",
                 "--quiet",
                 "--no-warnings",
-                &norm.canonical_url,
-            ])
+            ], &norm.canonical_url)
             .await?;
 
         let stream_url = info
@@ -987,7 +1126,9 @@ impl YouTubeService {
         if let Some(obj) = info.get("http_headers").and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 if let Some(s) = v.as_str() {
-                    headers.insert(k.clone(), s.to_string());
+                    if is_safe_header(k, s) {
+                        headers.insert(k.clone(), s.to_string());
+                    }
                 }
             }
         }
@@ -1016,10 +1157,32 @@ impl YouTubeService {
         self.resolve_audio_stream(track, false).await
     }
 
-    pub async fn has_valid_preload(&self, youtube_id: &str) -> bool {
-        let mut cache = self.cache.lock().await;
-        cache.get(youtube_id).is_some()
+}
+
+/// Cabecera HTTP sin saltos de linea ni caracteres de control.
+pub fn is_safe_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+        && !value.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+}
+
+fn find_offline_in(dir: &Path, youtube_id: &str) -> Option<PathBuf> {
+    if !is_valid_youtube_id(youtube_id) || !dir.is_dir() {
+        return None;
     }
+    OFFLINE_EXTENSIONS.iter().find_map(|ext| {
+        let cand = dir.join(format!("{youtube_id}.{ext}"));
+        cand.metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|_| cand)
+    })
+}
+
+/// Detecta ffmpeg una sola vez por sesion.
+async fn ffmpeg_available() -> bool {
+    static HAS_FFMPEG: OnceCell<bool> = OnceCell::const_new();
+    *HAS_FFMPEG.get_or_init(|| which_exists("ffmpeg")).await
 }
 
 async fn which_exists(bin: &str) -> bool {
@@ -1034,7 +1197,7 @@ async fn which_exists(bin: &str) -> bool {
     let mut cmd = Command::new(check_bin);
     cmd.arg(bin);
     configure_tokio_cmd(&mut cmd);
-    cmd.output()
+    run_with_timeout(&mut cmd, TOOL_CHECK_TIMEOUT)
         .await
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -1060,6 +1223,48 @@ mod tests {
         assert_eq!(pl.resource_id, "PL12345");
 
         assert!(normalize_youtube_url("https://rr1---sn.googlevideo.com/videoplayback").is_err());
+
+        assert_eq!(
+            youtube_playlist_param("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345").as_deref(),
+            Some("PL12345")
+        );
+        assert_eq!(youtube_playlist_param("https://youtu.be/dQw4w9WgXcQ"), None);
+        assert_eq!(youtube_playlist_param("https://evil.com/watch?list=PL12345"), None);
+    }
+
+    #[test]
+    fn test_limpieza_conserva_alfabetos_no_latinos() {
+        assert_eq!(limpiar_titulo("YOASOBI「アイドル」Official Music Video"), "yoasobi アイドル");
+        assert!(!limpiar_titulo("Кино - Группа крови").is_empty());
+        assert!(!limpiar_canal("아이유").is_empty());
+        let t = Track::new("aaaaaaaaaa1", "Кино - Группа крови", "Кино", 280, "https://www.youtube.com/watch?v=aaaaaaaaaa1");
+        assert!(relevancia_busqueda("Группа крови", &t) > 0.9);
+        assert!(relevancia_busqueda("otra cosa", &t) < 0.5);
+    }
+
+    #[test]
+    fn test_variantes_con_limites_de_palabra() {
+        assert!(variant_tags("Alive (Official Video)").is_empty());
+        assert!(variant_tags("Believe - Discover Oliver").is_empty());
+        assert!(variant_tags("Song (Live at Wembley)").contains("live"));
+        assert!(variant_tags("Canción (Acústico)").contains("acustico"));
+        assert!(variant_tags("Track - Sped   Up").contains("sped up"));
+    }
+
+    #[test]
+    fn test_expiracion_stream() {
+        let past = format!("https://x.googlevideo.com/videoplayback?expire={}", now_unix_secs() as u64 - 10);
+        assert!(parse_stream_expiry(&past) < now_unix_secs());
+        let future = now_unix_secs() + 3600.0;
+        let url = format!("https://x.googlevideo.com/videoplayback?expire={}", future as u64);
+        assert!(parse_stream_expiry(&url) <= future);
+    }
+
+    #[test]
+    fn test_cabeceras_seguras() {
+        assert!(is_safe_header("User-Agent", "Mozilla/5.0"));
+        assert!(!is_safe_header("User-Agent", "x\r\nInjected: 1"));
+        assert!(!is_safe_header("Bad Name", "x"));
     }
 
     #[test]

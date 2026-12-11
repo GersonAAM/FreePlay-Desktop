@@ -1,5 +1,6 @@
 //! Importacion de playlists publicas de YouTube Music, Spotify y Apple Music
-//! a partir de su enlace, sin iniciar sesion en ninguna plataforma.
+//! a partir de su enlace, sin iniciar sesion en ninguna plataforma, y de
+//! codigos para compartir generados por FreePlay.
 
 use std::sync::OnceLock;
 
@@ -9,13 +10,23 @@ use serde_json::Value;
 use url::Url;
 
 use crate::core::database::Track;
-use crate::core::youtube::{is_youtube_url, normalize_youtube_url, TargetKind, YouTubeService};
+use crate::core::net;
+use crate::core::share;
+use crate::core::youtube::{
+    canonical_playlist_url, is_youtube_url, normalize_youtube_url, youtube_playlist_param, TargetKind,
+    YouTubeService,
+};
+
+/// Tamano maximo de una pagina HTML descargada al importar.
+const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSource {
     YouTube,
     Spotify,
     AppleMusic,
+    /// Codigo para compartir generado por FreePlay.
+    FreePlay,
 }
 
 impl ImportSource {
@@ -24,6 +35,7 @@ impl ImportSource {
             ImportSource::YouTube => "YouTube Music",
             ImportSource::Spotify => "Spotify",
             ImportSource::AppleMusic => "Apple Music",
+            ImportSource::FreePlay => "código de FreePlay",
         }
     }
 }
@@ -54,6 +66,9 @@ const PRIVATE_HINT: &str =
 
 pub fn detect_source(raw: &str) -> Option<ImportSource> {
     let raw = raw.trim();
+    if share::is_share_code(raw) {
+        return Some(ImportSource::FreePlay);
+    }
     if raw.starts_with("spotify:playlist:") {
         return Some(ImportSource::Spotify);
     }
@@ -81,13 +96,32 @@ pub async fn fetch_playlist(
     )?;
 
     match source {
+        ImportSource::FreePlay => {
+            let (name, tracks) = share::decode(raw)?;
+            Ok(ImportedPlaylist {
+                name,
+                source,
+                tracks: ImportedTracks::Resolved(tracks),
+            })
+        }
         ImportSource::YouTube => {
-            let target = normalize_youtube_url(raw)?;
-            if target.kind != TargetKind::Playlist {
-                bail!("El enlace es de un video, no de una playlist.");
-            }
+            // Un enlace "watch?v=...&list=PL..." apunta a una cancion dentro de una
+            // playlist: para importar interesa la playlist.
+            let playlist_url = match youtube_playlist_param(raw) {
+                Some(list_id) if list_id.starts_with("RD") => {
+                    bail!("Los mix automaticos de YouTube no se pueden importar; usa una playlist guardada.")
+                }
+                Some(list_id) => canonical_playlist_url(&list_id)?,
+                None => {
+                    let target = normalize_youtube_url(raw)?;
+                    if target.kind != TargetKind::Playlist {
+                        bail!("El enlace es de un video, no de una playlist.");
+                    }
+                    target.canonical_url
+                }
+            };
             let (label, tracks) = yt
-                .search_or_extract(&target.canonical_url, 0)
+                .search_or_extract(&playlist_url, 0)
                 .await
                 .with_context(|| format!("No se pudo leer la playlist de YouTube. {PRIVATE_HINT}"))?;
             let name = label.trim_start_matches("Playlist YT:").trim().to_string();
@@ -109,6 +143,9 @@ pub async fn fetch_playlist(
         }
         ImportSource::AppleMusic => {
             let url = parse_url(raw).context("Enlace de Apple Music invalido.")?;
+            if !net::is_safe_https_url(&url, &["music.apple.com", "itunes.apple.com"]) {
+                bail!("El enlace de Apple Music debe usar https y el dominio oficial.");
+            }
             if !url.path().contains("/playlist/") {
                 bail!("El enlace de Apple Music no es de una playlist.");
             }
@@ -124,16 +161,16 @@ pub async fn fetch_playlist(
 }
 
 async fn fetch_html(http: &reqwest::Client, url: &str) -> Result<String> {
-    let resp = http
-        .get(url)
-        .header("Accept-Language", "es,en;q=0.8")
-        .send()
+    net::ensure_online()?;
+    let resp = net::send(http.get(url).header("Accept-Language", "es,en;q=0.8"))
         .await
         .context("No se pudo conectar. Revisa tu conexion a internet.")?;
     if !resp.status().is_success() {
         bail!("La plataforma respondio {}. {PRIVATE_HINT}", resp.status());
     }
-    resp.text().await.context("No se pudo leer la respuesta")
+    net::read_text_limited(resp, MAX_HTML_BYTES)
+        .await
+        .context("No se pudo leer la respuesta")
 }
 
 fn parse_url(raw: &str) -> Option<Url> {
@@ -307,28 +344,36 @@ fn collect_apple_track_lockups(v: &Value, out: &mut Vec<ExternalTrack>) {
     }
 }
 
-/// Convierte duraciones ISO 8601 como `PT3M45S` o `PT1H2M3S` a segundos.
+/// Convierte duraciones ISO 8601 como `PT3M45S`, `PT1H2M3S` o `PT3M45.5S`
+/// a segundos (redondeados).
 pub fn parse_iso8601_duration(raw: &str) -> u64 {
     let Some(rest) = raw.trim().strip_prefix("PT") else {
         return 0;
     };
-    let mut total = 0u64;
+    let mut total = 0f64;
     let mut num = String::new();
     for c in rest.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
+        if c.is_ascii_digit() || c == '.' || c == ',' {
+            num.push(if c == ',' { '.' } else { c });
             continue;
         }
-        let n: u64 = num.parse().unwrap_or(0);
+        let n: f64 = num.parse().unwrap_or(0.0);
         num.clear();
+        if !n.is_finite() || n < 0.0 {
+            return 0;
+        }
         total += match c {
-            'H' => n * 3600,
-            'M' => n * 60,
+            'H' => n * 3600.0,
+            'M' => n * 60.0,
             'S' => n,
-            _ => 0,
+            _ => 0.0,
         };
     }
-    total
+    if !total.is_finite() || total <= 0.0 {
+        return 0;
+    }
+    // `as` satura en u64::MAX si el valor es enorme.
+    total.round() as u64
 }
 
 #[cfg(test)]
@@ -350,6 +395,23 @@ mod tests {
             Some(ImportSource::AppleMusic)
         );
         assert_eq!(detect_source("https://example.com/playlist/1"), None);
+        assert_eq!(detect_source("  FreePlay:abc"), Some(ImportSource::FreePlay));
+    }
+
+    #[test]
+    fn importa_codigo_de_freeplay_sin_red() {
+        let tracks = vec![Track::new("dQw4w9WgXcQ", "Uno", "Canal", 213, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")];
+        let code = share::encode("Compartida", &tracks).unwrap();
+        crate::core::net::set_offline(true);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pl = rt
+            .block_on(fetch_playlist(&reqwest::Client::new(), &YouTubeService::default_service(), &code))
+            .unwrap();
+        crate::core::net::set_offline(false);
+        assert_eq!(pl.name, "Compartida");
+        assert_eq!(pl.source, ImportSource::FreePlay);
+        let ImportedTracks::Resolved(list) = pl.tracks else { panic!("se esperaban pistas resueltas") };
+        assert_eq!(list[0].youtube_id, "dQw4w9WgXcQ");
     }
 
     #[test]
@@ -367,6 +429,9 @@ mod tests {
         assert_eq!(parse_iso8601_duration("PT1H2M3S"), 3723);
         assert_eq!(parse_iso8601_duration("PT58S"), 58);
         assert_eq!(parse_iso8601_duration("bad"), 0);
+        assert_eq!(parse_iso8601_duration("PT3M45.5S"), 226);
+        assert_eq!(parse_iso8601_duration("PT0.4S"), 0);
+        assert_eq!(parse_iso8601_duration("PT99999999999999999999H"), u64::MAX);
     }
 
     #[test]

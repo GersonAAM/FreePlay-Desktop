@@ -270,9 +270,27 @@ pub fn paint_karaoke_lyrics(
     let start_i = (active_idx - visible_neighbors).max(0) as usize;
     let end_i = ((active_idx + visible_neighbors + 1) as usize).min(doc.lines.len());
 
+    // Si el verso activo ocupa varios renglones, los vecinos se separan.
+    let active_rows = usize::try_from(active_idx)
+        .ok()
+        .and_then(|i| doc.lines.get(i))
+        .filter(|l| doc.synced && !l.words.is_empty())
+        .map(|l| {
+            let font = FontId::proportional(22.0);
+            let max_w = (rect.width() - 32.0).max(40.0);
+            let total: f32 = l
+                .words
+                .iter()
+                .map(|w| ui.fonts_mut(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE)).size().x + 8.0)
+                .sum();
+            (total / max_w).ceil().max(1.0)
+        })
+        .unwrap_or(1.0);
+    let active_extra = (active_rows - 1.0) * 28.0 * 0.5;
+
     for idx in start_i..end_i {
         let rel = (idx as isize) - active_idx;
-        let y = center.y + (rel as f32) * line_spacing;
+        let y = center.y + (rel as f32) * line_spacing + (rel.signum() as f32) * active_extra;
         if y < rect.top() + 18.0 || y > rect.bottom() - 18.0 {
             continue;
         }
@@ -280,50 +298,64 @@ pub fn paint_karaoke_lyrics(
         if rel == 0 {
             if doc.synced && !line.words.is_empty() {
                 let font = FontId::proportional(22.0);
-                let mut galleys = Vec::with_capacity(line.words.len());
-                let mut total_w = 0.0;
                 let space_w = 8.0;
-                for (wi, w) in line.words.iter().enumerate() {
-                    let g = ui.fonts(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE));
-                    total_w += g.size().x + if wi > 0 { space_w } else { 0.0 };
-                    galleys.push((w, g));
-                }
-                let mut cursor_x = center.x - total_w * 0.5;
-                for (w, g) in galleys {
+                let max_w = (rect.width() - 32.0).max(40.0);
+                // Reparte las palabras en renglones que quepan en el ancho.
+                type Row<'a> = (f32, Vec<(&'a crate::core::lyrics::LyricWord, std::sync::Arc<egui::Galley>)>);
+                let mut rows: Vec<Row> = vec![(0.0, Vec::new())];
+                for w in &line.words {
+                    let g = ui.fonts_mut(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE));
                     let gw = g.size().x;
-                    let gh = g.size().y;
-                    let pos = Pos2::new(cursor_x, y - gh * 0.5);
-                    if time_pos >= w.end_sec {
-                        painter.text(
-                            Pos2::new(cursor_x, y),
-                            egui::Align2::LEFT_CENTER,
-                            &w.text,
-                            font.clone(),
-                            sung_col,
-                        );
-                    } else if time_pos >= w.start_sec {
-                        let pill = Rect::from_min_size(
-                            Pos2::new(pos.x - 4.0, pos.y - 2.0),
-                            Vec2::new(gw + 8.0, gh + 4.0),
-                        );
-                        painter.rect_filled(pill, CornerRadius::same(4), pill_bg);
-                        painter.text(
-                            Pos2::new(cursor_x, y),
-                            egui::Align2::LEFT_CENTER,
-                            &w.text,
-                            font.clone(),
-                            Color32::from_rgb(0x20, 0x06, 0x2d),
-                        );
+                    let row = rows.last_mut().expect("siempre hay un renglon");
+                    let needed = if row.1.is_empty() { gw } else { row.0 + space_w + gw };
+                    if needed > max_w && !row.1.is_empty() {
+                        rows.push((gw, vec![(w, g)]));
                     } else {
-                        painter.text(
-                            Pos2::new(cursor_x, y),
-                            egui::Align2::LEFT_CENTER,
-                            &w.text,
-                            font.clone(),
-                            upcoming_col,
-                        );
+                        row.0 = needed;
+                        row.1.push((w, g));
                     }
-                    cursor_x += gw + space_w;
+                }
+                let row_h = 28.0;
+                let block_h = row_h * rows.len() as f32;
+                for (ri, (row_w, words)) in rows.into_iter().enumerate() {
+                    let row_y = y - block_h * 0.5 + row_h * (ri as f32 + 0.5);
+                    let mut cursor_x = center.x - row_w.min(max_w) * 0.5;
+                    for (w, g) in words {
+                        let gw = g.size().x;
+                        let gh = g.size().y;
+                        let pos = Pos2::new(cursor_x, row_y - gh * 0.5);
+                        if time_pos >= w.end_sec {
+                            painter.text(
+                                Pos2::new(cursor_x, row_y),
+                                egui::Align2::LEFT_CENTER,
+                                &w.text,
+                                font.clone(),
+                                sung_col,
+                            );
+                        } else if time_pos >= w.start_sec {
+                            let pill = Rect::from_min_size(
+                                Pos2::new(pos.x - 4.0, pos.y - 2.0),
+                                Vec2::new(gw + 8.0, gh + 4.0),
+                            );
+                            painter.rect_filled(pill, CornerRadius::same(4), pill_bg);
+                            painter.text(
+                                Pos2::new(cursor_x, row_y),
+                                egui::Align2::LEFT_CENTER,
+                                &w.text,
+                                font.clone(),
+                                Color32::from_rgb(0x20, 0x06, 0x2d),
+                            );
+                        } else {
+                            painter.text(
+                                Pos2::new(cursor_x, row_y),
+                                egui::Align2::LEFT_CENTER,
+                                &w.text,
+                                font.clone(),
+                                upcoming_col,
+                            );
+                        }
+                        cursor_x += gw + space_w;
+                    }
                 }
             } else {
                 painter.text(
