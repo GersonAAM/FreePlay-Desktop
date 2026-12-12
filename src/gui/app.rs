@@ -1859,11 +1859,7 @@ impl FreePlayGui {
                 }
                 self.notify("No volveremos a priorizar canciones así", ACCENT_CYAN);
             }
-            RowAction::Save(tr) => {
-                self.save_modal_track = Some(tr);
-                self.save_modal_new_pl.clear();
-                self.save_modal_error = None;
-            }
+            RowAction::Save(tr) => self.open_save_modal(tr),
             RowAction::DeleteFromLibrary(tr) => {
                 self.delete_song_modal = Some(tr);
             }
@@ -1881,6 +1877,13 @@ impl FreePlayGui {
                 }
             }
         }
+    }
+
+    /// Abre el dialogo para guardar una cancion en la biblioteca o una playlist.
+    fn open_save_modal(&mut self, tr: Track) {
+        self.save_modal_track = Some(tr);
+        self.save_modal_new_pl.clear();
+        self.save_modal_error = None;
     }
 
     fn show_playlist_context_menu(
@@ -2234,7 +2237,8 @@ impl FreePlayGui {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
         ui.add_space(10.0);
-        let text_w = ui.available_width();
+        let save_w = 30.0;
+        let text_w = (ui.available_width() - save_w - 6.0).max(0.0);
         ui.vertical(|ui| {
             ui.set_max_width(text_w);
             ui.add_space(16.0);
@@ -2262,6 +2266,12 @@ impl FreePlayGui {
                 .truncate(),
             );
         });
+        if icon_button(ui, Icon::Add, save_w, TEXT_SECONDARY, TEXT_PRIMARY)
+            .on_hover_text("Guardar en biblioteca o playlist")
+            .clicked()
+        {
+            self.open_save_modal((*tr).clone());
+        }
         if open {
             self.open_now_playing();
         }
@@ -3686,8 +3696,8 @@ impl FreePlayGui {
             (left, Rect::from_min_max(pos2(body.left(), right_top), body.max))
         };
 
-        let side = 280.0_f32.min(left.width() - 20.0).min(left.height() - 190.0).max(80.0);
-        let block_h = side + 180.0;
+        let side = 280.0_f32.min(left.width() - 20.0).min(left.height() - 230.0).max(80.0);
+        let block_h = side + 220.0;
         let y0 = (left.center().y - block_h / 2.0).max(left.top());
         let cover_rect = Rect::from_center_size(pos2(left.center().x, y0 + side / 2.0), Vec2::splat(side));
         {
@@ -3706,7 +3716,7 @@ impl FreePlayGui {
         let ctrl_w = side.max(320.0).min(left.width()).max(1.0);
         let ctrl = Rect::from_min_size(
             pos2(left.center().x - ctrl_w / 2.0, cover_rect.bottom() + 22.0),
-            vec2(ctrl_w, 170.0),
+            vec2(ctrl_w, 210.0),
         );
         ui.scope_builder(
             UiBuilder::new().max_rect(ctrl).layout(Layout::top_down(Align::Center)),
@@ -3727,6 +3737,15 @@ impl FreePlayGui {
                     ui.spacing_mut().item_spacing.x = gap;
                     self.transport_buttons(ui, 34.0, 56.0, Color32::WHITE, Color32::from_rgb(0x10, 0x10, 0x14), Color32::from_white_alpha(150));
                 });
+                if let Some(tr) = cur.clone() {
+                    ui.add_space(8.0);
+                    if soft_button(ui, "+  Guardar en playlist", false, Color32::WHITE)
+                        .on_hover_text("Guardar en biblioteca o playlist")
+                        .clicked()
+                    {
+                        self.open_save_modal((*tr).clone());
+                    }
+                }
             },
         );
 

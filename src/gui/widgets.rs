@@ -25,6 +25,7 @@ pub enum Icon {
     Mute,
     Back,
     Pin,
+    Add,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -160,6 +161,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 Stroke::NONE,
             ));
             painter.line_segment([pos2(c.x, mid_y), pos2(c.x, tip_y)], stroke);
+        }
+        Icon::Add => {
+            let r = s * 0.40;
+            let d = s * 0.18;
+            painter.circle_stroke(c, r, stroke);
+            painter.line_segment([pos2(c.x - d, c.y), pos2(c.x + d, c.y)], stroke);
+            painter.line_segment([pos2(c.x, c.y - d), pos2(c.x, c.y + d)], stroke);
         }
     }
 }
