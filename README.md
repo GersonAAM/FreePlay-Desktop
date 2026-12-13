@@ -18,6 +18,8 @@ La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. N
 - **Ecualizador en tiempo real:** 5 bandas (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`, de `-12 dB` a `+12 dB`) aplicadas al vuelo con el filtro `lavfi` de `mpv`. Incluye controles simplificados de graves, medios y agudos, y los presets `Plano`, `Bass Boost`, `Vocal` y `Agudos`.
 - **Visualizador FFT a 60 FPS:** barras simétricas y círculo de onda dibujados con `egui::Painter`. En Linux analiza el audio real del sistema con `parec` + `rustfft`; si `parec` no está disponible, muestra una animación aproximada basada en la actividad del reproductor.
 - **Controles de reproducción:** aleatorio, repetir (cola o una canción), cola de usuario, precarga de la siguiente pista y menú contextual por canción (agregar a la cola, guardar en playlist, cambiar portada, quitar de la playlist).
+- **Controles multimedia del sistema:** integración con MPRIS2 en Linux y SMTC en Windows. Las teclas multimedia del teclado, el panel del sistema y la pantalla de bloqueo controlan la reproducción (play/pausa, siguiente, anterior, saltos y volumen) y muestran título, artista y portada de la canción actual.
+- **Bandeja del sistema y notificaciones:** al cerrar la ventana la música sigue sonando y FreePlay queda en la bandeja, con un menú para mostrar la ventana, pausar, cambiar de canción o salir. Al cambiar de canción con la ventana en segundo plano aparece una notificación con título, artista y portada. Ambas opciones se pueden desactivar en Configuración → Escritorio. En GNOME, la bandeja requiere la extensión AppIndicator; sin bandeja, cerrar la ventana cierra la app. En Wayland la ventana se minimiza en lugar de ocultarse, porque el compositor no permite ocultarla.
 
 ### Atajos
 
@@ -133,9 +135,12 @@ cargo test
 | Contenido | Linux | Windows |
 | --- | --- | --- |
 | Base de datos (`musica.db`) y sesión (`session_cache.json`) | `~/.local/share/freeplay/` | `%APPDATA%\freeplay\` |
+| Preferencias de escritorio (`preferencias.json`) | `~/.local/share/freeplay/` | `%APPDATA%\freeplay\` |
 | Portadas personalizadas | `~/.local/share/freeplay/custom_covers/` | `%APPDATA%\freeplay\custom_covers\` |
 | Caché de miniaturas de YouTube | `~/.cache/freeplay/covers/` | `%LOCALAPPDATA%\freeplay\covers\` |
-| Pistas descargadas offline | `~/.local/share/termusic/offline/` | `%USERPROFILE%\.local\share\termusic\offline\` |
+| Pistas descargadas offline | `~/.local/share/freeplay/offline/` | `%APPDATA%\freeplay\offline\` |
+
+Las descargas hechas por versiones anteriores en `~/.local/share/termusic/offline/` se siguen leyendo, pero las nuevas se guardan en la carpeta `offline/` de FreePlay.
 
 Los cambios en el esquema de `musica.db` se aplican como migraciones aditivas (columnas nuevas con valor por defecto `NULL`), así que la base sigue siendo compatible con otras aplicaciones que la compartan.
 

@@ -444,14 +444,14 @@ fn capture_loop(
     let f_min = 28.0_f32;
     let f_max = 15500.0_f32;
     let ratio = f_max / f_min;
-    for i in 0..NUM_BANDS {
+    for (i, tilt) in band_tilt.iter_mut().enumerate() {
         let e0 = f_min * ratio.powf((i as f32) / (NUM_BANDS as f32));
         let e1 = f_min * ratio.powf(((i + 1) as f32) / (NUM_BANDS as f32));
         let lo = ((e0 / freq_bin_hz).floor() as usize).clamp(1, max_bin - 1);
         let hi = ((e1 / freq_bin_hz).ceil() as usize).clamp(lo + 1, max_bin);
         band_slices.push((lo, hi));
         let center_hz = (e0 * e1).sqrt();
-        band_tilt[i] = (center_hz / 110.0).powf(0.36).clamp(0.72, 3.4);
+        *tilt = (center_hz / 110.0).powf(0.36).clamp(0.72, 3.4);
     }
 
     let mut planner = FftPlanner::<f32>::new();

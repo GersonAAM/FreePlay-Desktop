@@ -1,0 +1,799 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense,
+    Stroke, UiBuilder, Vec2,
+};
+use tokio::sync::mpsc;
+
+use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
+use crate::core::preferences::DesktopPreferences;
+use crate::core::covers::{build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file};
+use crate::core::database::{
+    format_seconds, MusicDatabase, Playlist, PlaylistSort, Track,
+};
+use crate::core::lyrics::{
+    find_active_line_index, is_verified_lyrics_payload, parse_lyrics_payload, tag_verified_lyrics,
+    LyricsDocument, LyricsService,
+};
+use crate::core::player::{
+    AudioPlayer, LoopMode, PlayerEvent, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS,
+    EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
+};
+use crate::core::importer::{self, ImportSource, ImportedTracks};
+use crate::core::home::{self, HomeAlbum, HomeFeed};
+use crate::core::{net, share};
+use crate::core::recommender::{
+    artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext, RecommenderSettings,
+    WeightMode, DIM_DESCRIPTIONS, DIM_NAMES, NUM_DIMS,
+};
+use crate::core::audio_fft::ColorMode;
+use crate::core::youtube::{
+    is_youtube_url, rank_search_results, titulo_indica_letra, ResolvedStream, SearchCandidate, YouTubeService,
+};
+use crate::gui::covers::{CoverArt, CoverCache};
+use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
+use crate::gui::widgets::{
+    darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon, paint_playing_bars,
+    paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button, soft_shadow,
+    thin_slider, trunc_galley, Icon,
+};
+
+mod components;
+mod cover_actions;
+mod events;
+mod explore;
+mod layout;
+mod library;
+mod media_controls;
+mod notifications;
+mod modals;
+mod navigation;
+mod now_playing;
+mod player_bar;
+mod playback;
+mod search;
+mod settings;
+mod sidebar;
+mod theme;
+mod tray;
+
+use components::*;
+use media_controls::OsMediaControls;
+use notifications::TrackNotifier;
+use tray::{SystemTray, TrayCommand};
+use theme::*;
+
+const ROW_H: f32 = 58.0;
+/// Canciones que se piden a YouTube en cada bloque de resultados.
+const SEARCH_BLOCK: usize = 20;
+/// Canciones de Spotify/Apple Music que se buscan en YouTube a la vez al importar.
+const IMPORT_CONCURRENCY: usize = 4;
+/// Intervalos de repintado: animaciones fluidas, barra de progreso e inactivo.
+const REPAINT_ANIMATION: Duration = Duration::from_millis(16);
+const REPAINT_PLAYING: Duration = Duration::from_millis(250);
+const REPAINT_ROW_ANIMATION: Duration = Duration::from_millis(50);
+/// Cada cuanto se comprueba si el contenido del Inicio esta desactualizado.
+const HOME_RECHECK: Duration = Duration::from_secs(30 * 60);
+
+/// Modo edicion de una playlist: nombre, portada y orden de canciones.
+/// Los cambios de nombre y orden se aplican al pulsar Guardar.
+struct PlaylistEdit {
+    playlist_id: i64,
+    name: String,
+    tracks: Vec<Track>,
+    /// Orden con el que se abrio la edicion, para saber si se reordeno.
+    original_ids: Vec<i64>,
+    drag_from: Option<usize>,
+    drop_at: Option<usize>,
+}
+
+enum EditRowAction {
+    MoveUp(usize),
+    MoveDown(usize),
+    Remove(usize),
+}
+
+#[derive(Default)]
+struct ImportModal {
+    url: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Local,
+    Youtube,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    Explore,
+    Library,
+    Queue,
+    /// Vista inmersiva "Ahora Suena / Letras".
+    Lyrics,
+    Visualizer,
+    Playlist,
+    /// Album o sencillo de un artista, abierto desde el Inicio.
+    Album,
+    SearchResults,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+enum CoverTarget {
+    Song(Track),
+    Playlist(i64),
+}
+
+impl CoverTarget {
+    fn file_key(&self) -> String {
+        match self {
+            CoverTarget::Song(t) => format!("song_{}", t.youtube_id),
+            CoverTarget::Playlist(id) => format!("playlist_{id}"),
+        }
+    }
+}
+
+enum RowAction {
+    Play(usize),
+    Enqueue(Track),
+    Save(Track),
+    ChangeCover(Track),
+    ResetCover(Track),
+    RemoveFromPlaylist(i64),
+    Dislike(Track),
+    DeleteFromLibrary(Track),
+}
+
+enum PlaylistAction {
+    Play(i64),
+    ChangeCover(i64),
+    ResetCover(i64),
+    TogglePin(i64, bool),
+    Rename(i64, String),
+    Share(i64),
+    Delete(Playlist),
+}
+
+enum GuiEvent {
+    TrackFinished,
+    /// mpv no pudo reproducir la pista (archivo danado, URL caducada...).
+    PlaybackFailed {
+        track: Track,
+        message: String,
+    },
+    SearchDone {
+        token: u64,
+        label: String,
+        tracks: Vec<Track>,
+        is_playlist: bool,
+        /// Consulta de texto para pedir mas bloques; `None` si fue un enlace.
+        query: Option<String>,
+    },
+    SearchError {
+        token: u64,
+        err: String,
+    },
+    SearchMore {
+        token: u64,
+        tracks: Vec<Track>,
+    },
+    SearchMoreError {
+        token: u64,
+        err: String,
+    },
+    ImportProgress {
+        done: usize,
+        total: usize,
+    },
+    ImportDone {
+        playlist_id: i64,
+        name: String,
+        added: usize,
+        missing: usize,
+    },
+    ImportError(String),
+    StreamResolved {
+        token: u64,
+        seq: u64,
+        track: Track,
+        resolved: ResolvedStream,
+        start_at_sec: f64,
+    },
+    StreamError {
+        token: u64,
+        track_title: String,
+        err: String,
+    },
+    RadioDone {
+        token: u64,
+        recs: Vec<Track>,
+        scores: Vec<(String, DimScores)>,
+        auto_play: bool,
+    },
+    LyricsDone {
+        token: u64,
+        doc: LyricsDocument,
+    },
+    OfflineProgress {
+        done: usize,
+        total: usize,
+    },
+    OfflineComplete {
+        playlist_id: i64,
+        ok_count: usize,
+        total: usize,
+    },
+    CoverPicked {
+        target: CoverTarget,
+        result: Option<std::result::Result<PathBuf, String>>,
+    },
+    /// Contenido nuevo del Inicio; `None` si el guardado sigue vigente.
+    HomeFeedDone(Option<Box<HomeFeed>>),
+    /// Orden recibida desde los controles multimedia del sistema.
+    MediaControl(souvlaki::MediaControlEvent),
+    /// Orden recibida desde el icono de la bandeja.
+    Tray(TrayCommand),
+}
+
+/// Emisor de eventos hacia la interfaz que ademas la despierta, para que la
+/// GUI pueda quedarse quieta mientras no hay nada que pintar.
+#[derive(Clone)]
+struct EventTx {
+    tx: mpsc::UnboundedSender<GuiEvent>,
+    ctx: Arc<OnceLock<egui::Context>>,
+}
+
+impl EventTx {
+    fn send(&self, ev: GuiEvent) -> std::result::Result<(), mpsc::error::SendError<GuiEvent>> {
+        let res = self.tx.send(ev);
+        if let Some(ctx) = self.ctx.get() {
+            ctx.request_repaint();
+        }
+        res
+    }
+}
+
+/// Galerias de texto de la vista de letras, reutilizadas entre frames.
+struct LyricsLayoutCache {
+    youtube_id: String,
+    line_count: usize,
+    wrap_w: f32,
+    font_size: f32,
+    active: isize,
+    galleys: Vec<Arc<egui::Galley>>,
+}
+
+/// Modal de texto (crear o renombrar playlist).
+struct NameModal {
+    playlist_id: Option<i64>,
+    name: String,
+    /// Pedir el foco solo en el primer frame tras abrirlo.
+    focus_pending: bool,
+}
+
+struct FreePlayGui {
+    rt: tokio::runtime::Handle,
+    db: MusicDatabase,
+    yt: YouTubeService,
+    lyrics_service: LyricsService,
+    player: Arc<AudioPlayer>,
+    audio_engine: AudioCaptureEngine,
+    viz_state: GuiVisualizerState,
+    covers: CoverCache,
+    logo: Option<egui::TextureHandle>,
+    media_controls: Option<OsMediaControls>,
+    tray: Option<SystemTray>,
+    notifier: TrackNotifier,
+    prefs: DesktopPreferences,
+    /// La ventana esta oculta (o minimizada en Wayland) en la bandeja.
+    window_hidden: bool,
+    /// Se pidio salir de verdad: el cierre no se desvia a la bandeja.
+    quitting: bool,
+    /// Ya se aviso en esta sesion de que la app sigue en la bandeja.
+    tray_hint_shown: bool,
+    is_wayland: bool,
+
+    tx: EventTx,
+    rx: mpsc::UnboundedReceiver<GuiEvent>,
+    ui_ctx: Arc<OnceLock<egui::Context>>,
+
+    search_mode: SearchMode,
+    search_input: String,
+    active_view: ViewKind,
+    view_before_immersive: ViewKind,
+
+    new_playlist_modal: Option<NameModal>,
+    rename_playlist_modal: Option<NameModal>,
+    delete_playlist_modal: Option<Playlist>,
+    delete_song_modal: Option<Track>,
+    save_modal_track: Option<Track>,
+    save_modal_new_pl: String,
+    save_modal_error: Option<String>,
+
+    playlists: Arc<Vec<Playlist>>,
+    playlist_first_track: HashMap<i64, Track>,
+    custom_song_covers: HashMap<String, String>,
+    active_playlist_id: Option<i64>,
+    active_playlist_name: String,
+    displayed_tracks: Vec<Track>,
+    last_search_tracks: Vec<Track>,
+    last_search_label: String,
+    search_is_playlist: bool,
+    search_query: String,
+    search_token: u64,
+    search_has_more: bool,
+    search_loading_more: bool,
+    import_modal: Option<ImportModal>,
+    import_busy: bool,
+    playlist_edit: Option<PlaylistEdit>,
+
+    play_token: u64,
+    radio_token: u64,
+    auto_radio_enabled: bool,
+    radio_fetching: bool,
+    preloaded_target_id: Option<String>,
+    consecutive_errors: usize,
+    /// Pistas sin descargar saltadas seguidas en modo sin conexion.
+    offline_skips: usize,
+    /// Pista cuyo stream ya se reintento tras un error de reproduccion.
+    stream_retry_id: Option<String>,
+
+    lyrics_token: u64,
+    current_lyrics: Option<LyricsDocument>,
+    lyrics_loading: bool,
+    lyrics_offset_sec: f64,
+    lyrics_layout: Option<LyricsLayoutCache>,
+
+    downloading_playlists: HashSet<i64>,
+    status_banner: Option<(String, Color32, Instant)>,
+    last_session_save: Instant,
+    start_instant: Instant,
+    cached_status: PlayerStatus,
+
+    seek_drag: Option<f32>,
+    header_tint: Color32,
+    ambient: [Color32; 2],
+    /// Hay una transicion de color de fondo en curso (necesita repintado).
+    tint_animating: bool,
+    show_eq_detail: bool,
+    cover_dialog_open: bool,
+    settings_offline_songs: Vec<Track>,
+    rec_settings: RecommenderSettings,
+    /// Sub-puntajes de las canciones que propuso la radio, para aprender de ellas.
+    rec_scores: HashMap<String, DimScores>,
+    listening_now: Option<ActiveListen>,
+
+    home_feed: Arc<HomeFeed>,
+    home_loading: bool,
+    home_checked_at: Option<Instant>,
+    active_album: Option<HomeAlbum>,
+}
+
+/// Cancion que esta sonando, para medir cuanto se escucho al cambiar.
+struct ActiveListen {
+    track: Track,
+    started_at: f64,
+    /// Segundos escuchados en tramos anteriores (al reanudar la misma pista).
+    base_secs: f64,
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+impl FreePlayGui {
+    fn new(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<Self> {
+        let db = MusicDatabase::open_default()?;
+        let yt = YouTubeService::default_service();
+        let lyrics_service = LyricsService::new();
+        let (raw_tx, rx) = mpsc::unbounded_channel();
+        let ui_ctx = Arc::new(OnceLock::new());
+        let tx = EventTx {
+            tx: raw_tx,
+            ctx: ui_ctx.clone(),
+        };
+
+        let ev_tx = tx.clone();
+        let player = Arc::new(AudioPlayer::new(Arc::new(move |ev| {
+            let _ = ev_tx.send(match ev {
+                PlayerEvent::TrackFinished => GuiEvent::TrackFinished,
+                PlayerEvent::PlaybackError { track, message } => {
+                    GuiEvent::PlaybackFailed { track: *track, message }
+                }
+            });
+        }))?);
+
+        let act_player = player.clone();
+        let audio_engine = AudioCaptureEngine::new(Arc::new(move || {
+            act_player.get_audio_activity()
+        }));
+
+        let cached_status = player.get_status();
+        let covers = CoverCache::new(rt.clone());
+
+        let rec_settings = RecommenderSettings::load(&db.recommender_settings_path());
+        let prefs = DesktopPreferences::load(&db.preferences_path());
+        let home_feed = Arc::new(HomeFeed::load(&db.home_feed_path()));
+        let mut app = Self {
+            home_feed,
+            home_loading: false,
+            home_checked_at: None,
+            active_album: None,
+            rec_settings,
+            rec_scores: HashMap::new(),
+            listening_now: None,
+            rt,
+            db,
+            yt,
+            lyrics_service,
+            player,
+            audio_engine,
+            viz_state: GuiVisualizerState::default(),
+            covers,
+            logo: None,
+            media_controls: None,
+            tray: None,
+            notifier: TrackNotifier::default(),
+            prefs,
+            window_hidden: false,
+            quitting: false,
+            tray_hint_shown: false,
+            is_wayland: false,
+            tx,
+            rx,
+            ui_ctx,
+            search_mode: SearchMode::Youtube,
+            search_input: String::new(),
+            active_view: ViewKind::Explore,
+            view_before_immersive: ViewKind::Explore,
+            new_playlist_modal: None,
+            rename_playlist_modal: None,
+            delete_playlist_modal: None,
+            delete_song_modal: None,
+            save_modal_track: None,
+            save_modal_new_pl: String::new(),
+            save_modal_error: None,
+            playlists: Arc::new(Vec::new()),
+            playlist_first_track: HashMap::new(),
+            custom_song_covers: HashMap::new(),
+            active_playlist_id: None,
+            active_playlist_name: String::new(),
+            displayed_tracks: Vec::new(),
+            last_search_tracks: Vec::new(),
+            last_search_label: String::new(),
+            search_is_playlist: false,
+            search_query: String::new(),
+            search_token: 0,
+            search_has_more: false,
+            search_loading_more: false,
+            import_modal: None,
+            import_busy: false,
+            playlist_edit: None,
+            play_token: 0,
+            radio_token: 0,
+            auto_radio_enabled: false,
+            radio_fetching: false,
+            preloaded_target_id: None,
+            consecutive_errors: 0,
+            offline_skips: 0,
+            stream_retry_id: None,
+            lyrics_token: 0,
+            current_lyrics: None,
+            lyrics_loading: false,
+            lyrics_offset_sec: 0.0,
+            lyrics_layout: None,
+            downloading_playlists: HashSet::new(),
+            status_banner: None,
+            last_session_save: Instant::now(),
+            start_instant: Instant::now(),
+            cached_status,
+            seek_drag: None,
+            header_tint: darken(ACCENT_PRIMARY, 0.35),
+            ambient: [PAL_PLUM, PAL_BASE],
+            tint_animating: false,
+            show_eq_detail: false,
+            cover_dialog_open: false,
+            settings_offline_songs: Vec::new(),
+        };
+
+        app.refresh_playlists();
+        app.reload_custom_covers();
+        app.load_library_tracks("");
+        app.active_view = ViewKind::Explore;
+        app.restore_session();
+
+        if let Some(q) = initial_query {
+            let trimmed = q.trim().to_string();
+            if !trimmed.is_empty() {
+                app.search_input = trimmed.clone();
+                app.trigger_youtube_search(trimmed);
+            }
+        }
+
+        Ok(app)
+    }
+
+    fn notify(&mut self, msg: &str, color: Color32) {
+        self.status_banner = Some((
+            msg.to_string(),
+            color,
+            Instant::now() + Duration::from_secs(4),
+        ));
+    }
+
+    fn sync_capture_engine(&self) {
+        let viz_on =
+            self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke;
+        if viz_on {
+            self.audio_engine.start();
+        } else {
+            self.audio_engine.stop();
+        }
+    }
+
+    fn refresh_playlists(&mut self) {
+        if let Ok(pls) = self.db.list_playlists() {
+            self.playlist_first_track = self.db.playlist_first_tracks().unwrap_or_default();
+            self.playlists = Arc::new(pls);
+        }
+    }
+
+    /// Vuelve a cargar la lista visible si muestra la biblioteca o la playlist
+    /// indicada (tras guardar o borrar canciones).
+    fn refresh_visible_collection(&mut self, changed_playlist: Option<i64>) {
+        match self.active_view {
+            ViewKind::Library | ViewKind::Explore => self.load_library_tracks(""),
+            ViewKind::Playlist => {
+                let same = changed_playlist.is_none() || self.active_playlist_id == changed_playlist;
+                if let (true, Some(id)) = (same, self.active_playlist_id) {
+                    if let Some(pl) = self.db.get_playlist(id).ok().flatten() {
+                        let mut tracks = self.db.get_playlist_songs(pl.id, "").unwrap_or_default();
+                        let _ = self.db.hydrate_local_paths(&mut tracks);
+                        self.displayed_tracks = tracks;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_library_tracks(&mut self, filter: &str) {
+        let mut tracks = self.db.get_all_songs(filter).unwrap_or_default();
+        let _ = self.db.hydrate_local_paths(&mut tracks);
+        self.displayed_tracks = tracks;
+    }
+
+    fn load_library(&mut self, filter: &str) {
+        self.active_view = ViewKind::Library;
+        self.active_playlist_id = None;
+        self.active_playlist_name.clear();
+        self.load_library_tracks(filter);
+        self.sync_capture_engine();
+    }
+
+    fn load_playlist(&mut self, pl: &Playlist, filter: &str) {
+        self.active_view = ViewKind::Playlist;
+        self.active_playlist_id = Some(pl.id);
+        self.active_playlist_name = pl.nombre.clone();
+        let mut tracks = self.db.get_playlist_songs(pl.id, filter).unwrap_or_default();
+        let _ = self.db.hydrate_local_paths(&mut tracks);
+        self.displayed_tracks = tracks;
+        self.sync_capture_engine();
+    }
+
+    fn load_queue(&mut self) {
+        self.active_view = ViewKind::Queue;
+        self.displayed_tracks = self.player.queue();
+        self.sync_capture_engine();
+    }
+
+    /// Guarda la sesion en segundo plano para no bloquear la interfaz.
+    fn save_session(&mut self) {
+        let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
+        self.rt.spawn_blocking(self.db.session_writer(state));
+        self.last_session_save = Instant::now();
+    }
+
+    fn restore_session(&mut self) {
+        let Some(data) = self.db.load_session_state() else {
+            return;
+        };
+        net::set_offline(data.offline_mode);
+        self.player.set_volume_and_mute(data.volume, data.muted);
+        self.player.set_shuffle_and_loop(
+            data.shuffle,
+            LoopMode::from_str_lossy(&data.loop_mode),
+        );
+        if data.eq_gains.len() == 5 {
+            let gains = [
+                data.eq_gains[0],
+                data.eq_gains[1],
+                data.eq_gains[2],
+                data.eq_gains[3],
+                data.eq_gains[4],
+            ];
+            let preset = if data.eq_preset.is_empty() {
+                "Personalizado"
+            } else {
+                &data.eq_preset
+            };
+            self.player.set_eq_gains(gains, preset);
+        }
+        self.auto_radio_enabled = data.auto_radio;
+        let mut items: Vec<QueueItem> = data
+            .queue
+            .into_iter()
+            .filter_map(|e| e.into_track())
+            .map(|(tr, src)| QueueItem {
+                track: tr,
+                source: QueueSource::from_str_lossy(&src),
+            })
+            .collect();
+        for item in items.iter_mut() {
+            item.track.refresh_local_ok();
+        }
+        if items.is_empty() {
+            return;
+        }
+        let ctx_tracks: Vec<Track> = data
+            .unshuffled_context
+            .into_iter()
+            .filter_map(|e| e.into_track().map(|(t, _)| t))
+            .collect();
+        let idx = if data.current_index >= 0 {
+            data.current_index as usize
+        } else {
+            0
+        };
+        if let Some(chosen) =
+            self.player
+                .restore_session_queue(items, idx, ctx_tracks, data.position_sec)
+        {
+            if let Ok(Some(raw)) = self.db.get_song_lyrics(&chosen.youtube_id) {
+                if is_verified_lyrics_payload(Some(&raw)) {
+                    self.current_lyrics = Some(parse_lyrics_payload(
+                        &chosen.youtube_id,
+                        &raw,
+                        chosen.duracion as f64,
+                        "Offline",
+                    ));
+                }
+            }
+            self.cached_status = self.player.get_status();
+        }
+    }
+
+    /// Pide el siguiente repintado segun lo que hay en pantalla: 60 FPS solo
+    /// con el visualizador o las letras animadas sonando, ~4 FPS para la barra
+    /// de progreso y, en pausa, solo ante eventos o entrada del usuario.
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        let playing = self.cached_status.is_playing;
+        // Cargando o arrancando una pista: hay que seguir consultando el estado.
+        let active = self.cached_status.current_track.is_some() && !self.cached_status.is_paused;
+        let animated_view = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+        if playing && animated_view {
+            ctx.request_repaint_after(REPAINT_ANIMATION);
+        } else if playing || active {
+            ctx.request_repaint_after(REPAINT_PLAYING);
+        }
+        // Transicion de colores de fondo en curso.
+        if self.tint_animating {
+            ctx.request_repaint_after(REPAINT_ANIMATION);
+        }
+        if let Some((_, _, exp)) = &self.status_banner {
+            ctx.request_repaint_after(exp.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
+impl eframe::App for FreePlayGui {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _ = self.ui_ctx.set(ctx.clone());
+        self.process_events();
+        self.covers.poll(ctx);
+        self.handle_close_request(ctx);
+        self.schedule_repaint(ctx);
+
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.toggle_pause_or_resume();
+        }
+
+        let now_t = self.start_instant.elapsed().as_secs_f32();
+        let (smooth_track, smooth_pos, _, _) = self.player.get_smooth_playback_state();
+
+        self.render_player_bar(ctx);
+        self.render_sidebar(ctx);
+        self.render_central(ctx, now_t, smooth_track.as_deref(), smooth_pos);
+        self.render_modals(ctx);
+        self.render_toast(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.media_controls = None;
+        self.tray = None;
+        self.close_listening();
+        // Al salir se escribe en este hilo: el runtime puede cerrarse antes.
+        let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
+        (self.db.session_writer(state))();
+        self.audio_engine.stop();
+        self.player.shutdown();
+    }
+}
+
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
+
+fn decode_logo() -> Option<image::RgbaImage> {
+    image::load_from_memory(LOGO_PNG).ok().map(|img| img.to_rgba8())
+}
+
+pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<()> {
+    let logo = decode_logo();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_title("FreePlay Desktop")
+        .with_app_id("freeplay-desktop");
+    if let Some(img) = &logo {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: img.as_raw().clone(),
+            width: img.width(),
+            height: img.height(),
+        });
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    let mut app = FreePlayGui::new(rt, initial_query)?;
+    eframe::run_native(
+        "FreePlay Desktop",
+        options,
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx);
+            let _ = app.ui_ctx.set(cc.egui_ctx.clone());
+            let window = native_window_handle(cc);
+            app.is_wayland = window.is_wayland;
+            app.media_controls = OsMediaControls::new(window.hwnd, app.tx.clone());
+            app.tray = SystemTray::new(&app.rt, app.tx.clone(), logo.as_ref());
+            if let Some(img) = logo {
+                let size = [img.width() as usize, img.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                app.logo = Some(cc.egui_ctx.load_texture("app_logo", color, egui::TextureOptions::LINEAR));
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Error en GUI eframe: {e}"))
+}
+
+struct NativeWindow {
+    /// HWND de la ventana principal, requerido por SMTC en Windows.
+    hwnd: Option<*mut std::ffi::c_void>,
+    is_wayland: bool,
+}
+
+fn native_window_handle(cc: &eframe::CreationContext<'_>) -> NativeWindow {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let raw = cc.window_handle().ok().map(|h| h.as_raw());
+    let hwnd = match raw {
+        #[cfg(windows)]
+        Some(RawWindowHandle::Win32(h)) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    };
+    NativeWindow {
+        hwnd,
+        is_wayland: matches!(raw, Some(RawWindowHandle::Wayland(_))),
+    }
+}

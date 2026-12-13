@@ -328,8 +328,12 @@ pub fn titulo_indica_letra(titulo: &str) -> bool {
 }
 
 /// Ordena resultados por niveles jerarquicos:
-/// 1. Verificado + con letra, 2. Verificado sin letra,
-/// 3. No oficial + con letra, 4. No oficial sin letra.
+///
+/// 1. Verificado + con letra.
+/// 2. Verificado sin letra.
+/// 3. No oficial + con letra.
+/// 4. No oficial sin letra.
+///
 /// Dentro de cada nivel se desempata por vistas (mayor a menor) y luego por el
 /// orden original de YouTube. Los resultados que no coinciden con la consulta
 /// quedan al final, despues de los cuatro niveles.
@@ -1391,7 +1395,7 @@ mod tests {
             467,
             "https://www.youtube.com/watch?v=def11122233",
         );
-        assert!(es_pista_clon(&clone, &[orig.clone()], 0.72));
+        assert!(es_pista_clon(&clone, std::slice::from_ref(&orig), 0.72));
         assert!(!es_pista_clon(&other, &[orig], 0.72));
     }
 

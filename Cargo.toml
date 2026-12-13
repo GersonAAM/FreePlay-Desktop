@@ -26,6 +26,15 @@ strsim = "0.11"
 tokio = { version = "1.43", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }
 unicode-normalization = "0.1"
 url = "2.5"
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+raw-window-handle = "0.6"
+notify-rust = { version = "~4.18", default-features = false, features = ["z-with-tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3.9"
 
 [profile.release]
 opt-level = 3

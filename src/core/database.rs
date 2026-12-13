@@ -1148,6 +1148,13 @@ impl MusicDatabase {
             .join("recomendaciones.json")
     }
 
+    pub fn preferences_path(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("preferencias.json")
+    }
+
     pub fn home_feed_path(&self) -> PathBuf {
         self.db_path
             .parent()

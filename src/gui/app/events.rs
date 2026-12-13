@@ -1,0 +1,236 @@
+use super::*;
+
+impl FreePlayGui {
+    pub(super) fn process_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                GuiEvent::MediaControl(cmd) => self.handle_media_control(cmd),
+                GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
+                GuiEvent::HomeFeedDone(feed) => {
+                    self.home_loading = false;
+                    if let Some(feed) = feed {
+                        self.home_feed = Arc::new(*feed);
+                    }
+                }
+                GuiEvent::PlaybackFailed { track, message } => {
+                    self.handle_playback_failure(track, message);
+                    if self.active_view == ViewKind::Queue {
+                        self.load_queue();
+                    }
+                }
+                GuiEvent::TrackFinished => {
+                    self.close_listening();
+                    if let Some(nxt) = self.player.step_next(false) {
+                        self.start_playback(nxt, 0.0);
+                        self.maybe_replenish_radio();
+                    } else {
+                        self.continue_with_radio();
+                    }
+                    if self.active_view == ViewKind::Queue {
+                        self.load_queue();
+                    }
+                }
+                GuiEvent::SearchDone {
+                    token,
+                    label,
+                    tracks,
+                    is_playlist,
+                    query,
+                } => {
+                    // Una busqueda anterior que llega tarde no pisa la actual.
+                    if token != self.search_token {
+                        continue;
+                    }
+                    let count = tracks.len();
+                    self.search_has_more = query.is_some() && count >= SEARCH_BLOCK;
+                    self.search_query = query.unwrap_or_default();
+                    self.search_loading_more = false;
+                    self.last_search_label = label;
+                    self.last_search_tracks = tracks.clone();
+                    self.search_is_playlist = is_playlist;
+                    self.displayed_tracks = tracks;
+                    self.active_view = ViewKind::SearchResults;
+                    self.sync_capture_engine();
+                    self.notify(&format!("{count} resultados encontrados"), ACCENT_GREEN);
+                }
+                GuiEvent::SearchError { token, err } => {
+                    if token == self.search_token {
+                        self.notify(&format!("Error de busqueda: {err}"), ACCENT_RED);
+                    }
+                }
+                GuiEvent::SearchMore { token, tracks } => {
+                    if token == self.search_token {
+                        self.search_loading_more = false;
+                        self.search_has_more = tracks.len() >= SEARCH_BLOCK;
+                        let seen: HashSet<String> =
+                            self.last_search_tracks.iter().map(|t| t.youtube_id.clone()).collect();
+                        let fresh: Vec<Track> =
+                            tracks.into_iter().filter(|t| !seen.contains(&t.youtube_id)).collect();
+                        if fresh.is_empty() {
+                            self.search_has_more = false;
+                        }
+                        self.last_search_tracks.extend(fresh.iter().cloned());
+                        if self.active_view == ViewKind::SearchResults {
+                            self.displayed_tracks.extend(fresh);
+                        }
+                    }
+                }
+                GuiEvent::SearchMoreError { token, err } => {
+                    if token == self.search_token {
+                        self.search_loading_more = false;
+                        self.search_has_more = false;
+                        self.notify(&format!("No se pudieron cargar mas resultados: {err}"), ACCENT_RED);
+                    }
+                }
+                GuiEvent::ImportProgress { done, total } => {
+                    self.notify(&format!("Buscando canciones en YouTube: {done}/{total}"), ACCENT_CYAN);
+                }
+                GuiEvent::ImportDone {
+                    playlist_id,
+                    name,
+                    added,
+                    missing,
+                } => {
+                    self.import_busy = false;
+                    self.refresh_playlists();
+                    let immersive = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+                    if !immersive {
+                        if let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() {
+                            self.load_playlist(&pl, "");
+                        }
+                    }
+                    let msg = if missing > 0 {
+                        format!("'{name}' importada: {added} canciones ({missing} no encontradas)")
+                    } else {
+                        format!("'{name}' importada: {added} canciones")
+                    };
+                    self.notify(&msg, ACCENT_GREEN);
+                }
+                GuiEvent::ImportError(e) => {
+                    self.import_busy = false;
+                    self.notify(&format!("No se pudo importar: {e}"), ACCENT_RED);
+                }
+                GuiEvent::StreamResolved {
+                    token,
+                    seq,
+                    mut track,
+                    resolved,
+                    start_at_sec,
+                } => {
+                    if token == self.play_token
+                        && self
+                            .player
+                            .start_resolved_stream(&mut track, &resolved, start_at_sec, seq)
+                    {
+                        self.consecutive_errors = 0;
+                        self.open_listening(&track);
+                        self.maybe_replenish_radio();
+                    }
+                }
+                GuiEvent::StreamError {
+                    token,
+                    track_title,
+                    err,
+                } => {
+                    if token == self.play_token {
+                        self.consecutive_errors += 1;
+                        self.notify(&format!("Error '{track_title}': {err}"), ACCENT_RED);
+                        if self.consecutive_errors < 3 {
+                            self.next_track();
+                        }
+                    }
+                }
+                GuiEvent::RadioDone {
+                    token,
+                    recs,
+                    scores,
+                    auto_play,
+                } => {
+                    self.radio_fetching = false;
+                    if token == self.radio_token && self.auto_radio_enabled {
+                        if self.rec_scores.len() > 500 {
+                            self.rec_scores.clear();
+                        }
+                        self.rec_scores.extend(scores);
+                        let added = self.player.enqueue_radio(&recs);
+                        if auto_play && added > 0 {
+                            if let Some(nxt) = self.player.step_next(false) {
+                                self.start_playback(nxt, 0.0);
+                            }
+                        }
+                        if self.active_view == ViewKind::Queue {
+                            self.load_queue();
+                        }
+                    }
+                }
+                GuiEvent::LyricsDone { token, doc } => {
+                    if token == self.lyrics_token {
+                        self.lyrics_loading = false;
+                        self.current_lyrics = Some(doc);
+                    }
+                }
+                GuiEvent::OfflineProgress { done, total } => {
+                    self.notify(&format!("Offline: {done}/{total}"), ACCENT_CYAN);
+                }
+                GuiEvent::OfflineComplete {
+                    playlist_id,
+                    ok_count,
+                    total,
+                } => {
+                    self.downloading_playlists.remove(&playlist_id);
+                    self.refresh_playlists();
+                    if self.active_view == ViewKind::Playlist
+                        && self.active_playlist_id == Some(playlist_id)
+                    {
+                        if let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() {
+                            self.load_playlist(&pl, "");
+                        }
+                    }
+                    self.notify(
+                        &format!("Offline completado: {ok_count}/{total}"),
+                        ACCENT_GREEN,
+                    );
+                    if self.active_view == ViewKind::Settings {
+                        self.reload_settings_lists();
+                    }
+                }
+                GuiEvent::CoverPicked { target, result } => {
+                    self.cover_dialog_open = false;
+                    match result {
+                        None => {}
+                        Some(Ok(path)) => self.apply_custom_cover(target, &path),
+                        Some(Err(e)) => {
+                            self.notify(&format!("No se pudo usar la imagen: {e}"), ACCENT_RED)
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, _, exp)) = &self.status_banner {
+            if Instant::now() >= *exp {
+                self.status_banner = None;
+            }
+        }
+
+        let status = self.player.get_status();
+        if status.is_playing && self.last_session_save.elapsed() >= Duration::from_secs(15) {
+            self.save_session();
+        }
+        if status.is_playing && status.progress_ratio >= 0.80 && !net::is_offline() {
+            if let Some(nxt) = self.player.peek_next_track(false) {
+                if self.preloaded_target_id.as_deref() != Some(&nxt.youtube_id) {
+                    self.preloaded_target_id = Some(nxt.youtube_id.clone());
+                    let yt = self.yt.clone();
+                    self.rt.spawn(async move {
+                        let _ = yt.preload_stream(&nxt).await;
+                    });
+                }
+            }
+        }
+        self.cached_status = status;
+        self.sync_media_controls();
+        self.sync_tray();
+        self.notify_track_change();
+    }
+}

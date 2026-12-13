@@ -6,6 +6,7 @@ pub mod importer;
 pub mod lyrics;
 pub mod net;
 pub mod player;
+pub mod preferences;
 pub mod recommender;
 pub mod share;
 pub mod sync;

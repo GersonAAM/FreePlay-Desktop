@@ -621,9 +621,7 @@ mod tests {
         let total: f64 = s.dims.iter().map(|d| d.weight).sum();
         assert!((total - 100.0).abs() < 1e-6, "{total}");
         assert!((s.effective_share(0) - 0.95).abs() < 1e-9);
-        for i in 1..NUM_DIMS {
-            assert!(s.dims[i].weight >= 0.0);
-        }
+        assert!(s.dims[1..].iter().all(|d| d.weight >= 0.0));
     }
 
     #[test]

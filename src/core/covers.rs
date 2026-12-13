@@ -143,14 +143,14 @@ pub fn import_custom_cover(src: &Path, key: &str) -> Result<PathBuf> {
 
 /// `true` si `path` es un archivo regular (no un enlace simbolico) que vive
 /// realmente dentro de `custom_covers/`, una vez resueltos `..` y enlaces.
-fn is_inside_custom_covers(path: &Path) -> bool {
+fn is_inside_dir(base: &Path, path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.file_type().is_file() {
         return false;
     }
-    let (Ok(base), Ok(target)) = (fs::canonicalize(custom_covers_dir()), fs::canonicalize(path)) else {
+    let (Ok(base), Ok(target)) = (fs::canonicalize(base), fs::canonicalize(path)) else {
         return false;
     };
     target.parent() == Some(base.as_path())
@@ -158,9 +158,12 @@ fn is_inside_custom_covers(path: &Path) -> bool {
 
 /// Borra una portada personalizada solo si vive dentro de `custom_covers/`.
 pub fn remove_custom_cover_file(path: &str) {
-    let p = Path::new(path);
-    if is_inside_custom_covers(p) {
-        let _ = fs::remove_file(p);
+    remove_file_inside(&custom_covers_dir(), Path::new(path));
+}
+
+fn remove_file_inside(base: &Path, path: &Path) {
+    if is_inside_dir(base, path) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -350,22 +353,24 @@ mod tests {
 
     #[test]
     fn remove_rechaza_rutas_fuera_de_custom_covers() {
-        let base = custom_covers_dir();
+        let root = std::env::temp_dir().join(format!("fp_covers_test_{}", std::process::id()));
+        let base = root.join("custom_covers");
         fs::create_dir_all(&base).unwrap();
-        let name = format!("fp_outside_{}.txt", std::process::id());
-        let outside = app_data_dir().join(&name);
+        let name = "fp_outside.txt";
+        let outside = root.join(name);
         fs::write(&outside, b"x").unwrap();
         // Lexicamente empieza por custom_covers/, pero apunta fuera.
-        let sneaky = base.join("..").join(&name);
+        let sneaky = base.join("..").join(name);
         assert!(sneaky.starts_with(&base));
-        remove_custom_cover_file(&sneaky.to_string_lossy());
+        remove_file_inside(&base, &sneaky);
         assert!(outside.is_file());
-        let _ = fs::remove_file(&outside);
 
-        let inside = base.join(format!("fp_test_{}.jpg", std::process::id()));
+        let inside = base.join("fp_test.jpg");
         fs::write(&inside, b"x").unwrap();
-        remove_custom_cover_file(&inside.to_string_lossy());
+        remove_file_inside(&base, &inside);
         assert!(!inside.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
