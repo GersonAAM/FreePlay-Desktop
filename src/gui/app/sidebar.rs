@@ -59,7 +59,6 @@ impl FreePlayGui {
                         }
                         if nav_item(ui, "Visualizador", self.active_view == ViewKind::Visualizer) {
                             self.active_view = ViewKind::Visualizer;
-                            self.sync_capture_engine();
                         }
 
                         ui.add_space(16.0);

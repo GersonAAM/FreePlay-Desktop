@@ -81,6 +81,8 @@ const REPAINT_ANIMATION: Duration = Duration::from_millis(16);
 const REPAINT_PLAYING: Duration = Duration::from_millis(250);
 /// Con la ventana oculta solo hay que seguir el estado del reproductor.
 const REPAINT_HIDDEN: Duration = Duration::from_secs(1);
+/// Margen sin sonido (cargando la siguiente) antes de detener la captura.
+const CAPTURE_GRACE: Duration = Duration::from_secs(5);
 /// Canciones de «Agregadas recientemente» en el Inicio.
 const HOME_RECENT: usize = 12;
 /// Cada cuanto se comprueba si el contenido del Inicio esta desactualizado.
@@ -308,6 +310,8 @@ struct FreePlayGui {
     player: Arc<AudioPlayer>,
     audio_engine: AudioCaptureEngine,
     viz_state: GuiVisualizerState,
+    /// Ultimo frame en el que habia musica sonando.
+    last_playing: Option<Instant>,
     covers: CoverCache,
     logo: Option<egui::TextureHandle>,
     media_controls: Option<OsMediaControls>,
@@ -469,6 +473,7 @@ impl FreePlayGui {
             player,
             audio_engine,
             viz_state: GuiVisualizerState::default(),
+            last_playing: None,
             covers,
             logo: None,
             media_controls: None,
@@ -565,10 +570,22 @@ impl FreePlayGui {
         ));
     }
 
-    fn sync_capture_engine(&self) {
-        let viz_on =
-            self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke;
-        if viz_on {
+    /// El visualizador muestra el espectro (el karaoke no usa la captura).
+    fn spectrum_view(&self) -> bool {
+        self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke
+    }
+
+    /// Captura audio solo mientras el espectro esta a la vista y hay musica en
+    /// marcha. Se llama en cada frame: repetir el mismo estado no hace nada.
+    fn sync_capture_engine(&mut self, ctx: &egui::Context) {
+        if self.cached_status.is_playing {
+            self.last_playing = Some(Instant::now());
+        }
+        // Entre canciones (cargando) se mantiene un poco, para no reiniciar
+        // `parec`; al acabar la cola se detiene.
+        let active = !self.cached_status.is_paused
+            && self.last_playing.is_some_and(|at| at.elapsed() < CAPTURE_GRACE);
+        if self.spectrum_view() && active && !self.window_invisible(ctx) {
             self.audio_engine.start();
         } else {
             self.audio_engine.stop();
@@ -632,7 +649,6 @@ impl FreePlayGui {
         self.active_view = ViewKind::Explore;
         self.active_playlist_id = None;
         self.load_tracks(same, |db| db.recent_songs(HOME_RECENT).unwrap_or_default());
-        self.sync_capture_engine();
     }
 
     fn load_library(&mut self, filter: &str) {
@@ -642,7 +658,6 @@ impl FreePlayGui {
         self.active_playlist_name.clear();
         let filter = filter.to_string();
         self.load_tracks(same, move |db| db.get_all_songs(&filter).unwrap_or_default());
-        self.sync_capture_engine();
     }
 
     fn load_playlist(&mut self, pl: &Playlist, filter: &str) {
@@ -652,13 +667,11 @@ impl FreePlayGui {
         self.active_playlist_name = pl.nombre.clone();
         let (id, filter) = (pl.id, filter.to_string());
         self.load_tracks(same, move |db| db.get_playlist_songs(id, &filter).unwrap_or_default());
-        self.sync_capture_engine();
     }
 
     fn load_queue(&mut self) {
         self.active_view = ViewKind::Queue;
         self.set_displayed_tracks(self.player.queue());
-        self.sync_capture_engine();
     }
 
     /// Guarda la sesion en segundo plano para no bloquear la interfaz.
@@ -753,7 +766,9 @@ impl FreePlayGui {
             return;
         }
         let animated_view = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
-        if playing && animated_view {
+        // Al pausar, las barras terminan de caer antes de dejar de repintar.
+        let settling = self.spectrum_view() && !self.viz_state.physics.is_settled();
+        if (playing && animated_view) || settling {
             ctx.request_repaint_after(REPAINT_ANIMATION);
         } else if playing || active {
             ctx.request_repaint_after(REPAINT_PLAYING);
@@ -790,6 +805,7 @@ impl eframe::App for FreePlayGui {
         self.render_modals(ctx);
         self.render_toast(ctx);
         // Al final: las vistas deciden en este frame si hay algo que animar.
+        self.sync_capture_engine(ctx);
         self.schedule_repaint(ctx);
     }
 

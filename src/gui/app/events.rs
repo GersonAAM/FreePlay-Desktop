@@ -71,7 +71,6 @@ impl FreePlayGui {
                     self.search_is_playlist = is_playlist;
                     self.set_displayed_tracks(tracks);
                     self.active_view = ViewKind::SearchResults;
-                    self.sync_capture_engine();
                     self.notify(&format!("{count} resultados encontrados"), ACCENT_GREEN);
                 }
                 GuiEvent::SearchError { token, err } => {

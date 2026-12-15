@@ -1,19 +1,23 @@
 use std::f32::consts::PI;
+use std::sync::Arc;
+use std::time::Instant;
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::epaint::{PathShape, PathStroke};
+use eframe::egui::{Align2, Color32, CornerRadius, FontId, Galley, Painter, Pos2, Rect, Stroke, Ui, Vec2};
 
 use crate::core::audio_fft::{
     hsv_to_rgb, resolve_spectrum_rgb, ColorMode, ShapeMode, SolidColorPreset, SpectrumPhysics,
     SpectrumSnapshot, NUM_BANDS,
 };
 use crate::core::database::Track;
-use crate::core::lyrics::{find_active_line_index, LyricsDocument};
+use crate::core::lyrics::{find_active_line_index, LyricWord, LyricsDocument};
 
 pub struct GuiVisualizerState {
     pub shape_mode: ShapeMode,
     pub color_mode: ColorMode,
     pub solid_preset: SolidColorPreset,
     pub physics: SpectrumPhysics,
+    last_step: Option<Instant>,
 }
 
 impl Default for GuiVisualizerState {
@@ -23,7 +27,19 @@ impl Default for GuiVisualizerState {
             color_mode: ColorMode::Frecuencias,
             solid_preset: SolidColorPreset::Lavanda,
             physics: SpectrumPhysics::default(),
+            last_step: None,
         }
+    }
+}
+
+impl GuiVisualizerState {
+    /// Mueve el espectro el tiempo real pasado desde la ultima vez, con un tope
+    /// para que no salte al volver a la vista.
+    pub fn advance(&mut self, snap: &SpectrumSnapshot) {
+        let now = Instant::now();
+        let dt = self.last_step.map_or(1.0 / 60.0, |at| (now - at).as_secs_f32().min(0.1));
+        self.last_step = Some(now);
+        self.physics.step(snap, dt);
     }
 }
 
@@ -36,7 +52,7 @@ fn lerp_band(arr: &[f32; NUM_BANDS], t: f32) -> f32 {
 }
 
 pub fn paint_visualizer(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     rect: Rect,
     state: &GuiVisualizerState,
     snap: &SpectrumSnapshot,
@@ -53,7 +69,6 @@ pub fn paint_visualizer(
         ShapeMode::Bars => paint_symmetric_bars(&painter, rect, state, snap, now_t),
         ShapeMode::Circle => paint_circle_wave(&painter, rect, state, snap, now_t),
         ShapeMode::Karaoke => paint_karaoke_lyrics(
-            ui,
             &painter,
             rect,
             track,
@@ -140,14 +155,14 @@ fn paint_circle_wave(
 
     let base_r = max_r * (0.56 + 0.10 * state.physics.smooth_bass);
     let max_disp = max_r * 0.28;
-    let steps = 240usize;
+    const STEPS: usize = 240;
 
-    let mut outer_pts = Vec::with_capacity(steps + 1);
-    let mut inner_pts = Vec::with_capacity(steps + 1);
-    let mut colors = Vec::with_capacity(steps + 1);
+    let mut outer_pts = Vec::with_capacity(STEPS);
+    let mut inner_pts = Vec::with_capacity(STEPS);
+    let mut colors = [Color32::TRANSPARENT; STEPS];
 
-    for i in 0..=steps {
-        let theta = -PI + (2.0 * PI * ((i % steps) as f32)) / (steps as f32);
+    for (i, color) in colors.iter_mut().enumerate() {
+        let theta = -PI + (2.0 * PI * (i as f32)) / (STEPS as f32);
         let quad_phase = (theta * 2.0 + PI).rem_euclid(2.0 * PI) - PI;
         let u_sym = quad_phase.abs() / PI;
         let radial_e = lerp_band(&state.physics.smooth_bands, u_sym);
@@ -175,27 +190,58 @@ fn paint_circle_wave(
 
         outer_pts.push(p_out);
         inner_pts.push(p_in);
-        colors.push(col);
+        *color = col;
 
-        if i < steps && i % 4 == 0 && radial_e >= 0.24 {
+        if i % 4 == 0 && radial_e >= 0.24 {
             painter.line_segment([p_in, p_out], Stroke::new(1.5_f32, col));
         }
     }
 
-    for i in 0..steps {
-        painter.line_segment(
-            [outer_pts[i], outer_pts[i + 1]],
-            Stroke::new(2.5_f32, colors[i]),
-        );
-        painter.line_segment(
-            [inner_pts[i], inner_pts[i + 1]],
-            Stroke::new(1.5_f32, colors[i].gamma_multiply(0.65)),
-        );
+    // Cada onda es una sola linea cerrada; el color sale del angulo del vertice.
+    let by_angle = move |pos: Pos2, fade: f32| {
+        let turn = ((pos - center).angle() + PI) / (2.0 * PI);
+        colors[(turn * STEPS as f32).round() as usize % STEPS].gamma_multiply(fade)
+    };
+    painter.add(PathShape::closed_line(
+        outer_pts,
+        PathStroke::new_uv(2.5_f32, move |_, pos| by_angle(pos, 1.0)),
+    ));
+    painter.add(PathShape::closed_line(
+        inner_pts,
+        PathStroke::new_uv(1.5_f32, move |_, pos| by_angle(pos, 0.65)),
+    ));
+}
+
+/// Renglon de karaoke: ancho ocupado y sus palabras ya maquetadas.
+type KaraokeRow<'a> = (f32, Vec<(&'a LyricWord, Arc<Galley>)>);
+
+const KARAOKE_WORD_GAP: f32 = 8.0;
+const KARAOKE_ROW_H: f32 = 28.0;
+
+/// Texto sin color propio: se elige al pintar, asi que cambiar de color no
+/// obliga a maquetarlo de nuevo.
+fn plain_galley(painter: &Painter, text: &str, size: f32) -> Arc<Galley> {
+    painter.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::PLACEHOLDER)
+}
+
+/// Reparte las palabras en renglones que quepan en `max_w`.
+fn karaoke_rows<'a>(painter: &Painter, words: &'a [LyricWord], max_w: f32) -> Vec<KaraokeRow<'a>> {
+    let mut rows: Vec<KaraokeRow> = Vec::new();
+    for w in words {
+        let g = plain_galley(painter, &w.text, 22.0);
+        let gw = g.size().x;
+        match rows.last_mut() {
+            Some(row) if row.0 + KARAOKE_WORD_GAP + gw <= max_w => {
+                row.0 += KARAOKE_WORD_GAP + gw;
+                row.1.push((w, g));
+            }
+            _ => rows.push((gw, vec![(w, g)])),
+        }
     }
+    rows
 }
 
 pub fn paint_karaoke_lyrics(
-    ui: &egui::Ui,
     painter: &Painter,
     rect: Rect,
     track: Option<&Track>,
@@ -210,7 +256,7 @@ pub fn paint_karaoke_lyrics(
     let Some(track) = track else {
         painter.text(
             center,
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             ":: Reproduce una cancion para ver su letra en vivo ::",
             FontId::proportional(16.0),
             Color32::from_rgb(0x6c, 0x70, 0x86),
@@ -222,7 +268,7 @@ pub fn paint_karaoke_lyrics(
     if loading || (doc.is_some() && effective_doc.is_none()) {
         painter.text(
             center,
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             format!(":: Sincronizando letra: {} ::", track.titulo),
             FontId::proportional(16.0),
             Color32::from_rgb(0x89, 0xdc, 0xeb),
@@ -233,7 +279,7 @@ pub fn paint_karaoke_lyrics(
     let Some(doc) = effective_doc.filter(|d| !d.lines.is_empty()) else {
         painter.text(
             center,
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             format!(":: Sin letra disponible para '{}' ::", track.titulo),
             FontId::proportional(16.0),
             Color32::from_rgb(0x6c, 0x70, 0x86),
@@ -271,100 +317,46 @@ pub fn paint_karaoke_lyrics(
     let end_i = ((active_idx + visible_neighbors + 1) as usize).min(doc.lines.len());
 
     // Si el verso activo ocupa varios renglones, los vecinos se separan.
+    let max_w = (rect.width() - 32.0).max(40.0);
     let active_rows = usize::try_from(active_idx)
         .ok()
         .and_then(|i| doc.lines.get(i))
         .filter(|l| doc.synced && !l.words.is_empty())
-        .map(|l| {
-            let font = FontId::proportional(22.0);
-            let max_w = (rect.width() - 32.0).max(40.0);
-            let total: f32 = l
-                .words
-                .iter()
-                .map(|w| ui.fonts_mut(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE)).size().x + 8.0)
-                .sum();
-            (total / max_w).ceil().max(1.0)
-        })
-        .unwrap_or(1.0);
-    let active_extra = (active_rows - 1.0) * 28.0 * 0.5;
+        .map(|l| karaoke_rows(painter, &l.words, max_w))
+        .unwrap_or_default();
+    let active_extra = (active_rows.len().max(1) - 1) as f32 * KARAOKE_ROW_H * 0.5;
 
-    for idx in start_i..end_i {
+    for (idx, line) in doc.lines.iter().enumerate().take(end_i).skip(start_i) {
         let rel = (idx as isize) - active_idx;
         let y = center.y + (rel as f32) * line_spacing + (rel.signum() as f32) * active_extra;
         if y < rect.top() + 18.0 || y > rect.bottom() - 18.0 {
             continue;
         }
-        let line = &doc.lines[idx];
         if rel == 0 {
-            if doc.synced && !line.words.is_empty() {
-                let font = FontId::proportional(22.0);
-                let space_w = 8.0;
-                let max_w = (rect.width() - 32.0).max(40.0);
-                // Reparte las palabras en renglones que quepan en el ancho.
-                type Row<'a> = (f32, Vec<(&'a crate::core::lyrics::LyricWord, std::sync::Arc<egui::Galley>)>);
-                let mut rows: Vec<Row> = vec![(0.0, Vec::new())];
-                for w in &line.words {
-                    let g = ui.fonts_mut(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE));
-                    let gw = g.size().x;
-                    let row = rows.last_mut().expect("siempre hay un renglon");
-                    let needed = if row.1.is_empty() { gw } else { row.0 + space_w + gw };
-                    if needed > max_w && !row.1.is_empty() {
-                        rows.push((gw, vec![(w, g)]));
+            if active_rows.is_empty() {
+                let g = plain_galley(painter, &line.text, 22.0);
+                painter.galley(Pos2::new(center.x, y) - g.size() * 0.5, g, sung_col);
+                continue;
+            }
+            let block_h = KARAOKE_ROW_H * active_rows.len() as f32;
+            for (ri, (row_w, words)) in active_rows.iter().enumerate() {
+                let row_y = y - block_h * 0.5 + KARAOKE_ROW_H * (ri as f32 + 0.5);
+                let mut cursor_x = center.x - row_w.min(max_w) * 0.5;
+                for (w, g) in words {
+                    let size = g.size();
+                    let pos = Pos2::new(cursor_x, row_y - size.y * 0.5);
+                    let col = if time_pos >= w.end_sec {
+                        sung_col
+                    } else if time_pos >= w.start_sec {
+                        let pill = Rect::from_min_size(pos, size).expand2(Vec2::new(4.0, 2.0));
+                        painter.rect_filled(pill, CornerRadius::same(4), pill_bg);
+                        Color32::from_rgb(0x20, 0x06, 0x2d)
                     } else {
-                        row.0 = needed;
-                        row.1.push((w, g));
-                    }
+                        upcoming_col
+                    };
+                    painter.galley(pos, g.clone(), col);
+                    cursor_x += size.x + KARAOKE_WORD_GAP;
                 }
-                let row_h = 28.0;
-                let block_h = row_h * rows.len() as f32;
-                for (ri, (row_w, words)) in rows.into_iter().enumerate() {
-                    let row_y = y - block_h * 0.5 + row_h * (ri as f32 + 0.5);
-                    let mut cursor_x = center.x - row_w.min(max_w) * 0.5;
-                    for (w, g) in words {
-                        let gw = g.size().x;
-                        let gh = g.size().y;
-                        let pos = Pos2::new(cursor_x, row_y - gh * 0.5);
-                        if time_pos >= w.end_sec {
-                            painter.text(
-                                Pos2::new(cursor_x, row_y),
-                                egui::Align2::LEFT_CENTER,
-                                &w.text,
-                                font.clone(),
-                                sung_col,
-                            );
-                        } else if time_pos >= w.start_sec {
-                            let pill = Rect::from_min_size(
-                                Pos2::new(pos.x - 4.0, pos.y - 2.0),
-                                Vec2::new(gw + 8.0, gh + 4.0),
-                            );
-                            painter.rect_filled(pill, CornerRadius::same(4), pill_bg);
-                            painter.text(
-                                Pos2::new(cursor_x, row_y),
-                                egui::Align2::LEFT_CENTER,
-                                &w.text,
-                                font.clone(),
-                                Color32::from_rgb(0x20, 0x06, 0x2d),
-                            );
-                        } else {
-                            painter.text(
-                                Pos2::new(cursor_x, row_y),
-                                egui::Align2::LEFT_CENTER,
-                                &w.text,
-                                font.clone(),
-                                upcoming_col,
-                            );
-                        }
-                        cursor_x += gw + space_w;
-                    }
-                }
-            } else {
-                painter.text(
-                    Pos2::new(center.x, y),
-                    egui::Align2::CENTER_CENTER,
-                    &line.text,
-                    FontId::proportional(22.0),
-                    sung_col,
-                );
             }
         } else {
             let dist = rel.abs();
@@ -375,7 +367,7 @@ pub fn paint_karaoke_lyrics(
             };
             painter.text(
                 Pos2::new(center.x, y),
-                egui::Align2::CENTER_CENTER,
+                Align2::CENTER_CENTER,
                 &line.text,
                 FontId::proportional(15.0),
                 col,

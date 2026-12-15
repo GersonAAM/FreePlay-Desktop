@@ -267,7 +267,6 @@ impl FreePlayGui {
         let viz_lbl = if compact { "Visual" } else { "Visualizador" };
         if soft_button(ui, viz_lbl, self.active_view == ViewKind::Visualizer, ACCENT_PRIMARY).clicked() {
             self.active_view = ViewKind::Visualizer;
-            self.sync_capture_engine();
         }
         if soft_button(ui, "Letras", self.active_view == ViewKind::Lyrics, ACCENT_PRIMARY).clicked() {
             if self.active_view == ViewKind::Lyrics {

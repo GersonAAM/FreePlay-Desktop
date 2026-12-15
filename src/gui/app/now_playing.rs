@@ -368,7 +368,6 @@ impl FreePlayGui {
                 }
                 if outline_button(ui, &format!("Forma: {}", self.viz_state.shape_mode.as_str())).clicked() {
                     self.viz_state.shape_mode = self.viz_state.shape_mode.cycle();
-                    self.sync_capture_engine();
                 }
             });
         });
@@ -376,7 +375,7 @@ impl FreePlayGui {
         let rect = ui.available_rect_before_wrap();
         // La fisica del espectro solo avanza mientras esta vista se dibuja.
         let snap = self.audio_engine.get_snapshot();
-        self.viz_state.physics.step(&snap);
+        self.viz_state.advance(&snap);
         paint_visualizer(
             ui,
             rect,

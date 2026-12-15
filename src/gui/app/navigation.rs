@@ -7,7 +7,6 @@ impl FreePlayGui {
         }
         self.active_view = ViewKind::Settings;
         self.reload_settings_lists();
-        self.sync_capture_engine();
     }
 
     pub(super) fn open_now_playing(&mut self) {
@@ -15,7 +14,6 @@ impl FreePlayGui {
             self.view_before_immersive = self.active_view;
         }
         self.active_view = ViewKind::Lyrics;
-        self.sync_capture_engine();
     }
 
     pub(super) fn close_now_playing(&mut self) {
@@ -27,7 +25,6 @@ impl FreePlayGui {
         if back == ViewKind::Queue {
             self.load_queue();
         }
-        self.sync_capture_engine();
     }
 
     /// Prepara una cola fija en segundo plano y la reproduce al terminar, salvo
@@ -119,7 +116,6 @@ impl FreePlayGui {
         self.active_view = ViewKind::Album;
         self.active_playlist_id = None;
         self.active_playlist_name.clear();
-        self.sync_capture_engine();
     }
 
     /// Guarda el album abierto como playlist. Si ya existe una con su nombre,

@@ -206,27 +206,58 @@ impl Default for SpectrumPhysics {
 }
 
 impl SpectrumPhysics {
-    pub fn step(&mut self, snap: &SpectrumSnapshot) {
+    /// Duracion de referencia con la que se ajustaron las constantes.
+    const FRAME: f32 = 1.0 / 60.0;
+
+    /// Avanza `dt` segundos. El movimiento depende del tiempo transcurrido y no
+    /// de cuantas veces se repinte la ventana.
+    pub fn step(&mut self, snap: &SpectrumSnapshot, dt: f32) {
+        let mut left = dt.max(0.0) / Self::FRAME;
+        while left > 0.0 {
+            let k = left.min(1.0);
+            self.advance(snap, k);
+            left -= k;
+        }
+    }
+
+    /// Avanza `k` fotogramas de referencia (0 < k <= 1).
+    fn advance(&mut self, snap: &SpectrumSnapshot, k: f32) {
+        let attack = 1.0 - 0.35_f32.powf(k);
         for i in 0..NUM_BANDS {
             let target = snap.bands[i];
             if target >= self.smooth_bands[i] {
-                self.smooth_bands[i] += 0.65 * (target - self.smooth_bands[i]);
+                self.smooth_bands[i] += attack * (target - self.smooth_bands[i]);
                 self.fall_vel[i] = 0.008;
             } else {
-                self.fall_vel[i] = (self.fall_vel[i] + 0.0045).min(0.09);
-                self.smooth_bands[i] = (self.smooth_bands[i] - self.fall_vel[i]).max(target);
+                self.fall_vel[i] = (self.fall_vel[i] + 0.0045 * k).min(0.09);
+                self.smooth_bands[i] = (self.smooth_bands[i] - self.fall_vel[i] * k).max(target);
             }
             self.smooth_bands[i] = self.smooth_bands[i].clamp(0.0, 1.0);
-            self.peak_caps[i] = self.smooth_bands[i].max((self.peak_caps[i] - 0.012).max(0.0));
+            self.peak_caps[i] = self.smooth_bands[i].max((self.peak_caps[i] - 0.012 * k).max(0.0));
         }
-        self.smooth_bass = 0.6 * self.smooth_bass + 0.4 * snap.sub_bass.max(snap.bass);
+        let bass = snap.sub_bass.max(snap.bass);
+        self.smooth_bass = bass + (self.smooth_bass - bass) * 0.6_f32.powf(k);
+        if self.smooth_bass < 1e-3 {
+            self.smooth_bass = 0.0;
+        }
+    }
+
+    /// Todo ha caido a cero: no queda nada que animar.
+    pub fn is_settled(&self) -> bool {
+        self.smooth_bass == 0.0 && self.peak_caps.iter().all(|p| *p == 0.0)
     }
 }
+
+/// Sin nadie leyendo el espectro durante este tiempo la captura se detiene
+/// sola. Cubre las ventanas minimizadas en Wayland, donde el compositor deja de
+/// pedir frames sin avisar a la aplicacion.
+const IDLE_LIMIT: Duration = Duration::from_secs(2);
 
 struct EngineState {
     running: bool,
     generation: u64,
     latest: SpectrumSnapshot,
+    last_read: Instant,
     /// Proceso `parec` de la generacion indicada. Se guarda el `Child` (no un
     /// PID suelto) para terminarlo sin riesgo de reutilizacion de PID.
     #[cfg(target_os = "linux")]
@@ -247,6 +278,7 @@ impl AudioCaptureEngine {
                 running: false,
                 generation: 0,
                 latest: SpectrumSnapshot::default(),
+                last_read: Instant::now(),
                 #[cfg(target_os = "linux")]
                 active_child: None,
             })),
@@ -262,8 +294,12 @@ impl AudioCaptureEngine {
             }
             g.running = true;
             g.generation += 1;
+            g.last_read = Instant::now();
             g.generation
         };
+        // Una captura detenida por inactividad pudo dejar su proceso.
+        #[cfg(target_os = "linux")]
+        self.kill_child();
 
         let state = self.state.clone();
         let audio_state_fn = self.audio_state_fn.clone();
@@ -275,20 +311,23 @@ impl AudioCaptureEngine {
     }
 
     pub fn stop(&self) {
-        #[cfg(target_os = "linux")]
-        let child = {
-            let mut g = self.state.lock_safe();
-            g.running = false;
-            g.generation += 1;
-            g.active_child.take()
-        };
-        #[cfg(not(target_os = "linux"))]
         {
             let mut g = self.state.lock_safe();
+            if !g.running {
+                return;
+            }
             g.running = false;
             g.generation += 1;
+            // En silencio, para que el espectro caiga en vez de congelarse.
+            g.latest = SpectrumSnapshot::default();
         }
         #[cfg(target_os = "linux")]
+        self.kill_child();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kill_child(&self) {
+        let child = self.state.lock_safe().active_child.take();
         if let Some((_, mut child)) = child {
             let _ = child.kill();
             let _ = child.wait();
@@ -296,7 +335,9 @@ impl AudioCaptureEngine {
     }
 
     pub fn get_snapshot(&self) -> SpectrumSnapshot {
-        self.state.lock_safe().latest.clone()
+        let mut g = self.state.lock_safe();
+        g.last_read = Instant::now();
+        g.latest.clone()
     }
 }
 
@@ -315,6 +356,11 @@ fn is_current(state: &Arc<Mutex<EngineState>>, generation: u64) -> bool {
 fn publish(state: &Arc<Mutex<EngineState>>, generation: u64, snap: SpectrumSnapshot) -> bool {
     let mut g = state.lock_safe();
     if !g.running || g.generation != generation {
+        return false;
+    }
+    if g.last_read.elapsed() > IDLE_LIMIT {
+        g.running = false;
+        g.latest = SpectrumSnapshot::default();
         return false;
     }
     g.latest = snap;
@@ -426,6 +472,13 @@ fn synthetic_amplitude_snapshot(
     }
 }
 
+/// Bloques seguidos sin senal (~1.25 s) para darla por perdida.
+#[cfg(target_os = "linux")]
+const SILENCE_CHUNKS: usize = 75;
+/// Espera maxima entre revisiones de la salida de audio (~20 s).
+#[cfg(target_os = "linux")]
+const MAX_RECHECK_CHUNKS: usize = 1200;
+
 #[cfg(target_os = "linux")]
 fn capture_loop(
     generation: u64,
@@ -457,6 +510,7 @@ fn capture_loop(
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_WINDOW_SIZE);
     let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); FFT_WINDOW_SIZE];
+    let mut scratch = vec![Complex::new(0.0f32, 0.0f32); fft.get_inplace_scratch_len()];
     let mut ring = vec![0.0f32; FFT_WINDOW_SIZE];
     let mut running_peak = 0.08_f32;
 
@@ -499,6 +553,7 @@ fn capture_loop(
 
         let mut raw = vec![0u8; CHUNK_BYTES];
         let mut silent_while_playing = 0usize;
+        let mut recheck_at = SILENCE_CHUNKS;
         let mut switch_device = false;
 
         while is_current(&state, generation) {
@@ -523,7 +578,7 @@ fn capture_loop(
                 for i in 0..FFT_WINDOW_SIZE {
                     fft_buf[i] = Complex::new(ring[i] * window[i], 0.0);
                 }
-                fft.process(&mut fft_buf);
+                fft.process_with_scratch(&mut fft_buf, &mut scratch);
 
                 let scale = 1.0 / (FFT_WINDOW_SIZE as f32 * 0.5);
                 let mut compressed = [0.0f32; NUM_BANDS];
@@ -579,15 +634,17 @@ fn capture_loop(
                 let (playing, gain) = audio_state_fn();
                 if playing && gain > 0.02 {
                     silent_while_playing += 1;
-                    // Tras ~1.25 s de silencio, y luego cada ~2 s, se revisa si
-                    // cambio la salida por defecto antes de usar la animacion.
-                    let recheck = silent_while_playing == 75
-                        || (silent_while_playing > 75 && silent_while_playing.is_multiple_of(120));
-                    if recheck && default_monitor_source().is_some_and(|d| d != device) {
-                        switch_device = true;
-                        break;
+                    // Tras ~1.25 s de silencio se revisa si cambio la salida por
+                    // defecto antes de usar la animacion. Si sigue igual, es un
+                    // pasaje silencioso: cada revision espera el doble.
+                    if silent_while_playing == recheck_at {
+                        if default_monitor_source().is_some_and(|d| d != device) {
+                            switch_device = true;
+                            break;
+                        }
+                        recheck_at += recheck_at.min(MAX_RECHECK_CHUNKS);
                     }
-                    if silent_while_playing > 75 {
+                    if silent_while_playing > SILENCE_CHUNKS {
                         snap = synthetic_amplitude_snapshot(
                             origin.elapsed().as_secs_f32(),
                             &*audio_state_fn,
@@ -595,9 +652,11 @@ fn capture_loop(
                     }
                 } else {
                     silent_while_playing = 0;
+                    recheck_at = SILENCE_CHUNKS;
                 }
             } else {
                 silent_while_playing = 0;
+                recheck_at = SILENCE_CHUNKS;
             }
 
             if !publish(&state, generation, snap) {
@@ -639,13 +698,63 @@ fn capture_loop(
     origin: Instant,
 ) {
     loop {
-        {
-            let mut g = state.lock_safe();
-            if !g.running || g.generation != generation {
-                break;
-            }
-            g.latest = synthetic_amplitude_snapshot(origin.elapsed().as_secs_f32(), &*audio_state_fn);
+        let snap = synthetic_amplitude_snapshot(origin.elapsed().as_secs_f32(), &*audio_state_fn);
+        if !publish(&state, generation, snap) {
+            break;
         }
         thread::sleep(Duration::from_millis(16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after_fall(fps: usize, secs: f32) -> SpectrumPhysics {
+        let mut p = SpectrumPhysics {
+            smooth_bands: [1.0; NUM_BANDS],
+            fall_vel: [0.008; NUM_BANDS],
+            peak_caps: [1.0; NUM_BANDS],
+            smooth_bass: 1.0,
+        };
+        let silence = SpectrumSnapshot::default();
+        for _ in 0..(fps as f32 * secs).round() as usize {
+            p.step(&silence, 1.0 / fps as f32);
+        }
+        p
+    }
+
+    #[test]
+    fn la_caida_no_depende_de_los_fps() {
+        let base = after_fall(60, 0.2);
+        assert!(base.smooth_bands[0] > 0.2 && base.smooth_bands[0] < 0.9);
+        for fps in [30, 120, 240, 1000] {
+            let p = after_fall(fps, 0.2);
+            assert!((p.smooth_bands[0] - base.smooth_bands[0]).abs() < 0.04, "{fps} FPS");
+            assert!((p.peak_caps[0] - base.peak_caps[0]).abs() < 0.01, "{fps} FPS");
+            assert!((p.smooth_bass - base.smooth_bass).abs() < 0.01, "{fps} FPS");
+        }
+    }
+
+    #[test]
+    fn el_espectro_se_asienta_en_silencio() {
+        assert!(!after_fall(60, 0.5).is_settled());
+        assert!(after_fall(60, 2.0).is_settled());
+    }
+
+    #[test]
+    fn la_captura_se_detiene_si_nadie_lee() {
+        let state = Arc::new(Mutex::new(EngineState {
+            running: true,
+            generation: 1,
+            latest: SpectrumSnapshot::default(),
+            last_read: Instant::now(),
+            #[cfg(target_os = "linux")]
+            active_child: None,
+        }));
+        assert!(publish(&state, 1, SpectrumSnapshot::default()));
+        state.lock_safe().last_read = Instant::now() - IDLE_LIMIT * 2;
+        assert!(!publish(&state, 1, SpectrumSnapshot::default()));
+        assert!(!state.lock_safe().running);
     }
 }
