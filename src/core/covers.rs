@@ -4,15 +4,17 @@
 //! - Miniaturas automaticas: `cache_dir()/freeplay/covers/{youtube_id}.jpg`
 //! - Portadas propias:       `data_dir()/freeplay/custom_covers/`
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Cursor};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbImage};
+use image::imageops::{self, FilterType};
+use image::{DynamicImage, ImageReader, Limits, RgbImage};
 
 use crate::core::database::app_data_dir;
 use crate::core::net;
@@ -79,55 +81,77 @@ pub fn build_http_client() -> reqwest::Client {
 }
 
 /// Descarga (si hace falta) la miniatura de YouTube, la recorta a un cuadrado
-/// sin franjas negras y la guarda en la cache local. Devuelve la ruta en disco.
-pub async fn fetch_youtube_cover(http: &reqwest::Client, youtube_id: &str) -> Result<PathBuf> {
+/// sin franjas negras y la guarda en la cache local.
+///
+/// Pide la version estandar, que existe para todos los videos y basta para
+/// listas y tarjetas; `upgrade_youtube_cover` trae la grande. Con `side`
+/// devuelve ademas la portada lista para usar, sin releerla del disco. `None`
+/// si ya estaba guardada.
+pub async fn fetch_youtube_cover(
+    http: &reqwest::Client,
+    youtube_id: &str,
+    side: Option<u32>,
+) -> Result<Option<DecodedCover>> {
     if !is_valid_youtube_id(youtube_id) {
         bail!("ID de YouTube invalido: {youtube_id}");
     }
-    let dest = youtube_cover_path(youtube_id);
-    if dest.is_file() {
-        return Ok(dest);
+    if youtube_cover_path(youtube_id).is_file() {
+        return Ok(None);
     }
+    match download_thumbnail(http, youtube_id, "hqdefault", side).await {
+        Ok(cover) => Ok(cover),
+        Err(_) => download_thumbnail(http, youtube_id, "maxresdefault", side).await,
+    }
+}
 
-    let mut last_err = None;
-    for variant in ["maxresdefault", "hqdefault"] {
-        let url = format!("https://i.ytimg.com/vi/{youtube_id}/{variant}.jpg");
-        match net::send(http.get(&url)).await {
-            Ok(resp) if resp.status().is_success() => {
-                let bytes = match net::read_limited(resp, MAX_THUMBNAIL_BYTES).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                };
-                let dest_clone = dest.clone();
-                let res = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-                    let img = decode_bytes_limited(&bytes)
-                        .context("Miniatura con formato no soportado")?;
-                    let square = square_crop(trim_letterbox(img));
-                    save_jpeg_atomic(&square, &dest_clone)?;
-                    Ok(dest_clone)
-                })
-                .await?;
-                match res {
-                    Ok(p) => return Ok(p),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Ok(resp) => last_err = Some(anyhow::anyhow!("HTTP {} en {variant}", resp.status())),
-            Err(e) => last_err = Some(e),
-        }
+/// Sustituye la miniatura guardada por la de maxima resolucion, si el video la
+/// tiene. `None` si la guardada ya es la grande.
+pub async fn upgrade_youtube_cover(
+    http: &reqwest::Client,
+    youtube_id: &str,
+    side: Option<u32>,
+) -> Result<Option<DecodedCover>> {
+    if !is_valid_youtube_id(youtube_id) {
+        bail!("ID de YouTube invalido: {youtube_id}");
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No se pudo descargar la miniatura")))
+    let saved = youtube_cover_path(youtube_id);
+    if image::image_dimensions(&saved).is_ok_and(|(w, _)| w >= MAX_COVER_SIDE) {
+        return Ok(None);
+    }
+    download_thumbnail(http, youtube_id, "maxresdefault", side).await
+}
+
+async fn download_thumbnail(
+    http: &reqwest::Client,
+    youtube_id: &str,
+    variant: &str,
+    side: Option<u32>,
+) -> Result<Option<DecodedCover>> {
+    let url = format!("https://i.ytimg.com/vi/{youtube_id}/{variant}.jpg");
+    let resp = net::send(http.get(&url)).await?;
+    if !resp.status().is_success() {
+        bail!("HTTP {} en {variant}", resp.status());
+    }
+    let bytes = net::read_limited(resp, MAX_THUMBNAIL_BYTES).await?;
+    let dest = youtube_cover_path(youtube_id);
+    tokio::task::spawn_blocking(move || {
+        let img = decode_bytes_limited(&bytes)
+            .context("Miniatura con formato no soportado")?
+            .into_rgb8();
+        let square = square_crop(&img, content_rows(&img));
+        save_jpeg_atomic(&square, &dest)?;
+        Ok(side.map(|side| prepare_cover(square, side)))
+    })
+    .await?
 }
 
 /// Copia una imagen elegida por el usuario a `custom_covers/`, normalizada a
 /// un cuadrado. `key` identifica el destino (p. ej. `song_<id>` o `playlist_<id>`).
 pub fn import_custom_cover(src: &Path, key: &str) -> Result<PathBuf> {
     let img = decode_file_limited(src)
-        .with_context(|| format!("No se pudo abrir la imagen {}", src.display()))?;
-    let square = square_crop(img);
+        .with_context(|| format!("No se pudo abrir la imagen {}", src.display()))?
+        .into_rgb8();
+    let square = square_crop(&img, 0..img.height());
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -167,18 +191,17 @@ fn remove_file_inside(base: &Path, path: &Path) {
     }
 }
 
-/// Elimina las franjas negras superiores/inferiores que YouTube agrega
-/// en las miniaturas 4:3 de videos 16:9.
-fn trim_letterbox(img: DynamicImage) -> DynamicImage {
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
+/// Filas con imagen, sin las franjas negras superiores/inferiores que YouTube
+/// agrega en las miniaturas 4:3 de videos 16:9.
+fn content_rows(img: &RgbImage) -> Range<u32> {
+    let (w, h) = img.dimensions();
     if w == 0 || h < 8 {
-        return img;
+        return 0..h;
     }
     let row_is_dark = |y: u32| -> bool {
         let mut sum = 0u64;
         for x in (0..w).step_by(4) {
-            let p = rgb.get_pixel(x, y);
+            let p = img.get_pixel(x, y);
             sum += p[0] as u64 + p[1] as u64 + p[2] as u64;
         }
         let samples = w.div_ceil(4) as u64;
@@ -195,25 +218,22 @@ fn trim_letterbox(img: DynamicImage) -> DynamicImage {
     // Solo recorta si las franjas son simetricas (letterbox real, no un video oscuro).
     let (bar_top, bar_bottom) = (top, h - bottom);
     if bar_top > 4 && bar_bottom > 4 && bar_top.abs_diff(bar_bottom) <= 4 && bottom > top {
-        img.crop_imm(0, top, w, bottom - top)
+        top..bottom
     } else {
-        img
+        0..h
     }
 }
 
-fn square_crop(img: DynamicImage) -> RgbImage {
-    let (w, h) = img.dimensions();
+/// Cuadrado central de las filas dadas, reducido a `MAX_COVER_SIDE`.
+fn square_crop(img: &RgbImage, rows: Range<u32>) -> RgbImage {
+    let (w, h) = (img.width(), rows.end - rows.start);
     let side = w.min(h).max(1);
-    let x = (w - side) / 2;
-    let y = (h - side) / 2;
-    let cropped = img.crop_imm(x, y, side, side);
-    let target = side.min(MAX_COVER_SIDE);
-    let resized = if target != side {
-        cropped.resize_exact(target, target, FilterType::Lanczos3)
+    let view = imageops::crop_imm(img, (w - w.min(side)) / 2, rows.start + (h - h.min(side)) / 2, side, side);
+    if side > MAX_COVER_SIDE {
+        imageops::resize(&*view, MAX_COVER_SIDE, MAX_COVER_SIDE, FilterType::Lanczos3)
     } else {
-        cropped
-    };
-    resized.to_rgb8()
+        view.to_image()
+    }
 }
 
 fn save_jpeg_atomic(img: &RgbImage, dest: &Path) -> Result<()> {
@@ -252,35 +272,42 @@ fn save_jpeg_atomic(img: &RgbImage, dest: &Path) -> Result<()> {
 pub struct DecodedCover {
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    pub rgb: Vec<u8>,
     /// Color dominante y color secundario (para fondos ambientales).
     pub palette: [[u8; 3]; 2],
 }
 
-pub fn decode_cover(path: &Path) -> Result<DecodedCover> {
+/// Lee una portada de disco, reducida a `side` pixeles por lado como maximo.
+pub fn decode_cover(path: &Path, side: u32) -> Result<DecodedCover> {
     let img = decode_file_limited(path)
         .with_context(|| format!("No se pudo decodificar {}", path.display()))?;
-    let img = if img.width() > MAX_COVER_SIDE || img.height() > MAX_COVER_SIDE {
-        img.resize(MAX_COVER_SIDE, MAX_COVER_SIDE, FilterType::Triangle)
+    Ok(prepare_cover(img.into_rgb8(), side))
+}
+
+fn prepare_cover(img: RgbImage, side: u32) -> DecodedCover {
+    let palette = dominant_palette(&img);
+    let (w, h) = img.dimensions();
+    let longest = w.max(h);
+    let img = if longest > side {
+        let scaled = |v: u32| ((v as u64 * side as u64 / longest as u64) as u32).max(1);
+        imageops::resize(&img, scaled(w), scaled(h), FilterType::Triangle)
     } else {
         img
     };
-    let palette = dominant_palette(&img);
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Ok(DecodedCover {
-        width: w as usize,
-        height: h as usize,
-        rgba: rgba.into_raw(),
+    DecodedCover {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        rgb: img.into_raw(),
         palette,
-    })
+    }
 }
 
 /// Calcula dos colores representativos agrupando pixeles en un histograma
 /// RGB de 4 bits por canal, ponderado por saturacion.
-fn dominant_palette(img: &DynamicImage) -> [[u8; 3]; 2] {
-    let small = img.resize_exact(32, 32, FilterType::Triangle).to_rgb8();
-    let mut buckets = vec![(0f64, [0f64; 3]); 4096];
+fn dominant_palette(img: &RgbImage) -> [[u8; 3]; 2] {
+    let small = imageops::resize(img, 32, 32, FilterType::Triangle);
+    // Solo los grupos presentes: como mucho uno por pixel de los 32x32.
+    let mut buckets: HashMap<u16, (f64, [f64; 3])> = HashMap::new();
     for p in small.pixels() {
         let [r, g, b] = p.0;
         let max = r.max(g).max(b) as f64;
@@ -289,16 +316,15 @@ fn dominant_palette(img: &DynamicImage) -> [[u8; 3]; 2] {
         let lum = max / 255.0;
         // Penaliza negros y blancos casi puros para evitar fondos grises.
         let weight = (0.15 + sat) * if lum < 0.12 || (sat < 0.08 && lum > 0.92) { 0.15 } else { 1.0 };
-        let idx = ((r as usize >> 4) << 8) | ((g as usize >> 4) << 4) | (b as usize >> 4);
-        let bucket = &mut buckets[idx];
+        let idx = ((r as u16 >> 4) << 8) | ((g as u16 >> 4) << 4) | (b as u16 >> 4);
+        let bucket = buckets.entry(idx).or_default();
         bucket.0 += weight;
         bucket.1[0] += r as f64 * weight;
         bucket.1[1] += g as f64 * weight;
         bucket.1[2] += b as f64 * weight;
     }
     let mut ranked: Vec<(f64, [u8; 3])> = buckets
-        .into_iter()
-        .filter(|(w, _)| *w > 0.0)
+        .into_values()
         .map(|(w, c)| {
             (
                 w,
@@ -310,7 +336,7 @@ fn dominant_palette(img: &DynamicImage) -> [[u8; 3]; 2] {
             )
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
     let primary = ranked.first().map(|r| r.1).unwrap_or([0x3a, 0x2a, 0x4a]);
     let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
@@ -344,11 +370,24 @@ mod tests {
                 image::Rgb([0, 0, 0])
             };
         }
-        let trimmed = trim_letterbox(DynamicImage::ImageRgb8(img));
-        assert_eq!(trimmed.height(), 270);
-        let sq = square_crop(trimmed);
-        assert_eq!(sq.width(), sq.height());
+        let rows = content_rows(&img);
+        assert_eq!(rows, 45..315);
+        let sq = square_crop(&img, rows);
+        assert_eq!(sq.dimensions(), (270, 270));
         assert_eq!(sq.get_pixel(0, 0).0, [200, 40, 60]);
+        assert_eq!(sq.get_pixel(269, 269).0, [200, 40, 60]);
+
+        let big = square_crop(&RgbImage::new(1280, 720), 0..720);
+        assert_eq!(big.dimensions(), (MAX_COVER_SIDE, MAX_COVER_SIDE));
+    }
+
+    #[test]
+    fn prepare_reduce_sin_ampliar() {
+        let cover = prepare_cover(RgbImage::new(512, 256), 128);
+        assert_eq!((cover.width, cover.height), (128, 64));
+        assert_eq!(cover.rgb.len(), 128 * 64 * 3);
+        let cover = prepare_cover(RgbImage::new(90, 90), 128);
+        assert_eq!((cover.width, cover.height), (90, 90));
     }
 
     #[test]
@@ -379,7 +418,7 @@ mod tests {
         for (x, _, p) in img.enumerate_pixels_mut() {
             *p = if x < 40 { image::Rgb([20, 120, 230]) } else { image::Rgb([10, 10, 10]) };
         }
-        let pal = dominant_palette(&DynamicImage::ImageRgb8(img));
+        let pal = dominant_palette(&img);
         assert!(pal[0][2] > 180, "{:?}", pal);
     }
 }

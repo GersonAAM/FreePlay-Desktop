@@ -10,7 +10,8 @@ impl FreePlayGui {
     ) {
         let full = ui.max_rect();
         let cur = self.cached_status.current_track.clone();
-        let art = cur.as_ref().and_then(|t| self.cover_for(t));
+        // Siempre la version grande: aqui la portada es la protagonista.
+        let art = cur.as_ref().and_then(|t| self.cover_for(t, 512.0));
         let (tp, ts) = match &art {
             Some(a) => (a.primary, a.secondary),
             None => (PAL_PLUM, PAL_BASE),

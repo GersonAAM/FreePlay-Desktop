@@ -56,7 +56,7 @@ impl FreePlayGui {
 
     pub(super) fn bar_now_playing(&mut self, ui: &mut egui::Ui) {
         let Some(tr) = self.cached_status.current_track.clone() else {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(PLAYER_COVER), Sense::hover());
             ui.painter().rect_filled(r, CornerRadius::same(8), BG_ELEVATED);
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -66,8 +66,8 @@ impl FreePlayGui {
             });
             return;
         };
-        let art = self.cover_for(&tr);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+        let art = self.cover_for(&tr, PLAYER_COVER);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(PLAYER_COVER), Sense::click());
         soft_shadow(ui.painter(), rect, 8, 12, 120);
         paint_cover(ui, rect, art.as_ref(), 8, &tr.titulo);
         let mut open = resp

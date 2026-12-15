@@ -138,7 +138,7 @@ impl FreePlayGui {
             painter.rect_filled(rect, CornerRadius::same(8), if active { BG_ELEVATED } else { BG_HOVER });
         }
         let cover = Rect::from_min_size(rect.min + vec2(6.0, 7.0), Vec2::splat(36.0));
-        let art = self.playlist_art(pl.id);
+        let art = self.playlist_art(pl.id, cover.width());
         paint_cover(ui, cover, art.as_ref(), 6, &pl.nombre);
 
         let tx = cover.right() + 10.0;

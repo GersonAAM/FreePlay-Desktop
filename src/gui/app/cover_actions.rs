@@ -13,23 +13,24 @@ impl FreePlayGui {
         self.refresh_playlists();
     }
 
-    pub(super) fn cover_for(&mut self, track: &Track) -> Option<CoverArt> {
+    /// Portada de una cancion para pintarla a `side` puntos por lado.
+    pub(super) fn cover_for(&mut self, track: &Track, side: f32) -> Option<CoverArt> {
         let custom = self.custom_song_covers.get(&track.youtube_id).map(String::as_str);
-        self.covers.for_track(track, custom)
+        self.covers.for_track(track, custom, side)
     }
 
-    pub(super) fn playlist_art(&mut self, playlist_id: i64) -> Option<CoverArt> {
+    pub(super) fn playlist_art(&mut self, playlist_id: i64, side: f32) -> Option<CoverArt> {
         let custom = self
             .playlists
             .iter()
             .find(|p| p.id == playlist_id)
             .and_then(|p| p.cover_path.as_deref());
-        if let Some(art) = custom.and_then(|path| self.covers.from_path(path)) {
+        if let Some(art) = custom.and_then(|path| self.covers.from_path(path, side)) {
             return Some(art);
         }
         let first = self.playlist_first_track.get(&playlist_id)?;
         let custom = self.custom_song_covers.get(&first.youtube_id).map(String::as_str);
-        self.covers.for_track(first, custom)
+        self.covers.for_track(first, custom, side)
     }
 
     pub(super) fn has_custom_cover(&self, target: &CoverTarget) -> bool {

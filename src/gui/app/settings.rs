@@ -350,8 +350,8 @@ impl FreePlayGui {
         }
         let thumb = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 32.0), Vec2::splat(64.0));
         let art = match &target {
-            CoverTarget::Song(t) => self.cover_for(t),
-            CoverTarget::Playlist(id) => self.playlist_art(*id),
+            CoverTarget::Song(t) => self.cover_for(t, thumb.width()),
+            CoverTarget::Playlist(id) => self.playlist_art(*id, thumb.width()),
         };
         soft_shadow(&painter, thumb, 8, 12, 110);
         paint_cover(ui, thumb, art.as_ref(), 8, title);

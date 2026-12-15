@@ -13,7 +13,9 @@ use tokio::sync::mpsc;
 use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
 use crate::core::memory::{format_bytes, release_free_memory, MemoryUsage};
 use crate::core::preferences::DesktopPreferences;
-use crate::core::covers::{build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file};
+use crate::core::covers::{
+    build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file, upgrade_youtube_cover,
+};
 use crate::core::database::{
     format_seconds, MusicDatabase, Playlist, PlaylistSort, Track,
 };
@@ -72,6 +74,12 @@ use tray::{SystemTray, TrayCommand};
 use theme::*;
 
 const ROW_H: f32 = 58.0;
+/// Lado de la portada en la barra del reproductor.
+const PLAYER_COVER: f32 = 52.0;
+/// Lado de la portada en la cabecera de playlists, albumes y biblioteca.
+const HEADER_COVER: f32 = 148.0;
+/// Lado de la portada en las tarjetas del Inicio.
+const CARD_COVER: f32 = 132.0;
 /// Canciones que se piden a YouTube en cada bloque de resultados.
 const SEARCH_BLOCK: usize = 20;
 /// Canciones de Spotify/Apple Music que se buscan en YouTube a la vez al importar.

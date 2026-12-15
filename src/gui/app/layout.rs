@@ -2,13 +2,15 @@ use super::*;
 
 impl FreePlayGui {
     pub(super) fn view_tint(&mut self) -> Color32 {
+        // Mismo tamano que pinta la cabecera, para compartir su textura.
+        let side = if self.active_view == ViewKind::Library { HEADER_COVER / 2.0 } else { HEADER_COVER };
         let art = match self.active_view {
-            ViewKind::Playlist => self.active_playlist_id.and_then(|id| self.playlist_art(id)),
+            ViewKind::Playlist => self.active_playlist_id.and_then(|id| self.playlist_art(id, side)),
             ViewKind::Library | ViewKind::Album => self
                 .displayed_tracks
                 .first()
                 .cloned()
-                .and_then(|t| self.cover_for(&t)),
+                .and_then(|t| self.cover_for(&t, side)),
             _ => None,
         };
         match (self.active_view, art) {

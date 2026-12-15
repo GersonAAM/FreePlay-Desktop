@@ -120,11 +120,12 @@ pub(super) fn card_row(ui: &mut egui::Ui, salt: &str, add_cards: impl FnOnce(&mu
 }
 
 /// Tarjeta con portada, titulo y subtitulo. Devuelve la respuesta de la
-/// tarjeta y si se pulso su boton de reproducir.
+/// tarjeta y si se pulso su boton de reproducir. `art` solo se pide si la
+/// tarjeta esta a la vista, para no cargar las que quedan fuera del carrusel.
 pub(super) fn media_card(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash,
-    art: Option<&CoverArt>,
+    art: impl FnOnce() -> Option<CoverArt>,
     title: &str,
     subtitle: &str,
 ) -> (egui::Response, bool) {
@@ -136,9 +137,9 @@ pub(super) fn media_card(
     if hovered {
         ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(12));
     }
-    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
+    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
     soft_shadow(ui.painter(), cover, 10, 20, 120);
-    paint_cover(ui, cover, art, 10, title);
+    paint_cover(ui, cover, art().as_ref(), 10, title);
     let painter = ui.painter();
     painter.galley(
         pos2(cover.left(), cover.bottom() + 9.0),

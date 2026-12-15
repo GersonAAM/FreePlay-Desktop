@@ -13,7 +13,7 @@ impl FreePlayGui {
             _ => (self.displayed_tracks.len(), self.displayed_tracks.iter().map(|t| t.duracion).sum()),
         };
         let playlist = playlist_id.and_then(|id| self.playlists.iter().find(|p| p.id == id).cloned());
-        let art = playlist_id.and_then(|id| self.playlist_art(id));
+        let art = playlist_id.and_then(|id| self.playlist_art(id, HEADER_COVER));
 
         let mut play_all = false;
         let mut download = false;
@@ -25,7 +25,7 @@ impl FreePlayGui {
         let mut new_sort: Option<PlaylistSort> = None;
         let mut pl_actions = Vec::new();
         ui.horizontal(|ui| {
-            let side = 148.0;
+            let side = HEADER_COVER;
             let (rect, cover_resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
             soft_shadow(ui.painter(), rect, 12, 36, 160);
             if playlist_id.is_some() {
@@ -203,7 +203,7 @@ impl FreePlayGui {
 
     pub(super) fn paint_library_mosaic(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let firsts: Vec<Track> = self.displayed_tracks.iter().take(4).cloned().collect();
-        let arts: Vec<Option<CoverArt>> = firsts.iter().map(|t| self.cover_for(t)).collect();
+        let arts: Vec<Option<CoverArt>> = firsts.iter().map(|t| self.cover_for(t, rect.width() / 2.0)).collect();
         if arts.len() == 4 && arts.iter().all(Option::is_some) {
             let half = rect.width() / 2.0;
             let r = 12u8;
@@ -463,7 +463,7 @@ impl FreePlayGui {
                             TEXT_MUTED,
                         );
                         let thumb = Rect::from_min_size(pos2(row.left() + 74.0, row.center().y - 20.0), Vec2::splat(40.0));
-                        let art = self.cover_for(tr);
+                        let art = self.cover_for(tr, thumb.width());
                         paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
 
                         // Controles a la derecha
@@ -580,7 +580,7 @@ impl FreePlayGui {
 
         // Miniatura
         let thumb = Rect::from_min_size(pos2(row.left() + 44.0, row.center().y - 20.0), Vec2::splat(40.0));
-        let art = self.cover_for(tr);
+        let art = self.cover_for(tr, thumb.width());
         paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
 
         // Duracion + badge

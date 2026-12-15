@@ -51,8 +51,7 @@ impl FreePlayGui {
         self.preloaded_target_id = None;
         let seq = self.player.prepare_track_switch(&track, start_at_sec);
         self.load_lyrics_for_track(&track, false);
-        self.covers.ensure_youtube(&track.youtube_id);
-
+        self.covers.ensure_youtube(&track.youtube_id, PLAYER_COVER);
 
         if self.player.play_local_if_available(&track, start_at_sec, seq) {
             self.consecutive_errors = 0;
@@ -431,7 +430,9 @@ impl FreePlayGui {
                     break;
                 }
                 // La portada se guarda en cache para que este disponible sin conexion.
-                let _ = fetch_youtube_cover(&http, &tr.youtube_id).await;
+                if upgrade_youtube_cover(&http, &tr.youtube_id, None).await.is_err() {
+                    let _ = fetch_youtube_cover(&http, &tr.youtube_id, None).await;
+                }
                 if let Ok(path) = yt.download_track_offline(tr).await {
                     let p = path.to_string_lossy().to_string();
                     let vid = tr.youtube_id.clone();

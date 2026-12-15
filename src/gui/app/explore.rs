@@ -48,9 +48,9 @@ impl FreePlayGui {
                     let tracks = &feed.new_tracks;
                     card_row(ui, "home_new", |ui| {
                         for (i, t) in tracks.iter().enumerate() {
-                            let art = self.cover_for(t);
+                            let art = || self.cover_for(t, CARD_COVER);
                             let (resp, play_hit) =
-                                media_card(ui, ("home_new", i), art.as_ref(), &t.titulo, &t.canal);
+                                media_card(ui, ("home_new", i), art, &t.titulo, &t.canal);
                             track_card_menu(&resp, t, &mut row_actions);
                             if play_hit || resp.clicked() {
                                 play = Some((tracks.clone(), i));
@@ -68,10 +68,10 @@ impl FreePlayGui {
                     } else {
                         card_row(ui, "home_albums", |ui| {
                             for (i, album) in feed.albums.iter().enumerate() {
-                                let art = album.tracks.first().and_then(|t| self.cover_for(t));
+                                let art = || album.tracks.first().and_then(|t| self.cover_for(t, CARD_COVER));
                                 let sub = format!("{} · {}", album.kind_label(), album.artist);
                                 let (resp, play_hit) =
-                                    media_card(ui, ("home_album", i), art.as_ref(), &album.title, &sub);
+                                    media_card(ui, ("home_album", i), art, &album.title, &sub);
                                 if play_hit {
                                     play = Some((album.tracks.clone(), 0));
                                 } else if resp.clicked() {
@@ -89,12 +89,12 @@ impl FreePlayGui {
                     let playlists = self.playlists.clone();
                     card_row(ui, "home_playlists", |ui| {
                         for pl in playlists.iter() {
-                            let art = self.playlist_art(pl.id);
+                            let art = || self.playlist_art(pl.id, CARD_COVER);
                             let sub = format!("{} canciones", pl.total_canciones);
                             let (resp, play_hit) =
-                                media_card(ui, ("home_pl", pl.id), art.as_ref(), &pl.nombre, &sub);
+                                media_card(ui, ("home_pl", pl.id), art, &pl.nombre, &sub);
                             if pl.pinned && ui.is_rect_visible(resp.rect) {
-                                let cover = Rect::from_min_size(resp.rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
+                                let cover = Rect::from_min_size(resp.rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
                                 let badge = Rect::from_center_size(cover.right_top() + vec2(-14.0, 14.0), Vec2::splat(22.0));
                                 ui.painter().circle_filled(badge.center(), 11.0, Color32::from_black_alpha(170));
                                 paint_icon(ui.painter(), badge.shrink(4.0), Icon::Pin, ACCENT_PRIMARY);
@@ -122,9 +122,9 @@ impl FreePlayGui {
                     });
                     card_row(ui, "home_recent", |ui| {
                         for (i, t) in recent.iter().enumerate() {
-                            let art = self.cover_for(t);
+                            let art = || self.cover_for(t, CARD_COVER);
                             let (resp, play_hit) =
-                                media_card(ui, ("home_recent", i), art.as_ref(), &t.titulo, &t.canal);
+                                media_card(ui, ("home_recent", i), art, &t.titulo, &t.canal);
                             track_card_menu(&resp, t, &mut row_actions);
                             if play_hit || resp.clicked() {
                                 play_recent = Some(t.youtube_id.clone());
@@ -176,7 +176,7 @@ impl FreePlayGui {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for _ in 0..6 {
                     let (rect, _) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::hover());
-                    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(132.0));
+                    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
                     let p = ui.painter();
                     p.rect_filled(cover, CornerRadius::same(10), Color32::from_white_alpha(alpha));
                     let line = |y: f32, w: f32| Rect::from_min_size(pos2(cover.left(), cover.bottom() + y), vec2(w, 9.0));
@@ -204,12 +204,12 @@ impl FreePlayGui {
         let Some(album) = self.active_album.clone() else {
             return;
         };
-        let art = album.tracks.first().and_then(|t| self.cover_for(t));
+        let art = album.tracks.first().and_then(|t| self.cover_for(t, HEADER_COVER));
         let mut play_all = false;
         let mut save = false;
         let saved = self.playlists.iter().any(|p| p.nombre.eq_ignore_ascii_case(album.title.trim()));
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(148.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(HEADER_COVER), Sense::hover());
             soft_shadow(ui.painter(), rect, 12, 36, 160);
             paint_cover(ui, rect, art.as_ref(), 12, &album.title);
             ui.add_space(22.0);
