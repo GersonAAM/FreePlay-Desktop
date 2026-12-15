@@ -6,6 +6,27 @@ impl FreePlayGui {
             match ev {
                 GuiEvent::MediaControl(cmd) => self.handle_media_control(cmd),
                 GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
+                GuiEvent::MemoryCleaned { before, after } => self.memory_cleaned(before, after),
+                GuiEvent::TracksLoaded { token, tracks } => {
+                    // La vista cambio mientras se leia: ese resultado ya no aplica.
+                    if token == self.tracks_token {
+                        self.tracks_loading = false;
+                        self.displayed_tracks = tracks;
+                    }
+                }
+                GuiEvent::QueueLoaded { token, tracks, index } => {
+                    if token == self.queue_token {
+                        self.auto_radio_enabled = false;
+                        self.radio_token += 1;
+                        if let Some(chosen) = self.player.set_queue_and_select(tracks, index) {
+                            self.start_playback(chosen, 0.0);
+                        }
+                        if self.active_view == ViewKind::Queue {
+                            self.load_queue();
+                        }
+                    }
+                }
+                GuiEvent::OfflineSongsLoaded(songs) => self.settings_offline_songs = songs,
                 GuiEvent::HomeFeedDone(feed) => {
                     self.home_loading = false;
                     if let Some(feed) = feed {
@@ -48,7 +69,7 @@ impl FreePlayGui {
                     self.last_search_label = label;
                     self.last_search_tracks = tracks.clone();
                     self.search_is_playlist = is_playlist;
-                    self.displayed_tracks = tracks;
+                    self.set_displayed_tracks(tracks);
                     self.active_view = ViewKind::SearchResults;
                     self.sync_capture_engine();
                     self.notify(&format!("{count} resultados encontrados"), ACCENT_GREEN);

@@ -21,6 +21,8 @@ const MAX_TEXTURES: usize = 220;
 const MAX_FAILED: usize = 1000;
 /// Tiempo antes de reintentar una portada que fallo.
 const FAILED_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Una textura usada hace menos de esto se considera en pantalla.
+const RECENTLY_USED: Duration = Duration::from_secs(1);
 /// Estados de miniaturas de YouTube que se recuerdan.
 const MAX_YT_STATUS: usize = 2000;
 const MAX_PARALLEL_DOWNLOADS: usize = 4;
@@ -284,6 +286,17 @@ impl CoverCache {
         }
         let key = key.to_string();
         self.from_path(&key)
+    }
+
+    /// Descarta las texturas que no se han pintado hace poco y los fallos
+    /// anotados. Las visibles se conservan para que no parpadeen.
+    pub fn release_unused(&mut self) {
+        self.textures.retain(|_, slot| match slot {
+            Slot::Loading => true,
+            Slot::Ready(_, used) => used.elapsed() < RECENTLY_USED,
+            Slot::Failed(_) => false,
+        });
+        self.textures.shrink_to_fit();
     }
 
     /// Olvida una ruta (p. ej. tras reemplazar o borrar una portada propia).

@@ -309,6 +309,23 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
+/// Paso de una transicion de `cur` hacia `target`. A diferencia de
+/// `lerp_color`, cada canal avanza al menos una unidad, asi que el redondeo no
+/// lo deja a medias y la transicion siempre termina en `target`.
+pub fn approach_color(cur: Color32, target: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let step = |x: u8, y: u8| {
+        let diff = y as f32 - x as f32;
+        let delta = (diff.abs() * t).round().max(1.0).min(diff.abs());
+        (x as f32 + delta * diff.signum()) as u8
+    };
+    Color32::from_rgb(
+        step(cur.r(), target.r()),
+        step(cur.g(), target.g()),
+        step(cur.b(), target.b()),
+    )
+}
+
 /// Pinta una portada con esquinas redondeadas, o un degradado con la inicial
 /// del titulo si aun no hay imagen.
 pub fn paint_cover(ui: &Ui, rect: Rect, art: Option<&CoverArt>, radius: u8, seed: &str) {
@@ -343,11 +360,12 @@ pub fn paint_cover(ui: &Ui, rect: Rect, art: Option<&CoverArt>, radius: u8, seed
     );
 }
 
-/// Indicador animado de "reproduciendo" (tres barras).
+/// Indicador animado de "reproduciendo" (tres barras). El ritmo es lento para
+/// que se vea bien con el repintado de la barra de progreso, sin pedir mas.
 pub fn paint_playing_bars(painter: &Painter, rect: Rect, t: f32, playing: bool, color: Color32) {
     let bw = rect.width() / 5.0;
     for i in 0..3 {
-        let phase = t * 6.0 + i as f32 * 1.7;
+        let phase = t * 3.5 + i as f32 * 1.7;
         let amp = if playing { 0.35 + 0.65 * (0.5 + 0.5 * phase.sin()).powf(1.4) } else { 0.35 };
         let h = rect.height() * amp;
         let x = rect.left() + bw * (i as f32 * 2.0);
@@ -385,4 +403,30 @@ pub fn trunc_galley(ui: &Ui, text: &str, size: f32, color: Color32, max_w: f32) 
     let mut job = LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color);
     job.wrap = TextWrapping::truncate_at_width(max_w.max(10.0));
     ui.fonts_mut(|f| f.layout_job(job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_transicion_de_color_siempre_termina() {
+        let pairs = [
+            (Color32::from_rgb(80, 17, 40), Color32::from_rgb(123, 25, 87)),
+            (Color32::from_rgb(0, 255, 8), Color32::from_rgb(255, 0, 0)),
+            (Color32::from_rgb(119, 21, 83), Color32::from_rgb(123, 25, 87)),
+        ];
+        for t in [0.06, 0.10] {
+            for (from, to) in pairs {
+                let mut cur = from;
+                let mut frames = 0;
+                while cur != to {
+                    cur = approach_color(cur, to, t);
+                    frames += 1;
+                    assert!(frames < 120, "sin converger: {cur:?} -> {to:?} (t = {t})");
+                }
+                assert_eq!(approach_color(cur, to, t), to);
+            }
+        }
+    }
 }

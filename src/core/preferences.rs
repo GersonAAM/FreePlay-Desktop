@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Preferencias de integracion con el escritorio.
+/// Preferencias de integracion con el escritorio y monitoreo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
@@ -11,6 +11,8 @@ pub struct DesktopPreferences {
     pub close_to_tray: bool,
     /// Muestra una notificacion al cambiar de cancion con la ventana en segundo plano.
     pub notify_track_change: bool,
+    /// Muestra el consumo de RAM y el boton para liberarla.
+    pub memory_monitor: bool,
 }
 
 impl Default for DesktopPreferences {
@@ -18,6 +20,7 @@ impl Default for DesktopPreferences {
         Self {
             close_to_tray: true,
             notify_track_change: true,
+            memory_monitor: false,
         }
     }
 }
@@ -52,6 +55,7 @@ mod tests {
         let prefs: DesktopPreferences = serde_json::from_str(r#"{"close_to_tray": false}"#).unwrap();
         assert!(!prefs.close_to_tray);
         assert!(prefs.notify_track_change);
+        assert!(!prefs.memory_monitor);
     }
 
     #[test]
@@ -60,6 +64,7 @@ mod tests {
         let prefs = DesktopPreferences {
             close_to_tray: false,
             notify_track_change: false,
+            memory_monitor: true,
         };
         prefs.save(&path);
         assert_eq!(DesktopPreferences::load(&path), prefs);

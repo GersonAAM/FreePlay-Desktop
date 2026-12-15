@@ -308,6 +308,9 @@ pub fn default_db_path() -> PathBuf {
 pub struct MusicDatabase {
     db_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    /// Conexion de solo lectura para los listados y estadisticas: en modo WAL
+    /// lee a la vez que `conn` escribe, sin hacerla esperar.
+    reader: Arc<Mutex<Connection>>,
     /// Ultima secuencia de sesion asignada y la ultima escrita en disco.
     session_seq: Arc<AtomicU64>,
     session_written: Arc<Mutex<u64>>,
@@ -323,11 +326,25 @@ impl MusicDatabase {
             fs::create_dir_all(parent)
                 .with_context(|| format!("No se pudo crear el directorio {}", parent.display()))?;
         }
-        let conn = Connection::open(&db_path)
+        let conn = Self::open_connection(&db_path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        Self::init_db(&conn)?;
+        let reader = Self::open_connection(&db_path)?;
+        reader.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Self {
+            db_path,
+            conn: Arc::new(Mutex::new(conn)),
+            reader: Arc::new(Mutex::new(reader)),
+            session_seq: Arc::new(AtomicU64::new(0)),
+            session_written: Arc::new(Mutex::new(0)),
+        })
+    }
+
+    fn open_connection(db_path: &Path) -> Result<Connection> {
+        let conn = Connection::open(db_path)
             .with_context(|| format!("No se pudo abrir SQLite en {}", db_path.display()))?;
         // Otra instancia o aplicacion puede estar escribiendo en la misma base.
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.create_scalar_function(
             "fp_norm",
             1,
@@ -337,18 +354,10 @@ impl MusicDatabase {
                 Ok(normalize_search_text(&text))
             },
         )?;
-        let db = Self {
-            db_path,
-            conn: Arc::new(Mutex::new(conn)),
-            session_seq: Arc::new(AtomicU64::new(0)),
-            session_written: Arc::new(Mutex::new(0)),
-        };
-        db.init_db()?;
-        Ok(db)
+        Ok(conn)
     }
 
-    fn init_db(&self) -> Result<()> {
-        let conn = self.conn.lock_safe();
+    fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS canciones (
@@ -415,7 +424,7 @@ impl MusicDatabase {
             conn.execute("ALTER TABLE canciones ADD COLUMN letra_lrc TEXT DEFAULT NULL;", [])?;
         }
         if !song_cols.contains("cover_path") {
-            Self::add_column_if_missing(&conn, "canciones", "cover_path TEXT DEFAULT NULL")?;
+            Self::add_column_if_missing(conn, "canciones", "cover_path TEXT DEFAULT NULL")?;
         }
 
         let mut pl_cols = HashSet::new();
@@ -433,16 +442,16 @@ impl MusicDatabase {
             )?;
         }
         if !pl_cols.contains("cover_path") {
-            Self::add_column_if_missing(&conn, "playlists", "cover_path TEXT DEFAULT NULL")?;
+            Self::add_column_if_missing(conn, "playlists", "cover_path TEXT DEFAULT NULL")?;
         }
         if !pl_cols.contains("pinned") {
-            Self::add_column_if_missing(&conn, "playlists", "pinned INTEGER NOT NULL DEFAULT 0")?;
+            Self::add_column_if_missing(conn, "playlists", "pinned INTEGER NOT NULL DEFAULT 0")?;
         }
         if !pl_cols.contains("orden") {
-            Self::add_column_if_missing(&conn, "playlists", "orden TEXT NOT NULL DEFAULT 'recientes'")?;
+            Self::add_column_if_missing(conn, "playlists", "orden TEXT NOT NULL DEFAULT 'recientes'")?;
         }
-        Self::add_column_if_missing(&conn, "playlist_canciones", "agregada_en DATETIME DEFAULT NULL")?;
-        Self::prune_history(&conn)?;
+        Self::add_column_if_missing(conn, "playlist_canciones", "agregada_en DATETIME DEFAULT NULL")?;
+        Self::prune_history(conn)?;
         Ok(())
     }
 
@@ -501,6 +510,10 @@ impl MusicDatabase {
     }
 
     pub fn upsert_song(&self, track: &Track) -> Result<Track> {
+        Self::upsert_song_on(&self.conn.lock_safe(), track)
+    }
+
+    fn upsert_song_on(conn: &Connection, track: &Track) -> Result<Track> {
         Self::validate_permanent_url(&track.url_permanente)?;
         let titulo = {
             let t = track.titulo.trim();
@@ -513,7 +526,6 @@ impl MusicDatabase {
 
         let cover_path = track.cover_path.as_deref().filter(|p| !p.is_empty());
 
-        let conn = self.conn.lock_safe();
         // Los marcadores "Sin titulo"/"Desconocido" no sustituyen datos reales.
         conn.execute(
             r#"
@@ -593,7 +605,7 @@ impl MusicDatabase {
         if ids.is_empty() {
             return Ok(found);
         }
-        let conn = self.conn.lock_safe();
+        let conn = self.reader.lock_safe();
         for chunk in ids.chunks(SQL_BATCH) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
@@ -651,7 +663,7 @@ impl MusicDatabase {
 
         let mut db_paths: HashMap<String, String> = HashMap::new();
         if !ids.is_empty() {
-            let conn = self.conn.lock_safe();
+            let conn = self.reader.lock_safe();
             for chunk in ids.chunks(SQL_BATCH) {
                 let placeholders = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
@@ -715,7 +727,7 @@ impl MusicDatabase {
 
     pub fn get_all_songs(&self, search_query: &str) -> Result<Vec<Track>> {
         let query = search_query.trim();
-        let conn = self.conn.lock_safe();
+        let conn = self.reader.lock_safe();
         let mut tracks = Vec::new();
         if query.is_empty() {
             let sql = format!(
@@ -738,6 +750,17 @@ impl MusicDatabase {
             }
         }
         Ok(tracks)
+    }
+
+    /// Las `limit` canciones guardadas mas recientemente.
+    pub fn recent_songs(&self, limit: usize) -> Result<Vec<Track>> {
+        let conn = self.reader.lock_safe();
+        let sql = format!(
+            "SELECT {SONG_LIST_COLS} FROM canciones ORDER BY agregado_en DESC, id DESC LIMIT ?1;"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], Self::row_to_track)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Elimina una cancion de la biblioteca (y de sus playlists). Devuelve la
@@ -909,9 +932,43 @@ impl MusicDatabase {
     }
 
     pub fn add_song_to_playlist(&self, playlist_id: i64, track: &Track) -> Result<bool> {
-        let saved = self.upsert_song(track)?;
+        let added = Self::add_song_on(&self.conn.lock_safe(), playlist_id, track)?;
+        if let Some(saved) = &added {
+            self.clear_offline_if_missing(playlist_id, std::slice::from_ref(saved))?;
+        }
+        Ok(added.is_some())
+    }
+
+    /// Agrega varias canciones en una sola transaccion y devuelve cuantas no
+    /// estaban ya. Las que no se puedan guardar se omiten.
+    pub fn add_songs_to_playlist(&self, playlist_id: i64, tracks: &[Track]) -> Result<usize> {
+        let added: Vec<Track> = {
+            let mut conn = self.conn.lock_safe();
+            let tx = conn.transaction()?;
+            let added = tracks
+                .iter()
+                .filter_map(|t| Self::add_song_on(&tx, playlist_id, t).ok().flatten())
+                .collect();
+            tx.commit()?;
+            added
+        };
+        self.clear_offline_if_missing(playlist_id, &added)?;
+        Ok(added.len())
+    }
+
+    /// Quita la marca offline si alguna de las canciones agregadas no esta
+    /// descargada. Revisa el disco sin retener la conexion.
+    fn clear_offline_if_missing(&self, playlist_id: i64, added: &[Track]) -> Result<()> {
+        if added.iter().all(Track::tiene_archivo_local) {
+            return Ok(());
+        }
+        self.set_playlist_offline(playlist_id, false)
+    }
+
+    /// Guarda la cancion y la pone al final de la playlist. `None` si ya estaba.
+    fn add_song_on(conn: &Connection, playlist_id: i64, track: &Track) -> Result<Option<Track>> {
+        let saved = Self::upsert_song_on(conn, track)?;
         let saved_id = saved.id.context("La cancion guardada no tiene id")?;
-        let conn = self.conn.lock_safe();
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM playlist_canciones WHERE playlist_id = ?1 AND cancion_id = ?2;",
@@ -920,7 +977,7 @@ impl MusicDatabase {
             )
             .optional()?;
         if exists.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
 
         let next_pos: i64 = conn.query_row(
@@ -932,13 +989,7 @@ impl MusicDatabase {
             "INSERT INTO playlist_canciones (playlist_id, cancion_id, posicion, agregada_en) VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP);",
             params![playlist_id, saved_id, next_pos],
         )?;
-        if !saved.ruta_local.as_deref().is_some_and(|p| Path::new(p).is_file()) {
-            conn.execute(
-                "UPDATE playlists SET offline = 0 WHERE id = ?1;",
-                params![playlist_id],
-            )?;
-        }
-        Ok(true)
+        Ok(Some(saved))
     }
 
     pub fn remove_song_from_playlist(&self, playlist_id: i64, song_id: i64) -> Result<()> {
@@ -986,7 +1037,7 @@ impl MusicDatabase {
 
     pub fn get_playlist_songs(&self, playlist_id: i64, search_query: &str) -> Result<Vec<Track>> {
         let query = search_query.trim();
-        let conn = self.conn.lock_safe();
+        let conn = self.reader.lock_safe();
         let sort = conn
             .query_row("SELECT orden FROM playlists WHERE id = ?1;", params![playlist_id], |r| {
                 r.get::<_, String>(0)
@@ -1078,7 +1129,7 @@ impl MusicDatabase {
     /// Canciones con archivo de audio local valido (descargadas offline).
     pub fn offline_songs(&self) -> Result<Vec<Track>> {
         let candidates: Vec<Track> = {
-            let conn = self.conn.lock_safe();
+            let conn = self.reader.lock_safe();
             let sql = format!(
                 "SELECT {SONG_LIST_COLS} FROM canciones WHERE ruta_local IS NOT NULL AND ruta_local <> '' ORDER BY titulo COLLATE NOCASE ASC;"
             );
@@ -1119,7 +1170,7 @@ impl MusicDatabase {
 
     /// Estadisticas de las ultimas escuchas para el motor de recomendaciones.
     pub fn listening_stats(&self, limit: usize) -> Result<ListeningStats> {
-        let conn = self.conn.lock_safe();
+        let conn = self.reader.lock_safe();
         let mut stmt = conn.prepare(
             "SELECT youtube_id, artista, reproducido_en, fraccion, segundos
              FROM historial_escucha ORDER BY id DESC LIMIT ?1;",
@@ -1146,6 +1197,13 @@ impl MusicDatabase {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("recomendaciones.json")
+    }
+
+    /// Suelta las paginas de SQLite en cache que no estan en uso.
+    pub fn release_memory(&self) {
+        for conn in [&self.conn, &self.reader] {
+            let _ = conn.lock_safe().execute_batch("PRAGMA shrink_memory;");
+        }
     }
 
     pub fn preferences_path(&self) -> PathBuf {
@@ -1327,6 +1385,16 @@ mod tests {
         let firsts = db.playlist_first_tracks().unwrap();
         assert_eq!(firsts.get(&pl.id).map(|t| t.youtube_id.as_str()), Some("ccc33333333"));
         assert!(!firsts.contains_key(&pl_b.id));
+
+        // Lote: omite repetidas e invalidas, y la lectura ve lo recien escrito.
+        let nueva = Track::new("lote1234567", "Lote", "Canal", 10, "https://www.youtube.com/watch?v=lote1234567");
+        db.set_playlist_offline(pl_b.id, true).unwrap();
+        assert_eq!(db.add_songs_to_playlist(pl_b.id, &[nueva.clone(), bad.clone(), nueva]).unwrap(), 1);
+        assert_eq!(db.get_playlist_songs(pl_b.id, "").unwrap().len(), 1);
+        assert!(!db.get_playlist(pl_b.id).unwrap().unwrap().offline);
+        let all = db.get_all_songs("").unwrap();
+        let recent = db.recent_songs(2).unwrap();
+        assert_eq!(recent.iter().map(|t| t.id).collect::<Vec<_>>(), all.iter().take(2).map(|t| t.id).collect::<Vec<_>>());
 
         db.delete_playlist(pl_b.id).unwrap();
         assert!(db.get_playlist(pl_b.id).unwrap().is_none());

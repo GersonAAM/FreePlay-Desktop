@@ -7,13 +7,39 @@ use super::*;
 
 /// Ordena un bloque de resultados por niveles. Una pista cuenta "con letra" si su
 /// titulo lo indica o si ya hay letra guardada para ella en la biblioteca.
-pub(super) fn rank_candidates(db: &MusicDatabase, query: &str, cands: Vec<SearchCandidate>) -> Vec<Track> {
+fn rank_candidates(db: &MusicDatabase, query: &str, cands: Vec<SearchCandidate>) -> Vec<Track> {
     let with_lyrics = db
         .ids_with_lyrics(cands.iter().map(|c| c.track.youtube_id.as_str()))
         .unwrap_or_default();
     rank_search_results(query, cands, |t| {
         titulo_indica_letra(&t.titulo) || with_lyrics.contains(&t.youtube_id)
     })
+}
+
+/// Ejecuta trabajo de SQLite o disco en el grupo de hilos bloqueantes, para no
+/// ocupar los hilos de las tareas de red. `None` si la tarea fallo.
+pub(super) async fn db_task<T: Send + 'static>(
+    db: &MusicDatabase,
+    task: impl FnOnce(&MusicDatabase) -> T + Send + 'static,
+) -> Option<T> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || task(&db)).await.ok()
+}
+
+pub(super) async fn hydrate_task(db: &MusicDatabase, mut tracks: Vec<Track>) -> Vec<Track> {
+    db_task(db, move |db| {
+        let _ = db.hydrate_local_paths(&mut tracks);
+        tracks
+    })
+    .await
+    .unwrap_or_default()
+}
+
+pub(super) async fn rank_task(db: &MusicDatabase, query: &str, cands: Vec<SearchCandidate>) -> Vec<Track> {
+    let query = query.to_string();
+    db_task(db, move |db| rank_candidates(db, &query, cands))
+        .await
+        .unwrap_or_default()
 }
 
 /// Mensaje legible para errores al crear o renombrar playlists.
@@ -271,12 +297,6 @@ pub(super) fn db_label(v: i32) -> String {
     } else {
         format!("{v:+} dB")
     }
-}
-
-pub(super) fn color_distance(a: Color32, b: Color32) -> u32 {
-    let [ar, ag, ab, _] = a.to_array();
-    let [br, bg, bb, _] = b.to_array();
-    ar.abs_diff(br) as u32 + ag.abs_diff(bg) as u32 + ab.abs_diff(bb) as u32
 }
 
 pub(super) fn human_duration(total_secs: u64) -> String {

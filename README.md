@@ -20,6 +20,7 @@ La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. N
 - **Controles de reproducción:** aleatorio, repetir (cola o una canción), cola de usuario, precarga de la siguiente pista y menú contextual por canción (agregar a la cola, guardar en playlist, cambiar portada, quitar de la playlist).
 - **Controles multimedia del sistema:** integración con MPRIS2 en Linux y SMTC en Windows. Las teclas multimedia del teclado, el panel del sistema y la pantalla de bloqueo controlan la reproducción (play/pausa, siguiente, anterior, saltos y volumen) y muestran título, artista y portada de la canción actual.
 - **Bandeja del sistema y notificaciones:** al cerrar la ventana la música sigue sonando y FreePlay queda en la bandeja, con un menú para mostrar la ventana, pausar, cambiar de canción o salir. Al cambiar de canción con la ventana en segundo plano aparece una notificación con título, artista y portada. Ambas opciones se pueden desactivar en Configuración → Escritorio. En GNOME, la bandeja requiere la extensión AppIndicator; sin bandeja, cerrar la ventana cierra la app. En Wayland la ventana se minimiza en lugar de ocultarse, porque el compositor no permite ocultarla.
+- **Control de memoria (opcional):** en Configuración → Memoria se puede activar un monitor que muestra en la barra lateral la RAM que usan la app y `mpv`, con un botón para liberar las portadas que no están en pantalla y otros datos temporales sin detener la música. Viene desactivado.
 
 ### Atajos
 

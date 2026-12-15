@@ -428,6 +428,21 @@ impl FreePlayGui {
         }
     }
 
+    /// La ventana no se ve: oculta en la bandeja o minimizada.
+    pub(super) fn window_invisible(&self, ctx: &egui::Context) -> bool {
+        self.window_hidden || ctx.input(|i| i.viewport().minimized == Some(true))
+    }
+
+    /// En Wayland la ventana se puede restaurar desde el escritorio, sin pasar
+    /// por la bandeja: recibir el foco indica que vuelve a estar a la vista.
+    pub(super) fn detect_window_restored(&mut self, ctx: &egui::Context) {
+        if self.window_hidden
+            && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+        {
+            self.window_hidden = false;
+        }
+    }
+
     /// Intercepta el cierre de la ventana para seguir en la bandeja.
     pub(super) fn handle_close_request(&mut self, ctx: &egui::Context) {
         if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {

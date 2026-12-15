@@ -4,6 +4,7 @@ pub mod database;
 pub mod home;
 pub mod importer;
 pub mod lyrics;
+pub mod memory;
 pub mod net;
 pub mod player;
 pub mod preferences;

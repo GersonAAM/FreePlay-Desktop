@@ -2,6 +2,8 @@ use super::*;
 
 impl FreePlayGui {
     pub(super) fn start_playback(&mut self, mut track: Track, start_at_sec: f64) {
+        // Descarta una cola que aun se estuviera preparando.
+        self.queue_token += 1;
         if track.ruta_local.is_none() {
             if let Ok(Some(db_track)) = self.db.get_song_by_youtube_id(&track.youtube_id) {
                 if db_track.tiene_archivo_local() {
@@ -262,7 +264,9 @@ impl FreePlayGui {
             let candidates = yt
                 .obtener_recomendaciones(&seed.youtube_id, cur.as_ref(), &hist, &cola, 40, 0.72)
                 .await;
-            let stats = db.listening_stats(5000).unwrap_or_default();
+            let stats = db_task(&db, |db| db.listening_stats(5000).unwrap_or_default())
+                .await
+                .unwrap_or_default();
             let ctx = RankContext {
                 seed: &seed,
                 session: &hist,
@@ -272,8 +276,8 @@ impl FreePlayGui {
             };
             let ranked = rank_recommendations(candidates, &ctx);
             let scores = ranked.iter().map(|s| (s.track.youtube_id.clone(), s.scores)).collect();
-            let mut recs: Vec<Track> = ranked.into_iter().map(|s| s.track).collect();
-            let _ = db.hydrate_local_paths(&mut recs);
+            let recs: Vec<Track> = ranked.into_iter().map(|s| s.track).collect();
+            let recs = hydrate_task(&db, recs).await;
             let _ = tx.send(GuiEvent::RadioDone {
                 token: session_token,
                 recs,
@@ -319,7 +323,7 @@ impl FreePlayGui {
                 .await;
             if doc.network_verified && !doc.raw_text.is_empty() {
                 let tagged = tag_verified_lyrics(&doc.raw_text);
-                let _ = db.save_song_lyrics_if_exists(&tr.youtube_id, &tagged);
+                db_task(&db, move |db| db.save_song_lyrics_if_exists(&tr.youtube_id, &tagged)).await;
             }
             let _ = tx.send(GuiEvent::LyricsDone { token, doc });
         });
@@ -430,7 +434,8 @@ impl FreePlayGui {
                 let _ = fetch_youtube_cover(&http, &tr.youtube_id).await;
                 if let Ok(path) = yt.download_track_offline(tr).await {
                     let p = path.to_string_lossy().to_string();
-                    let _ = db.set_song_local_path(&tr.youtube_id, Some(&p));
+                    let vid = tr.youtube_id.clone();
+                    db_task(&db, move |db| db.set_song_local_path(&vid, Some(&p))).await;
                     ok_count += 1;
                 }
                 let _ = tx.send(GuiEvent::OfflineProgress {
@@ -438,7 +443,7 @@ impl FreePlayGui {
                     total,
                 });
             }
-            let _ = db.set_playlist_offline(pl_id, ok_count == total);
+            db_task(&db, move |db| db.set_playlist_offline(pl_id, ok_count == total)).await;
             let _ = tx.send(GuiEvent::OfflineComplete {
                 playlist_id: pl_id,
                 ok_count,

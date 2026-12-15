@@ -32,6 +32,11 @@ impl FreePlayGui {
                     ui.set_width(ui.available_width());
                     self.settings_desktop(ui);
                 });
+                ui.add_space(18.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.settings_memory(ui);
+                });
                 ui.add_space(28.0);
             });
     }
@@ -265,6 +270,10 @@ impl FreePlayGui {
                 .map(|(n, _)| *n)
                 .unwrap_or("Personalizado");
             self.player.set_eq_gains(new_gains, matched);
+            self.eq_save_pending = true;
+        }
+        // Al arrastrar, el sonido cambia en vivo pero se guarda al soltar.
+        if self.eq_save_pending && !ui.input(|i| i.pointer.any_down()) {
             self.save_session();
         }
     }

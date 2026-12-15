@@ -42,8 +42,8 @@ impl FreePlayGui {
                 }
 
                 let target = self.view_tint();
-                self.header_tint = lerp_color(self.header_tint, target, 0.10);
-                self.tint_animating = color_distance(self.header_tint, target) > 3;
+                self.header_tint = approach_color(self.header_tint, target, 0.10);
+                self.tint_animating = self.header_tint != target;
                 let panel = ui.max_rect().expand2(vec2(26.0, 18.0));
                 let grad_h = 380.0_f32.min(panel.height());
                 let tint_r = if self.active_view == ViewKind::Explore {

@@ -265,6 +265,9 @@ impl FreePlayGui {
 
     pub(super) fn render_track_list(&mut self, ui: &mut egui::Ui) {
         if self.displayed_tracks.is_empty() {
+            if self.tracks_loading {
+                return;
+            }
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No hay canciones en esta vista todavía").color(TEXT_SECONDARY).size(16.0));
@@ -569,9 +572,6 @@ impl FreePlayGui {
         let idx_c = pos2(row.left() + 22.0, row.center().y);
         if is_cur {
             paint_playing_bars(&painter, Rect::from_center_size(idx_c, vec2(14.0, 14.0)), now_t, playing, ACCENT_PRIMARY);
-            if playing {
-                ui.ctx().request_repaint_after(REPAINT_ROW_ANIMATION);
-            }
         } else if hovered {
             crate::gui::widgets::paint_icon(&painter, Rect::from_center_size(idx_c, Vec2::splat(18.0)), Icon::Play, TEXT_PRIMARY);
         } else {

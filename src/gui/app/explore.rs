@@ -5,11 +5,12 @@ impl FreePlayGui {
         self.refresh_home(false);
         let feed = self.home_feed.clone();
         let loading = self.home_loading;
-        let recent: Vec<Track> = self.displayed_tracks.iter().take(12).cloned().collect();
+        let recent: Vec<Track> = self.displayed_tracks.iter().take(HOME_RECENT).cloned().collect();
 
         let mut refresh = false;
         let mut see_library = false;
         let mut play: Option<(Vec<Track>, usize)> = None;
+        let mut play_recent: Option<String> = None;
         let mut open_album: Option<HomeAlbum> = None;
         let mut row_actions: Vec<RowAction> = Vec::new();
         let mut open_pl: Option<Playlist> = None;
@@ -126,11 +127,11 @@ impl FreePlayGui {
                                 media_card(ui, ("home_recent", i), art.as_ref(), &t.titulo, &t.canal);
                             track_card_menu(&resp, t, &mut row_actions);
                             if play_hit || resp.clicked() {
-                                play = Some((self.displayed_tracks.clone(), i));
+                                play_recent = Some(t.youtube_id.clone());
                             }
                         }
                     });
-                } else if feed.is_empty() && !loading {
+                } else if feed.is_empty() && !loading && !self.tracks_loading {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("Busca en YouTube y guarda tus canciones favoritas: tu Inicio se irá llenando con lo que escuchas.")
@@ -151,9 +152,11 @@ impl FreePlayGui {
         if let Some((tracks, i)) = play {
             self.play_tracks_at(tracks, i);
         }
+        if let Some(vid) = play_recent {
+            self.play_library_from(vid);
+        }
         if let Some(id) = play_pl {
-            let tracks = self.db.get_playlist_songs(id, "").unwrap_or_default();
-            self.play_tracks_from_start(tracks);
+            self.play_playlist(id);
         }
         if see_library {
             self.load_library("");
@@ -181,7 +184,9 @@ impl FreePlayGui {
                     p.rect_filled(line(30.0, 70.0), CornerRadius::same(4), Color32::from_white_alpha(alpha / 2));
                 }
             });
-            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            if !self.window_invisible(ui.ctx()) {
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
+            }
         } else {
             let msg = if net::is_offline() {
                 "Sin conexión: conéctate para ver lo nuevo de tus artistas."

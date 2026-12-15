@@ -30,17 +30,43 @@ impl FreePlayGui {
         self.sync_capture_engine();
     }
 
+    /// Prepara una cola fija en segundo plano y la reproduce al terminar, salvo
+    /// que entretanto empiece otra cancion.
+    fn load_queue_and_play(
+        &mut self,
+        load: impl FnOnce(&MusicDatabase) -> Option<(Vec<Track>, usize)> + Send + 'static,
+    ) {
+        self.queue_token += 1;
+        let token = self.queue_token;
+        let (db, tx) = (self.db.clone(), self.tx.clone());
+        self.rt.spawn_blocking(move || {
+            let Some((mut tracks, index)) = load(&db) else {
+                return;
+            };
+            if index >= tracks.len() {
+                return;
+            }
+            let _ = db.hydrate_local_paths(&mut tracks);
+            let _ = tx.send(GuiEvent::QueueLoaded { token, tracks, index });
+        });
+    }
+
     /// Reproduce `tracks` empezando por `index`, como cola fija.
-    pub(super) fn play_tracks_at(&mut self, mut tracks: Vec<Track>, index: usize) {
-        if index >= tracks.len() {
-            return;
-        }
-        let _ = self.db.hydrate_local_paths(&mut tracks);
-        self.auto_radio_enabled = false;
-        self.radio_token += 1;
-        if let Some(chosen) = self.player.set_queue_and_select(tracks, index) {
-            self.start_playback(chosen, 0.0);
-        }
+    pub(super) fn play_tracks_at(&mut self, tracks: Vec<Track>, index: usize) {
+        self.load_queue_and_play(move |_| Some((tracks, index)));
+    }
+
+    pub(super) fn play_playlist(&mut self, playlist_id: i64) {
+        self.load_queue_and_play(move |db| Some((db.get_playlist_songs(playlist_id, "").ok()?, 0)));
+    }
+
+    /// Reproduce la biblioteca completa empezando por la cancion indicada.
+    pub(super) fn play_library_from(&mut self, youtube_id: String) {
+        self.load_queue_and_play(move |db| {
+            let tracks = db.get_all_songs("").ok()?;
+            let index = tracks.iter().position(|t| t.youtube_id == youtube_id)?;
+            Some((tracks, index))
+        });
     }
 
     /// Pide en segundo plano lo nuevo de tus artistas. Sin `force` solo se
@@ -57,9 +83,13 @@ impl FreePlayGui {
         let (yt, db, tx) = (self.yt.clone(), self.db.clone(), self.tx.clone());
         let prev = self.home_feed.clone();
         self.rt.spawn(async move {
-            let stats = db.listening_stats(5000).unwrap_or_default();
-            let library = db.get_all_songs("").unwrap_or_default();
-            let keys = home::top_artists(&stats, &library, home::HOME_ARTISTS);
+            let keys = db_task(&db, |db| {
+                let stats = db.listening_stats(5000).unwrap_or_default();
+                let library = db.get_all_songs("").unwrap_or_default();
+                home::top_artists(&stats, &library, home::HOME_ARTISTS)
+            })
+            .await
+            .unwrap_or_default();
             let now = unix_now();
             if keys.is_empty() || (!force && !prev.is_stale(&keys, now)) {
                 let _ = tx.send(GuiEvent::HomeFeedDone(None));
@@ -71,15 +101,20 @@ impl FreePlayGui {
                 let _ = tx.send(GuiEvent::HomeFeedDone(None));
                 return;
             }
-            feed.save(&db.home_feed_path());
-            let _ = tx.send(GuiEvent::HomeFeedDone(Some(Box::new(feed))));
+            let saved = db_task(&db, move |db| {
+                feed.save(&db.home_feed_path());
+                Box::new(feed)
+            })
+            .await;
+            let _ = tx.send(GuiEvent::HomeFeedDone(saved));
         });
     }
 
     pub(super) fn open_album(&mut self, album: HomeAlbum) {
-        let mut tracks = album.tracks.clone();
-        let _ = self.db.hydrate_local_paths(&mut tracks);
-        self.displayed_tracks = tracks;
+        let tracks = album.tracks.clone();
+        self.set_displayed_tracks(tracks.clone());
+        // Se muestra ya; las descargas disponibles se marcan al terminar.
+        self.load_tracks(true, move |_| tracks);
         self.active_album = Some(album);
         self.active_view = ViewKind::Album;
         self.active_playlist_id = None;
@@ -106,11 +141,14 @@ impl FreePlayGui {
                 return;
             }
         };
-        let added = album
-            .tracks
-            .iter()
-            .filter(|t| self.db.add_song_to_playlist(pl.id, t).unwrap_or(false))
-            .count();
+        let added = match self.db.add_songs_to_playlist(pl.id, &album.tracks) {
+            Ok(added) => added,
+            Err(e) => {
+                self.refresh_playlists();
+                self.notify(&format!("No se pudieron guardar las canciones: {e}"), ACCENT_RED);
+                return;
+            }
+        };
         self.refresh_playlists();
         self.notify(&format!("'{}' guardado como playlist · {added} canciones", pl.nombre), ACCENT_GREEN);
     }
@@ -300,10 +338,7 @@ impl FreePlayGui {
     pub(super) fn apply_playlist_actions(&mut self, actions: Vec<PlaylistAction>) {
         for action in actions {
             match action {
-                PlaylistAction::Play(id) => {
-                    let tracks = self.db.get_playlist_songs(id, "").unwrap_or_default();
-                    self.play_tracks_from_start(tracks);
-                }
+                PlaylistAction::Play(id) => self.play_playlist(id),
                 PlaylistAction::ChangeCover(id) => self.pick_cover(CoverTarget::Playlist(id)),
                 PlaylistAction::ResetCover(id) => self.reset_cover(CoverTarget::Playlist(id)),
                 PlaylistAction::TogglePin(id, pinned) => {

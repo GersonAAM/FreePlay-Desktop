@@ -224,10 +224,8 @@ impl FreePlayGui {
                                     if self.active_view == ViewKind::Playlist
                                         && self.active_playlist_id == Some(pl.id)
                                     {
-                                        self.active_playlist_id = None;
                                         self.active_playlist_name.clear();
-                                        self.active_view = ViewKind::Explore;
-                                        self.displayed_tracks.clear();
+                                        self.load_home();
                                     }
                                     self.refresh_playlists();
                                     self.notify(&format!("Playlist '{}' eliminada", pl.nombre), ACCENT_CYAN);

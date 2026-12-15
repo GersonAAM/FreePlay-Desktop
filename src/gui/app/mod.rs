@@ -11,6 +11,7 @@ use eframe::egui::{
 use tokio::sync::mpsc;
 
 use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
+use crate::core::memory::{format_bytes, release_free_memory, MemoryUsage};
 use crate::core::preferences::DesktopPreferences;
 use crate::core::covers::{build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file};
 use crate::core::database::{
@@ -38,7 +39,7 @@ use crate::core::youtube::{
 use crate::gui::covers::{CoverArt, CoverCache};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
 use crate::gui::widgets::{
-    darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon, paint_playing_bars,
+    approach_color, darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon, paint_playing_bars,
     paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button, soft_shadow,
     thin_slider, trunc_galley, Icon,
 };
@@ -50,6 +51,7 @@ mod explore;
 mod layout;
 mod library;
 mod media_controls;
+mod memory;
 mod notifications;
 mod modals;
 mod navigation;
@@ -64,6 +66,7 @@ mod tray;
 
 use components::*;
 use media_controls::OsMediaControls;
+use memory::MemoryMonitor;
 use notifications::TrackNotifier;
 use tray::{SystemTray, TrayCommand};
 use theme::*;
@@ -76,7 +79,10 @@ const IMPORT_CONCURRENCY: usize = 4;
 /// Intervalos de repintado: animaciones fluidas, barra de progreso e inactivo.
 const REPAINT_ANIMATION: Duration = Duration::from_millis(16);
 const REPAINT_PLAYING: Duration = Duration::from_millis(250);
-const REPAINT_ROW_ANIMATION: Duration = Duration::from_millis(50);
+/// Con la ventana oculta solo hay que seguir el estado del reproductor.
+const REPAINT_HIDDEN: Duration = Duration::from_secs(1);
+/// Canciones de «Agregadas recientemente» en el Inicio.
+const HOME_RECENT: usize = 12;
 /// Cada cuanto se comprueba si el contenido del Inicio esta desactualizado.
 const HOME_RECHECK: Duration = Duration::from_secs(30 * 60);
 
@@ -234,12 +240,28 @@ enum GuiEvent {
         target: CoverTarget,
         result: Option<std::result::Result<PathBuf, String>>,
     },
+    /// Canciones de la vista actual, leidas en segundo plano.
+    TracksLoaded {
+        token: u64,
+        tracks: Vec<Track>,
+    },
+    /// Cola lista para reproducirse desde `index`.
+    QueueLoaded {
+        token: u64,
+        tracks: Vec<Track>,
+        index: usize,
+    },
+    OfflineSongsLoaded(Vec<Track>),
     /// Contenido nuevo del Inicio; `None` si el guardado sigue vigente.
     HomeFeedDone(Option<Box<HomeFeed>>),
     /// Orden recibida desde los controles multimedia del sistema.
     MediaControl(souvlaki::MediaControlEvent),
     /// Orden recibida desde el icono de la bandeja.
     Tray(TrayCommand),
+    MemoryCleaned {
+        before: MemoryUsage,
+        after: MemoryUsage,
+    },
 }
 
 /// Emisor de eventos hacia la interfaz que ademas la despierta, para que la
@@ -292,6 +314,7 @@ struct FreePlayGui {
     tray: Option<SystemTray>,
     notifier: TrackNotifier,
     prefs: DesktopPreferences,
+    memory: MemoryMonitor,
     /// La ventana esta oculta (o minimizada en Wayland) en la bandeja.
     window_hidden: bool,
     /// Se pidio salir de verdad: el cierre no se desvia a la bandeja.
@@ -323,6 +346,9 @@ struct FreePlayGui {
     active_playlist_id: Option<i64>,
     active_playlist_name: String,
     displayed_tracks: Vec<Track>,
+    /// Identifica la ultima carga de `displayed_tracks`; las anteriores se descartan.
+    tracks_token: u64,
+    tracks_loading: bool,
     last_search_tracks: Vec<Track>,
     last_search_label: String,
     search_is_playlist: bool,
@@ -335,6 +361,8 @@ struct FreePlayGui {
     playlist_edit: Option<PlaylistEdit>,
 
     play_token: u64,
+    /// Identifica la ultima cola pedida en segundo plano.
+    queue_token: u64,
     radio_token: u64,
     auto_radio_enabled: bool,
     radio_fetching: bool,
@@ -363,6 +391,8 @@ struct FreePlayGui {
     /// Hay una transicion de color de fondo en curso (necesita repintado).
     tint_animating: bool,
     show_eq_detail: bool,
+    /// El ecualizador cambio y falta guardarlo en la sesion.
+    eq_save_pending: bool,
     cover_dialog_open: bool,
     settings_offline_songs: Vec<Track>,
     rec_settings: RecommenderSettings,
@@ -445,6 +475,7 @@ impl FreePlayGui {
             tray: None,
             notifier: TrackNotifier::default(),
             prefs,
+            memory: MemoryMonitor::default(),
             window_hidden: false,
             quitting: false,
             tray_hint_shown: false,
@@ -469,6 +500,8 @@ impl FreePlayGui {
             active_playlist_id: None,
             active_playlist_name: String::new(),
             displayed_tracks: Vec::new(),
+            tracks_token: 0,
+            tracks_loading: false,
             last_search_tracks: Vec::new(),
             last_search_label: String::new(),
             search_is_playlist: false,
@@ -480,6 +513,7 @@ impl FreePlayGui {
             import_busy: false,
             playlist_edit: None,
             play_token: 0,
+            queue_token: 0,
             radio_token: 0,
             auto_radio_enabled: false,
             radio_fetching: false,
@@ -502,14 +536,14 @@ impl FreePlayGui {
             ambient: [PAL_PLUM, PAL_BASE],
             tint_animating: false,
             show_eq_detail: false,
+            eq_save_pending: false,
             cover_dialog_open: false,
             settings_offline_songs: Vec::new(),
         };
 
         app.refresh_playlists();
         app.reload_custom_covers();
-        app.load_library_tracks("");
-        app.active_view = ViewKind::Explore;
+        app.load_home();
         app.restore_session();
 
         if let Some(q) = initial_query {
@@ -552,48 +586,78 @@ impl FreePlayGui {
     /// indicada (tras guardar o borrar canciones).
     fn refresh_visible_collection(&mut self, changed_playlist: Option<i64>) {
         match self.active_view {
-            ViewKind::Library | ViewKind::Explore => self.load_library_tracks(""),
+            ViewKind::Library => self.load_tracks(true, |db| db.get_all_songs("").unwrap_or_default()),
+            ViewKind::Explore => self.load_home(),
             ViewKind::Playlist => {
                 let same = changed_playlist.is_none() || self.active_playlist_id == changed_playlist;
                 if let (true, Some(id)) = (same, self.active_playlist_id) {
-                    if let Some(pl) = self.db.get_playlist(id).ok().flatten() {
-                        let mut tracks = self.db.get_playlist_songs(pl.id, "").unwrap_or_default();
-                        let _ = self.db.hydrate_local_paths(&mut tracks);
-                        self.displayed_tracks = tracks;
-                    }
+                    self.load_tracks(true, move |db| db.get_playlist_songs(id, "").unwrap_or_default());
                 }
             }
             _ => {}
         }
     }
 
-    fn load_library_tracks(&mut self, filter: &str) {
-        let mut tracks = self.db.get_all_songs(filter).unwrap_or_default();
-        let _ = self.db.hydrate_local_paths(&mut tracks);
+    /// Sustituye la lista visible y descarta cualquier carga en curso.
+    fn set_displayed_tracks(&mut self, tracks: Vec<Track>) {
+        self.tracks_token += 1;
+        self.tracks_loading = false;
         self.displayed_tracks = tracks;
     }
 
+    /// Lee la lista visible en segundo plano: SQLite y el disco no bloquean la
+    /// interfaz. Con `keep_current` se sigue viendo la actual hasta que llegue
+    /// la nueva; si no, se vacia para no mezclar canciones de otra vista.
+    fn load_tracks(
+        &mut self,
+        keep_current: bool,
+        load: impl FnOnce(&MusicDatabase) -> Vec<Track> + Send + 'static,
+    ) {
+        if !keep_current {
+            self.displayed_tracks.clear();
+        }
+        self.tracks_token += 1;
+        self.tracks_loading = true;
+        let token = self.tracks_token;
+        let (db, tx) = (self.db.clone(), self.tx.clone());
+        self.rt.spawn_blocking(move || {
+            let mut tracks = load(&db);
+            let _ = db.hydrate_local_paths(&mut tracks);
+            let _ = tx.send(GuiEvent::TracksLoaded { token, tracks });
+        });
+    }
+
+    fn load_home(&mut self) {
+        let same = self.active_view == ViewKind::Explore;
+        self.active_view = ViewKind::Explore;
+        self.active_playlist_id = None;
+        self.load_tracks(same, |db| db.recent_songs(HOME_RECENT).unwrap_or_default());
+        self.sync_capture_engine();
+    }
+
     fn load_library(&mut self, filter: &str) {
+        let same = self.active_view == ViewKind::Library;
         self.active_view = ViewKind::Library;
         self.active_playlist_id = None;
         self.active_playlist_name.clear();
-        self.load_library_tracks(filter);
+        let filter = filter.to_string();
+        self.load_tracks(same, move |db| db.get_all_songs(&filter).unwrap_or_default());
         self.sync_capture_engine();
     }
 
     fn load_playlist(&mut self, pl: &Playlist, filter: &str) {
+        let same = self.active_view == ViewKind::Playlist && self.active_playlist_id == Some(pl.id);
         self.active_view = ViewKind::Playlist;
         self.active_playlist_id = Some(pl.id);
         self.active_playlist_name = pl.nombre.clone();
-        let mut tracks = self.db.get_playlist_songs(pl.id, filter).unwrap_or_default();
-        let _ = self.db.hydrate_local_paths(&mut tracks);
-        self.displayed_tracks = tracks;
+        let (id, filter) = (pl.id, filter.to_string());
+        self.load_tracks(same, move |db| db.get_playlist_songs(id, &filter).unwrap_or_default());
         self.sync_capture_engine();
     }
 
     fn load_queue(&mut self) {
         self.active_view = ViewKind::Queue;
-        self.displayed_tracks = self.player.queue();
+        self.set_displayed_tracks(self.player.queue());
         self.sync_capture_engine();
     }
 
@@ -602,6 +666,7 @@ impl FreePlayGui {
         let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
         self.rt.spawn_blocking(self.db.session_writer(state));
         self.last_session_save = Instant::now();
+        self.eq_save_pending = false;
     }
 
     fn restore_session(&mut self) {
@@ -675,11 +740,18 @@ impl FreePlayGui {
 
     /// Pide el siguiente repintado segun lo que hay en pantalla: 60 FPS solo
     /// con el visualizador o las letras animadas sonando, ~4 FPS para la barra
-    /// de progreso y, en pausa, solo ante eventos o entrada del usuario.
+    /// de progreso y, en pausa, solo ante eventos o entrada del usuario. Con la
+    /// ventana oculta basta con seguir el estado del reproductor.
     fn schedule_repaint(&self, ctx: &egui::Context) {
         let playing = self.cached_status.is_playing;
         // Cargando o arrancando una pista: hay que seguir consultando el estado.
         let active = self.cached_status.current_track.is_some() && !self.cached_status.is_paused;
+        if self.window_invisible(ctx) {
+            if playing || active {
+                ctx.request_repaint_after(REPAINT_HIDDEN);
+            }
+            return;
+        }
         let animated_view = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
         if playing && animated_view {
             ctx.request_repaint_after(REPAINT_ANIMATION);
@@ -699,10 +771,11 @@ impl FreePlayGui {
 impl eframe::App for FreePlayGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _ = self.ui_ctx.set(ctx.clone());
+        self.detect_window_restored(ctx);
         self.process_events();
         self.covers.poll(ctx);
         self.handle_close_request(ctx);
-        self.schedule_repaint(ctx);
+        self.sample_memory(ctx);
 
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.toggle_pause_or_resume();
@@ -716,6 +789,8 @@ impl eframe::App for FreePlayGui {
         self.render_central(ctx, now_t, smooth_track.as_deref(), smooth_pos);
         self.render_modals(ctx);
         self.render_toast(ctx);
+        // Al final: las vistas deciden en este frame si hay algo que animar.
+        self.schedule_repaint(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

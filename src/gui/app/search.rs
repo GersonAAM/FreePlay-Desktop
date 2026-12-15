@@ -22,13 +22,17 @@ impl FreePlayGui {
             let result = if is_youtube_url(&q) {
                 yt.search_or_extract(&q, SEARCH_BLOCK).await.map(|(label, tracks)| (label, tracks, None))
             } else {
-                yt.search_candidates(&q, 0, SEARCH_BLOCK)
-                    .await
-                    .map(|cands| (format!("YouTube: '{q}'"), rank_candidates(&db, &q, cands), Some(q.clone())))
+                match yt.search_candidates(&q, 0, SEARCH_BLOCK).await {
+                    Ok(cands) => {
+                        let tracks = rank_task(&db, &q, cands).await;
+                        Ok((format!("YouTube: '{q}'"), tracks, Some(q.clone())))
+                    }
+                    Err(e) => Err(e),
+                }
             };
             match result {
-                Ok((label, mut tracks, query)) => {
-                    let _ = db.hydrate_local_paths(&mut tracks);
+                Ok((label, tracks, query)) => {
+                    let tracks = hydrate_task(&db, tracks).await;
                     let is_pl = label.starts_with("Playlist YT:");
                     let _ = tx.send(GuiEvent::SearchDone {
                         token,
@@ -64,8 +68,8 @@ impl FreePlayGui {
         self.rt.spawn(async move {
             match yt.search_candidates(&q, offset, SEARCH_BLOCK).await {
                 Ok(cands) => {
-                    let mut tracks = rank_candidates(&db, &q, cands);
-                    let _ = db.hydrate_local_paths(&mut tracks);
+                    let tracks = rank_task(&db, &q, cands).await;
+                    let tracks = hydrate_task(&db, tracks).await;
                     let _ = tx.send(GuiEvent::SearchMore { token, tracks });
                 }
                 Err(e) => {
@@ -154,39 +158,43 @@ impl FreePlayGui {
             } else {
                 base
             };
-            // El nombre de playlist es unico: si ya existe, se numera.
-            let existing: HashSet<String> = db
-                .list_playlists()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.nombre.to_lowercase())
-                .collect();
-            let mut name = base.clone();
-            let mut n = 2;
-            while existing.contains(&name.to_lowercase()) {
-                name = format!("{base} ({n})");
-                n += 1;
-            }
-
-            let pl = match db.create_playlist(&name) {
-                Ok(pl) => pl,
+            let missing = total - found.len();
+            let saved = db_task(&db, move |db| save_imported_playlist(db, &base, &found))
+                .await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("la tarea se interrumpio")));
+            let (pl, added) = match saved {
+                Ok(saved) => saved,
                 Err(e) => {
                     let _ = tx.send(GuiEvent::ImportError(format!("No se pudo crear la playlist: {e}")));
                     return;
                 }
             };
-            let mut added = 0;
-            for tr in &found {
-                if db.add_song_to_playlist(pl.id, tr).unwrap_or(false) {
-                    added += 1;
-                }
-            }
             let _ = tx.send(GuiEvent::ImportDone {
                 playlist_id: pl.id,
                 name: pl.nombre,
                 added,
-                missing: total - found.len(),
+                missing,
             });
         });
     }
+}
+
+/// Crea la playlist importada con sus canciones y devuelve cuantas se agregaron.
+fn save_imported_playlist(db: &MusicDatabase, base: &str, tracks: &[Track]) -> Result<(Playlist, usize)> {
+    // El nombre de playlist es unico: si ya existe, se numera.
+    let existing: HashSet<String> = db
+        .list_playlists()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.nombre.to_lowercase())
+        .collect();
+    let mut name = base.to_string();
+    let mut n = 2;
+    while existing.contains(&name.to_lowercase()) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    let pl = db.create_playlist(&name)?;
+    let added = db.add_songs_to_playlist(pl.id, tracks)?;
+    Ok((pl, added))
 }

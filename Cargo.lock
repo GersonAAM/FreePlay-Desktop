@@ -1218,6 +1218,7 @@ dependencies = [
  "flate2",
  "image",
  "ksni",
+ "libc",
  "notify-rust",
  "rand 0.9.5",
  "raw-window-handle",
@@ -1234,6 +1235,7 @@ dependencies = [
  "tray-icon",
  "unicode-normalization",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

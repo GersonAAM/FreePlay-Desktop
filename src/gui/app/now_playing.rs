@@ -15,9 +15,9 @@ impl FreePlayGui {
             Some(a) => (a.primary, a.secondary),
             None => (PAL_PLUM, PAL_BASE),
         };
-        self.ambient[0] = lerp_color(self.ambient[0], tp, 0.06);
-        self.ambient[1] = lerp_color(self.ambient[1], ts, 0.06);
-        self.tint_animating = color_distance(self.ambient[0], tp) > 3 || color_distance(self.ambient[1], ts) > 3;
+        self.ambient[0] = approach_color(self.ambient[0], tp, 0.06);
+        self.ambient[1] = approach_color(self.ambient[1], ts, 0.06);
+        self.tint_animating = self.ambient != [tp, ts];
         let [a0, a1] = self.ambient;
 
         // Fondo ambiental

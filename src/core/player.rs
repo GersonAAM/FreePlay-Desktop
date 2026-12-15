@@ -1821,6 +1821,11 @@ impl AudioPlayer {
         status(Some(track), !idle && !paused, paused, time_pos, duration)
     }
 
+    /// PID del proceso de mpv mientras siga en marcha.
+    pub fn engine_pid(&self) -> Option<u32> {
+        self.backend.proc.lock_safe().as_ref().map(|child| child.id())
+    }
+
     pub fn shutdown(&self) {
         self.backend.shutdown();
     }

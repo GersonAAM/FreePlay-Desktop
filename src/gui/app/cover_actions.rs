@@ -6,7 +6,10 @@ impl FreePlayGui {
     }
 
     pub(super) fn reload_settings_lists(&mut self) {
-        self.settings_offline_songs = self.db.offline_songs().unwrap_or_default();
+        let (db, tx) = (self.db.clone(), self.tx.clone());
+        self.rt.spawn_blocking(move || {
+            let _ = tx.send(GuiEvent::OfflineSongsLoaded(db.offline_songs().unwrap_or_default()));
+        });
         self.refresh_playlists();
     }
 

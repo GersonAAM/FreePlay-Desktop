@@ -36,16 +36,16 @@ impl FreePlayGui {
                     if nav_item(ui, "Configuración", self.active_view == ViewKind::Settings) {
                         self.open_settings();
                     }
+                    if self.prefs.memory_monitor {
+                        self.render_memory_indicator(ui);
+                    }
                     ui.add_space(4.0);
                     ui.separator();
 
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         section_label(ui, "MENÚ");
                         if nav_item(ui, "Inicio", self.active_view == ViewKind::Explore) {
-                            self.active_view = ViewKind::Explore;
-                            self.active_playlist_id = None;
-                            self.load_library_tracks("");
-                            self.sync_capture_engine();
+                            self.load_home();
                         }
                         if nav_item(ui, "Biblioteca", self.active_view == ViewKind::Library) {
                             self.load_library("");
