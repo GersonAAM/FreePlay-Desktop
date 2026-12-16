@@ -117,7 +117,7 @@ impl FreePlayGui {
                         play_all = true;
                     }
                     if let Some(pl) = &playlist {
-                        let downloading = self.downloading_playlists.contains(&pl.id);
+                        let downloading = self.downloading_playlists.contains_key(&pl.id);
                         let label = if downloading {
                             "Descargando…"
                         } else if pl.offline {

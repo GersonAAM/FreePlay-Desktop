@@ -22,6 +22,12 @@ use crate::core::database::{SessionState, SessionTrackEntry, Track};
 use crate::core::sync::LockExt;
 use crate::core::youtube::{is_safe_header, resolve_tool_bin, ResolvedStream};
 
+/// Desvio admitido entre un salto y la posicion que informa mpv despues.
+const SEEK_TOLERANCE: f64 = 1.0;
+/// Tiempo tras el cual un salto se da por terminado.
+const SEEK_SETTLE: Duration = Duration::from_secs(2);
+/// Desfase del reloj a partir del cual se corrige de golpe.
+const CLOCK_SNAP: f64 = 0.25;
 /// Espera maxima por la respuesta de un comando sincronico a mpv.
 const IPC_REPLY_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -100,6 +106,8 @@ pub const EQ_PRESETS: [(&str, [i32; 5]); 4] = [
     ("Agudos", [-1, 0, 1, 5, 8]),
 ];
 
+/// Cadena de filtros del ecualizador. Cada banda lleva su etiqueta para poder
+/// cambiar su ganancia sin recrear el filtro.
 pub fn build_mpv_equalizer_af(gains: &[i32; 5]) -> String {
     if gains.iter().all(|&g| g == 0) {
         return String::new();
@@ -107,9 +115,10 @@ pub fn build_mpv_equalizer_af(gains: &[i32; 5]) -> String {
     let filters: Vec<String> = EQ_FREQS
         .iter()
         .zip(gains.iter())
-        .map(|(f, g)| format!("equalizer=f={f}:t=q:w=1:g={g}"))
+        .enumerate()
+        .map(|(i, (f, g))| format!("@eq{i}:lavfi=[equalizer=f={f}:t=q:w=1:g={g}]"))
         .collect();
-    format!("lavfi=[{}]", filters.join(","))
+    filters.join(",")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,12 +202,25 @@ pub enum PlayerEvent {
 }
 
 /// Estado de mpv que llega por `observe_property`; leerlo no hace E/S.
+/// Posicion que informo mpv y cuando llego, para interpolar entre avisos.
+#[derive(Debug, Clone, Copy)]
+struct TimeSample {
+    pos: f64,
+    at: Instant,
+}
+
+impl TimeSample {
+    fn now(pos: f64) -> Self {
+        Self { pos: pos.max(0.0), at: Instant::now() }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MpvSnapshot {
     idle: bool,
     pause: bool,
     core_idle: bool,
-    time_pos: Option<f64>,
+    time_pos: Option<TimeSample>,
     duration: f64,
 }
 
@@ -224,6 +246,37 @@ struct IpcShared {
     latest_played: bool,
     file_loaded: bool,
     snap: MpvSnapshot,
+    /// Ultimo salto pedido, mientras puedan llegar posiciones anteriores a el.
+    seeking: Option<TimeSample>,
+}
+
+impl IpcShared {
+    /// Olvida la posicion al cambiar de archivo.
+    fn reset_time(&mut self) {
+        self.snap.time_pos = None;
+        self.seeking = None;
+    }
+
+    /// Anota la posicion que informa mpv, salvo que sea anterior al salto que
+    /// se acaba de pedir: la barra volveria atras un instante.
+    fn time_changed(&mut self, pos: Option<f64>) {
+        if let Some(seek) = self.seeking {
+            let arrived = pos.is_some_and(|p| (p - seek.pos).abs() <= SEEK_TOLERANCE);
+            if !arrived && seek.at.elapsed() < SEEK_SETTLE {
+                return;
+            }
+            self.seeking = None;
+        }
+        self.snap.time_pos = pos.map(TimeSample::now);
+    }
+}
+
+/// Ganancias del ecualizador en mpv. Las del filtro en marcha se pierden al
+/// saltar de posicion o cambiar de archivo; entonces valen las de la propiedad.
+#[derive(Default)]
+struct EqState {
+    property: [i32; 5],
+    live: [i32; 5],
 }
 
 enum IpcJob {
@@ -261,6 +314,7 @@ struct IpcMpvBackend {
     running: Arc<AtomicBool>,
     shut_down: AtomicBool,
     shared: Arc<Mutex<IpcShared>>,
+    eq: Mutex<EqState>,
 }
 
 /// Crea (o reutiliza) un directorio accesible solo por el usuario para el
@@ -402,6 +456,7 @@ impl IpcMpvBackend {
             running,
             shut_down: AtomicBool::new(false),
             shared,
+            eq: Mutex::default(),
         })
     }
 
@@ -417,6 +472,7 @@ impl IpcMpvBackend {
             running: Arc::new(AtomicBool::new(false)),
             shut_down: AtomicBool::new(false),
             shared: Arc::default(),
+            eq: Mutex::default(),
         }
     }
 
@@ -523,7 +579,7 @@ impl IpcMpvBackend {
                         Some("idle-active") => {
                             s.snap.idle = data.and_then(Value::as_bool).unwrap_or(true)
                         }
-                        Some("playback-time") => s.snap.time_pos = data.and_then(Value::as_f64),
+                        Some("playback-time") => s.time_changed(data.and_then(Value::as_f64)),
                         Some("duration") => {
                             s.snap.duration = data.and_then(Value::as_f64).unwrap_or(0.0)
                         }
@@ -533,7 +589,7 @@ impl IpcMpvBackend {
                 "start-file" => {
                     let mut s = shared.lock_safe();
                     s.file_loaded = false;
-                    s.snap.time_pos = None;
+                    s.reset_time();
                 }
                 "file-loaded" => {
                     shared.lock_safe().file_loaded = true;
@@ -614,8 +670,9 @@ impl IpcMpvBackend {
         s.latest_played = true;
         s.play_seq = play_seq;
         s.file_loaded = false;
-        s.snap.time_pos = None;
+        s.reset_time();
         s.snap.pause = false;
+        self.fix_equalizer();
 
         let header_list: Vec<String> = headers
             .iter()
@@ -651,12 +708,35 @@ impl IpcMpvBackend {
         s.latest_played = false;
         s.play_seq = 0;
         s.file_loaded = false;
-        s.snap.time_pos = None;
+        s.reset_time();
         self.send(json!(["stop"]));
     }
 
-    fn set_audio_filter(&self, af_chain: &str) {
-        self.send(json!(["set_property", "af", af_chain]));
+    /// Aplica las ganancias del ecualizador. Con el filtro ya en marcha solo
+    /// ajusta las bandas que cambian: recrearlo produce un chasquido.
+    fn set_equalizer(&self, gains: [i32; 5]) {
+        let running = self.shared.lock_safe().file_loaded;
+        {
+            let mut eq = self.eq.lock_safe();
+            let before = std::mem::replace(&mut eq.live, gains);
+            if running && eq.property != [0; 5] {
+                for (band, gain) in gains.iter().enumerate().filter(|(i, g)| before[*i] != **g) {
+                    self.send(json!(["af-command", format!("eq{band}"), "gain", gain.to_string()]));
+                }
+                return;
+            }
+        }
+        self.fix_equalizer();
+    }
+
+    /// Pasa a la propiedad `af` las ganancias cambiadas en marcha. Se llama
+    /// cuando el audio se interrumpe de todos modos.
+    fn fix_equalizer(&self) {
+        let mut eq = self.eq.lock_safe();
+        if eq.property != eq.live {
+            eq.property = eq.live;
+            self.send(json!(["set_property", "af", build_mpv_equalizer_af(&eq.live)]));
+        }
     }
 
     fn set_pause(&self, paused: bool) {
@@ -669,7 +749,7 @@ impl IpcMpvBackend {
     }
 
     fn get_time_pos(&self) -> f64 {
-        self.shared.lock_safe().snap.time_pos.unwrap_or(0.0)
+        self.shared.lock_safe().snap.time_pos.map_or(0.0, |t| t.pos)
     }
 
     fn get_duration(&self) -> f64 {
@@ -677,7 +757,7 @@ impl IpcMpvBackend {
     }
 
     /// `(idle, pausado, core_idle, archivo_cargado, posicion, duracion)` sin E/S.
-    fn get_playback_snapshot(&self) -> (bool, bool, bool, bool, Option<f64>, f64) {
+    fn get_playback_snapshot(&self) -> (bool, bool, bool, bool, Option<TimeSample>, f64) {
         let s = self.shared.lock_safe();
         if s.snap.idle {
             return (true, false, true, false, None, 0.0);
@@ -702,7 +782,13 @@ impl IpcMpvBackend {
 
     fn seek_absolute(&self, seconds: f64) {
         let target = seconds.max(0.0);
-        self.shared.lock_safe().snap.time_pos = Some(target);
+        {
+            let mut s = self.shared.lock_safe();
+            let sample = TimeSample::now(target);
+            s.snap.time_pos = Some(sample);
+            s.seeking = Some(sample);
+        }
+        self.fix_equalizer();
         self.send(json!(["seek", target, "absolute"]));
     }
 
@@ -747,13 +833,47 @@ struct PlayerInner {
     clock_mono: Instant,
     clock_dur: f64,
     clock_playing: bool,
+    /// Ultimo aviso de posicion ya incorporado al reloj.
+    clock_sample: Option<Instant>,
     /// Segundos efectivamente reproducidos de la pista actual (sin pausas
     /// ni saltos), acumulados hasta `listen_since`.
     listen_accum: f64,
     listen_since: Option<Instant>,
 }
 
+/// Corrige el reloj con una posicion nueva de mpv. Los desvios pequenos se
+/// absorben poco a poco y sin retroceder respecto a lo ya mostrado.
+fn sync_clock(shown: f64, predicted: f64, target: f64) -> f64 {
+    let error = target - predicted;
+    if error.abs() > CLOCK_SNAP {
+        target
+    } else {
+        (predicted + error * 0.2).max(shown)
+    }
+}
+
 impl PlayerInner {
+    /// Avanza el reloj hasta ahora y devuelve la posicion. Entre avisos de mpv
+    /// (unos diez por segundo) interpola.
+    fn advance_clock(&mut self, sample: TimeSample, playing: bool, duration: f64) -> f64 {
+        let now = Instant::now();
+        let mut pos = self.clock_pos;
+        if self.clock_playing {
+            pos += now.duration_since(self.clock_mono).as_secs_f64();
+        }
+        if self.clock_sample != Some(sample.at) {
+            self.clock_sample = Some(sample.at);
+            let since = if playing { now.duration_since(sample.at).as_secs_f64() } else { 0.0 };
+            pos = sync_clock(self.clock_pos, pos, sample.pos + since);
+        }
+        if duration > 0.0 {
+            pos = pos.min(duration);
+        }
+        self.clock_pos = pos;
+        self.clock_mono = now;
+        pos
+    }
+
     /// Cambia el estado del reloj acumulando el tiempo realmente escuchado.
     fn set_clock_playing(&mut self, playing: bool) {
         let now = Instant::now();
@@ -800,6 +920,7 @@ impl AudioPlayer {
             clock_mono: Instant::now(),
             clock_dur: 0.0,
             clock_playing: false,
+            clock_sample: None,
             listen_accum: 0.0,
             listen_since: None,
         }));
@@ -1065,13 +1186,12 @@ impl AudioPlayer {
 
     pub fn set_eq_gains(&self, gains: [i32; 5], preset_name: &str) -> [i32; 5] {
         let clamped = gains.map(|g| g.clamp(EQ_MIN_DB, EQ_MAX_DB));
-        let af_str = build_mpv_equalizer_af(&clamped);
         {
             let mut g = self.inner.lock_safe();
             g.eq_gains = clamped;
             g.eq_preset_name = preset_name.to_string();
         }
-        self.backend.set_audio_filter(&af_str);
+        self.backend.set_equalizer(clamped);
         clamped
     }
 
@@ -1801,25 +1921,27 @@ impl AudioPlayer {
         } else {
             track_dur
         };
-        let (time_pos, actually_playing) = if !idle && file_loaded {
-            if let Some(rt) = raw_time {
-                (rt.max(0.0), !paused && !core_idle)
-            } else {
-                (saved_pos, false)
-            }
-        } else {
-            (if idle { 0.0 } else { saved_pos }, false)
+        let sample = raw_time.filter(|_| !idle && file_loaded);
+        let actually_playing = sample.is_some() && !paused && !core_idle;
+        let mut time_pos = match sample {
+            Some(t) => t.pos,
+            None if idle => 0.0,
+            None => saved_pos,
         };
 
         {
             let mut g = self.inner.lock_safe();
             if !g.loading_stream && g.active_play_seq == seq_before {
-                g.clock_pos = time_pos;
                 g.clock_dur = duration;
+                if let Some(sample) = sample {
+                    time_pos = g.advance_clock(sample, actually_playing, duration);
+                } else {
+                    g.clock_pos = time_pos;
+                    g.clock_mono = Instant::now();
+                }
                 if g.clock_playing != actually_playing {
                     g.set_clock_playing(actually_playing);
                 }
-                g.clock_mono = Instant::now();
             }
         }
 
@@ -1882,6 +2004,7 @@ mod tests {
             clock_mono: Instant::now(),
             clock_dur: 0.0,
             clock_playing: false,
+            clock_sample: None,
             listen_accum: 0.0,
             listen_since: None,
         }
@@ -1919,8 +2042,52 @@ mod tests {
     fn test_build_mpv_equalizer_af() {
         assert_eq!(build_mpv_equalizer_af(&[0, 0, 0, 0, 0]), "");
         let af = build_mpv_equalizer_af(&[7, 5, 0, 0, 1]);
-        assert!(af.starts_with("lavfi=["));
-        assert!(af.contains("equalizer=f=60:t=q:w=1:g=7"));
+        assert!(af.starts_with("@eq0:lavfi=[equalizer=f=60:t=q:w=1:g=7],@eq1:"));
         assert!(af.contains("equalizer=f=14000:t=q:w=1:g=1"));
+    }
+
+    #[test]
+    fn el_ecualizador_no_recrea_el_filtro_en_marcha() {
+        let (tx, jobs) = mpsc::channel();
+        let backend = IpcMpvBackend::detached_for_test(tx);
+        let sent = || -> Vec<String> {
+            jobs.try_iter().map(|IpcJob::Command { payload, .. }| payload[0].as_str().unwrap().to_string()).collect()
+        };
+        backend.shared.lock_safe().file_loaded = true;
+        backend.set_equalizer([1, 0, 0, 0, 0]);
+        assert_eq!(sent(), ["set_property"]);
+        backend.set_equalizer([4, 2, 0, 0, 0]);
+        assert_eq!(sent(), ["af-command", "af-command"]);
+        // Un salto recrea el filtro: antes se fija lo cambiado, una sola vez.
+        backend.seek_absolute(5.0);
+        assert_eq!(sent(), ["set_property", "seek"]);
+        backend.seek_absolute(6.0);
+        assert_eq!(sent(), ["seek"]);
+    }
+
+    #[test]
+    fn una_posicion_anterior_al_salto_se_ignora() {
+        let mut s = IpcShared { seeking: Some(TimeSample::now(60.0)), ..Default::default() };
+        s.snap.time_pos = s.seeking;
+        s.time_changed(Some(12.0));
+        s.time_changed(None);
+        assert_eq!(s.snap.time_pos.unwrap().pos, 60.0);
+        s.time_changed(Some(60.1));
+        s.time_changed(Some(59.0));
+        assert_eq!(s.snap.time_pos.unwrap().pos, 59.0);
+    }
+
+    #[test]
+    fn el_reloj_interpola_entre_avisos() {
+        let mut g = inner_with(vec![item("A", QueueSource::Context)], vec![], 0);
+        let sample = TimeSample::now(10.0);
+        g.advance_clock(sample, true, 100.0);
+        g.set_clock_playing(true);
+        thread::sleep(Duration::from_millis(30));
+        let pos = g.advance_clock(sample, true, 100.0);
+        assert!((10.03..10.2).contains(&pos), "{pos}");
+        // Desvio pequeno: no retrocede. Grande: salta.
+        assert_eq!(sync_clock(5.0, 5.01, 4.9), 5.0);
+        assert_eq!(sync_clock(5.0, 5.01, 2.0), 2.0);
     }
 }

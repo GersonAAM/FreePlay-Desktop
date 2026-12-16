@@ -182,7 +182,7 @@ impl FreePlayGui {
                 .show(ctx, |ui| {
                     ui.label(RichText::new(format!("¿Eliminar «{}» de tu biblioteca?", track.titulo)).strong());
                     ui.label(
-                        RichText::new("También se quitará de todas tus playlists.")
+                        RichText::new("También se quitará de todas tus playlists y se borrará su descarga.")
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );
@@ -221,6 +221,9 @@ impl FreePlayGui {
                             self.forget_custom_cover(&CoverTarget::Playlist(pl.id));
                             match self.db.delete_playlist(pl.id) {
                                 Ok(()) => {
+                                    if let Some(task) = self.downloading_playlists.remove(&pl.id) {
+                                        task.abort();
+                                    }
                                     if self.active_view == ViewKind::Playlist
                                         && self.active_playlist_id == Some(pl.id)
                                     {

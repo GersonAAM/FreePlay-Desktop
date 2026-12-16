@@ -122,6 +122,8 @@ impl FreePlayGui {
                     self.covers.invalidate(&path);
                     remove_custom_cover_file(&path);
                 }
+                let (yt, id) = (self.yt.clone(), track.youtube_id.clone());
+                self.rt.spawn_blocking(move || yt.delete_offline_file(&id));
                 self.reload_custom_covers();
                 self.refresh_playlists();
                 self.refresh_visible_collection(None);

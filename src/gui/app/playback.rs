@@ -34,6 +34,7 @@ impl FreePlayGui {
     pub(super) fn start_playback(&mut self, mut track: Track, start_at_sec: f64) {
         // Descarta una cola que aun se estuviera preparando.
         self.queue_token += 1;
+        self.radio_autoplay = false;
         // Con red, la busqueda del archivo local va en `resolve_and_play`; sin
         // ella hay que saber ya si la cancion se puede reproducir.
         if net::is_offline() && track.ruta_local.is_none() {
@@ -200,7 +201,11 @@ impl FreePlayGui {
         }
         self.preloaded_target_id = Some(next.youtube_id.clone());
         let (yt, db) = (self.yt.clone(), self.db.clone());
-        self.rt.spawn(async move {
+        // Si la siguiente cambio, la precarga anterior ya no hace falta.
+        if let Some(task) = self.preload_task.take() {
+            task.abort();
+        }
+        let task = self.rt.spawn(async move {
             // La cola puede no saber aun que la cancion esta descargada.
             let (svc, id) = (yt.clone(), next.youtube_id.clone());
             let local = db_task(&db, move |db| locate_local_file(db, &svc, &id)).await.flatten();
@@ -208,6 +213,7 @@ impl FreePlayGui {
                 let _ = yt.preload_stream(&next).await;
             }
         });
+        self.preload_task = Some(task.abort_handle());
     }
 
     /// mpv no pudo reproducir la pista actual: se reintenta una vez con un
@@ -247,7 +253,7 @@ impl FreePlayGui {
     }
 
     pub(super) fn maybe_replenish_radio(&mut self) {
-        if !self.auto_radio_enabled || self.radio_fetching {
+        if !self.auto_radio_enabled || self.radio_task.is_some() {
             return;
         }
         if self.player.non_radio_remaining() > 0 {
@@ -259,7 +265,7 @@ impl FreePlayGui {
                 .current_track()
                 .or_else(|| self.player.last_in_queue())
             {
-                self.trigger_radio(seed, self.radio_token, false);
+                self.trigger_radio(seed, false);
             }
         }
     }
@@ -271,11 +277,10 @@ impl FreePlayGui {
             return;
         };
         if !self.auto_radio_enabled {
-            self.auto_radio_enabled = true;
-            self.radio_token += 1;
+            self.begin_radio_session(true);
             self.notify("Fin de la cola: continuando con recomendaciones", ACCENT_CYAN);
         }
-        self.trigger_radio(seed, self.radio_token, true);
+        self.trigger_radio(seed, true);
     }
 
     pub(super) fn open_listening(&mut self, track: &Track) {
@@ -333,11 +338,28 @@ impl FreePlayGui {
         }
     }
 
-    pub(super) fn trigger_radio(&mut self, seed: Track, session_token: u64, auto_play: bool) {
-        if !self.auto_radio_enabled || self.radio_fetching || net::is_offline() {
+    /// Empieza una cola nueva: lo que la radio estuviera buscando para la
+    /// anterior se cancela, con su proceso de yt-dlp.
+    pub(super) fn begin_radio_session(&mut self, enabled: bool) {
+        self.auto_radio_enabled = enabled;
+        self.radio_token += 1;
+        self.radio_autoplay = false;
+        if let Some(task) = self.radio_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Busca recomendaciones a partir de `seed`. Con `auto_play` empieza a
+    /// reproducirlas al llegar, aunque la busqueda ya estuviera en curso.
+    pub(super) fn trigger_radio(&mut self, seed: Track, auto_play: bool) {
+        if !self.auto_radio_enabled || net::is_offline() {
             return;
         }
-        self.radio_fetching = true;
+        self.radio_autoplay |= auto_play;
+        if self.radio_task.is_some() {
+            return;
+        }
+        let token = self.radio_token;
         let yt = self.yt.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
@@ -345,7 +367,7 @@ impl FreePlayGui {
         let hist = self.player.recent_history();
         let cola = self.player.queue();
         let settings = self.rec_settings.clone();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let candidates = yt
                 .obtener_recomendaciones(&seed.youtube_id, cur.as_ref(), &hist, &cola, 40, 0.72)
                 .await;
@@ -364,12 +386,12 @@ impl FreePlayGui {
             let recs: Vec<Track> = ranked.into_iter().map(|s| s.track).collect();
             let recs = hydrate_task(&db, recs).await;
             let _ = tx.send(GuiEvent::RadioDone {
-                token: session_token,
+                token,
                 recs,
                 scores,
-                auto_play,
             });
         });
+        self.radio_task = Some(task.abort_handle());
     }
 
     pub(super) fn load_lyrics_for_track(&mut self, track: &Track, force_refresh: bool) {
@@ -426,24 +448,20 @@ impl FreePlayGui {
             }
             ViewKind::SearchResults => {
                 if self.search_is_playlist {
-                    self.auto_radio_enabled = false;
-                    self.radio_token += 1;
+                    self.begin_radio_session(false);
                     let tracks = self.displayed_tracks.clone();
                     if let Some(chosen) = self.player.set_queue_and_select(tracks, row) {
                         self.start_playback(chosen, 0.0);
                     }
                 } else {
-                    self.auto_radio_enabled = true;
-                    self.radio_token += 1;
-                    let rtok = self.radio_token;
+                    self.begin_radio_session(true);
                     let chosen = self.player.start_single_track(track);
                     self.start_playback(chosen.clone(), 0.0);
-                    self.trigger_radio(chosen, rtok, false);
+                    self.trigger_radio(chosen, false);
                 }
             }
             ViewKind::Explore | ViewKind::Library | ViewKind::Playlist | ViewKind::Album => {
-                self.auto_radio_enabled = false;
-                self.radio_token += 1;
+                self.begin_radio_session(false);
                 let tracks = self.displayed_tracks.clone();
                 if let Some(chosen) = self.player.set_queue_and_select(tracks, row) {
                     self.start_playback(chosen, 0.0);
@@ -491,7 +509,7 @@ impl FreePlayGui {
         let Some(pl_id) = self.active_playlist_id else {
             return;
         };
-        if self.downloading_playlists.contains(&pl_id) {
+        if self.downloading_playlists.contains_key(&pl_id) {
             return;
         }
         if net::is_offline() {
@@ -502,13 +520,12 @@ impl FreePlayGui {
         if tracks.is_empty() {
             return;
         }
-        self.downloading_playlists.insert(pl_id);
         let total = tracks.len();
         self.notify(&format!("Descargando {total} pistas offline..."), ACCENT_CYAN);
         let yt = self.yt.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let mut ok_count = 0usize;
             for (idx, tr) in tracks.iter().enumerate() {
                 if net::is_offline() {
@@ -521,8 +538,16 @@ impl FreePlayGui {
                 if let Ok(path) = yt.download_track_offline(tr).await {
                     let p = path.to_string_lossy().to_string();
                     let vid = tr.youtube_id.clone();
-                    db_task(&db, move |db| db.set_song_local_path(&vid, Some(&p))).await;
-                    ok_count += 1;
+                    let svc = yt.clone();
+                    let saved = db_task(&db, move |db| {
+                        let saved = db.set_song_local_path(&vid, Some(&p)).unwrap_or(false);
+                        if !saved {
+                            // La cancion se borro mientras se descargaba.
+                            svc.delete_offline_file(&vid);
+                        }
+                        saved
+                    });
+                    ok_count += usize::from(saved.await.unwrap_or(false));
                 }
                 let _ = tx.send(GuiEvent::OfflineProgress {
                     done: idx + 1,
@@ -536,5 +561,6 @@ impl FreePlayGui {
                 total,
             });
         });
+        self.downloading_playlists.insert(pl_id, task.abort_handle());
     }
 }

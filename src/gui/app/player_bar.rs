@@ -147,7 +147,7 @@ impl FreePlayGui {
             .on_hover_text(if shuffle { "Aleatorio: activado" } else { "Aleatorio" })
             .clicked()
         {
-            self.player.toggle_shuffle();
+            self.toggle_shuffle();
         }
         if icon_button(ui, Icon::Prev, small, TEXT_PRIMARY, Color32::WHITE)
             .on_hover_text("Anterior")

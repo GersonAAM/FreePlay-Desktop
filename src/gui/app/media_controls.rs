@@ -199,7 +199,7 @@ impl FreePlayGui {
                 self.player.set_volume_and_mute(volume, false);
             }
             MediaControlEvent::SetShuffle(on) if on != self.cached_status.shuffle => {
-                self.player.toggle_shuffle();
+                self.toggle_shuffle();
             }
             MediaControlEvent::Raise => self.show_window(),
             MediaControlEvent::Quit => self.quit_app(),

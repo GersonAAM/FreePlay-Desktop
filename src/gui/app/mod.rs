@@ -235,7 +235,6 @@ enum GuiEvent {
         token: u64,
         recs: Vec<Track>,
         scores: Vec<(String, DimScores)>,
-        auto_play: bool,
     },
     LyricsDone {
         token: u64,
@@ -371,6 +370,9 @@ struct FreePlayGui {
     search_is_playlist: bool,
     search_query: String,
     search_token: u64,
+    search_task: Option<tokio::task::AbortHandle>,
+    /// Hay una busqueda nueva en curso (no la carga de mas resultados).
+    searching: bool,
     search_has_more: bool,
     search_loading_more: bool,
     import_modal: Option<ImportModal>,
@@ -382,12 +384,16 @@ struct FreePlayGui {
     queue_token: u64,
     radio_token: u64,
     auto_radio_enabled: bool,
-    radio_fetching: bool,
+    /// Busqueda de recomendaciones en curso para la cola actual.
+    radio_task: Option<tokio::task::AbortHandle>,
+    /// La cola termino: las recomendaciones se reproducen al llegar.
+    radio_autoplay: bool,
     preloaded_target_id: Option<String>,
     next_checked_at: Instant,
     /// Tareas de la pista actual; se cancelan al cambiar de cancion.
     resolve_task: Option<tokio::task::AbortHandle>,
     lyrics_task: Option<tokio::task::AbortHandle>,
+    preload_task: Option<tokio::task::AbortHandle>,
     consecutive_errors: usize,
     /// Pistas sin descargar saltadas seguidas en modo sin conexion.
     offline_skips: usize,
@@ -400,7 +406,7 @@ struct FreePlayGui {
     lyrics_offset_sec: f64,
     lyrics_layout: Option<LyricsLayoutCache>,
 
-    downloading_playlists: HashSet<i64>,
+    downloading_playlists: HashMap<i64, tokio::task::AbortHandle>,
     status_banner: Option<(String, Color32, Instant)>,
     last_session_save: Instant,
     start_instant: Instant,
@@ -524,6 +530,8 @@ impl FreePlayGui {
             search_is_playlist: false,
             search_query: String::new(),
             search_token: 0,
+            search_task: None,
+            searching: false,
             search_has_more: false,
             search_loading_more: false,
             import_modal: None,
@@ -533,11 +541,13 @@ impl FreePlayGui {
             queue_token: 0,
             radio_token: 0,
             auto_radio_enabled: false,
-            radio_fetching: false,
+            radio_task: None,
+            radio_autoplay: false,
             preloaded_target_id: None,
             next_checked_at: Instant::now(),
             resolve_task: None,
             lyrics_task: None,
+            preload_task: None,
             consecutive_errors: 0,
             offline_skips: 0,
             stream_retry_id: None,
@@ -546,7 +556,7 @@ impl FreePlayGui {
             lyrics_loading: false,
             lyrics_offset_sec: 0.0,
             lyrics_layout: None,
-            downloading_playlists: HashSet::new(),
+            downloading_playlists: HashMap::new(),
             status_banner: None,
             last_session_save: Instant::now(),
             start_instant: Instant::now(),
@@ -687,7 +697,18 @@ impl FreePlayGui {
 
     fn load_queue(&mut self) {
         self.active_view = ViewKind::Queue;
-        self.set_displayed_tracks(self.player.queue());
+        let tracks = self.player.queue();
+        self.set_displayed_tracks(tracks.clone());
+        // Se muestra ya; lo descargado desde que se armo la cola se marca al
+        // terminar.
+        self.load_tracks(true, move |_| tracks);
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.player.toggle_shuffle();
+        if self.active_view == ViewKind::Queue {
+            self.load_queue();
+        }
     }
 
     /// Guarda la sesion en segundo plano para no bloquear la interfaz.

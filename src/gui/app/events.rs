@@ -16,8 +16,7 @@ impl FreePlayGui {
                 }
                 GuiEvent::QueueLoaded { token, tracks, index } => {
                     if token == self.queue_token {
-                        self.auto_radio_enabled = false;
-                        self.radio_token += 1;
+                        self.begin_radio_session(false);
                         if let Some(chosen) = self.player.set_queue_and_select(tracks, index) {
                             self.start_playback(chosen, 0.0);
                         }
@@ -62,6 +61,7 @@ impl FreePlayGui {
                     if token != self.search_token {
                         continue;
                     }
+                    self.searching = false;
                     let count = tracks.len();
                     self.search_has_more = query.is_some() && count >= SEARCH_BLOCK;
                     self.search_query = query.unwrap_or_default();
@@ -75,6 +75,7 @@ impl FreePlayGui {
                 }
                 GuiEvent::SearchError { token, err } => {
                     if token == self.search_token {
+                        self.searching = false;
                         self.notify(&format!("Error de busqueda: {err}"), ACCENT_RED);
                     }
                 }
@@ -154,10 +155,14 @@ impl FreePlayGui {
                     token,
                     recs,
                     scores,
-                    auto_play,
                 } => {
-                    self.radio_fetching = false;
-                    if token == self.radio_token && self.auto_radio_enabled {
+                    // De una cola anterior: no toca la busqueda de la actual.
+                    if token != self.radio_token {
+                        continue;
+                    }
+                    self.radio_task = None;
+                    let auto_play = std::mem::take(&mut self.radio_autoplay);
+                    if self.auto_radio_enabled {
                         if self.rec_scores.len() > 500 {
                             self.rec_scores.clear();
                         }
@@ -187,7 +192,10 @@ impl FreePlayGui {
                     ok_count,
                     total,
                 } => {
-                    self.downloading_playlists.remove(&playlist_id);
+                    // Sin entrada: la playlist se elimino y la descarga se cancelo.
+                    if self.downloading_playlists.remove(&playlist_id).is_none() {
+                        continue;
+                    }
                     self.refresh_playlists();
                     if self.active_view == ViewKind::Playlist
                         && self.active_playlist_id == Some(playlist_id)

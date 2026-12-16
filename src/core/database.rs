@@ -688,13 +688,14 @@ impl MusicDatabase {
         Ok(())
     }
 
-    pub fn set_song_local_path(&self, youtube_id: &str, ruta_local: Option<&str>) -> Result<()> {
+    /// `false` si la cancion no esta en la biblioteca.
+    pub fn set_song_local_path(&self, youtube_id: &str, ruta_local: Option<&str>) -> Result<bool> {
         let conn = self.conn.lock_safe();
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE canciones SET ruta_local = ?1 WHERE youtube_id = ?2;",
             params![ruta_local, youtube_id],
         )?;
-        Ok(())
+        Ok(updated > 0)
     }
 
     /// Completa `ruta_local` desde la biblioteca y recalcula `local_ok`.

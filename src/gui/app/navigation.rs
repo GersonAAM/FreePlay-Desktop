@@ -153,8 +153,7 @@ impl FreePlayGui {
         if tracks.is_empty() {
             return;
         }
-        self.auto_radio_enabled = false;
-        self.radio_token += 1;
+        self.begin_radio_session(false);
         if let Some(chosen) = self.player.set_queue_and_select(tracks, 0) {
             self.start_playback(chosen, 0.0);
         }

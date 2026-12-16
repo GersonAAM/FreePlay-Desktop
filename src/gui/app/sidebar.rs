@@ -149,7 +149,7 @@ impl FreePlayGui {
             let pin_rect = Rect::from_center_size(pos2(rect.right() - 12.0, rect.top() + 16.0), Vec2::splat(12.0));
             paint_icon(&painter, pin_rect, Icon::Pin, ACCENT_PRIMARY);
         }
-        let sub = if self.downloading_playlists.contains(&pl.id) {
+        let sub = if self.downloading_playlists.contains_key(&pl.id) {
             "Descargando…".to_string()
         } else {
             format!(

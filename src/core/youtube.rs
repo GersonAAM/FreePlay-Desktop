@@ -1216,9 +1216,31 @@ impl YouTubeService {
             .or_else(|| legacy_offline_dir().and_then(|d| find_offline_in(&d, youtube_id)))
     }
 
+    /// Borra la descarga de una cancion de la carpeta de la aplicacion. Nunca
+    /// toca archivos de otras carpetas.
+    pub fn delete_offline_file(&self, youtube_id: &str) {
+        while let Some(path) = find_offline_in(&self.offline_dir, youtube_id) {
+            if std::fs::remove_file(path).is_err() {
+                return;
+            }
+        }
+    }
+
     pub async fn download_track_offline(&self, track: &Track) -> Result<PathBuf> {
         let norm = normalize_youtube_url(&track.url_permanente)?;
         let vid = norm.resource_id;
+        // Dos playlists pueden descargar la misma cancion a la vez.
+        let key = format!("offline:{vid}");
+        let lock = self.track_lock(&key).await;
+        let result = {
+            let _guard = lock.lock().await;
+            self.download_locked(track, vid, &norm.canonical_url).await
+        };
+        self.release_track_lock(&key, lock).await;
+        result
+    }
+
+    async fn download_locked(&self, track: &Track, vid: String, url: &str) -> Result<PathBuf> {
         let offline_dir = self.offline_dir.clone();
         let local = track.ruta_local.clone();
         let svc = self.clone();
@@ -1260,12 +1282,14 @@ impl YouTubeService {
         }
 
         let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
-        cmd.args(&args).arg("--").arg(&norm.canonical_url);
+        cmd.args(&args).arg("--").arg(url);
         configure_tokio_cmd(&mut cmd);
         net::ensure_online()?;
-        let output = net::run_online_cmd(&mut cmd, YTDLP_DOWNLOAD_TIMEOUT)
-            .await
-            .context("No se pudo ejecutar yt-dlp para descarga offline")?;
+        let mut partial = PartialDownload { dir: &self.offline_dir, id: &vid, finished: false };
+        let output = net::run_online_cmd(&mut cmd, YTDLP_DOWNLOAD_TIMEOUT).await;
+        partial.finished = true;
+        drop(partial);
+        let output = output.context("No se pudo ejecutar yt-dlp para descarga offline")?;
         if !output.status.success() {
             bail!("Fallo la descarga offline de '{}'", track.titulo);
         }
@@ -1393,6 +1417,28 @@ pub fn is_safe_header(name: &str, value: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
         && !value.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+}
+
+/// Al cancelar una descarga, borra los archivos a medias que deja yt-dlp. Si
+/// termina con error se conservan: el siguiente intento los continua.
+struct PartialDownload<'a> {
+    dir: &'a Path,
+    id: &'a str,
+    finished: bool,
+}
+
+impl Drop for PartialDownload<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let prefix = format!("{}.", self.id);
+        for entry in std::fs::read_dir(self.dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn find_offline_in(dir: &Path, youtube_id: &str) -> Option<PathBuf> {
@@ -1525,6 +1571,23 @@ mod tests {
         assert!(wait().await.is_err());
         drop(second);
         assert!(wait().await.is_ok());
+    }
+
+    #[test]
+    fn borrar_una_descarga_no_toca_las_demas() {
+        let dir = std::env::temp_dir().join(format!("fp_offline_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["aaaaaaaaaa1.opus", "aaaaaaaaaa1.webm.part", "aaaaaaaaaa2.m4a"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let svc = YouTubeService::new(dir.clone());
+        svc.delete_offline_file("aaaaaaaaaa1");
+        svc.delete_offline_file("../../etc/x");
+        assert!(!dir.join("aaaaaaaaaa1.opus").exists());
+        drop(PartialDownload { dir: &dir, id: "aaaaaaaaaa1", finished: false });
+        assert!(!dir.join("aaaaaaaaaa1.webm.part").exists());
+        assert!(dir.join("aaaaaaaaaa2.m4a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

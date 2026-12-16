@@ -15,10 +15,14 @@ impl FreePlayGui {
         self.search_token += 1;
         let token = self.search_token;
         self.search_loading_more = false;
+        self.searching = true;
+        if let Some(task) = self.search_task.take() {
+            task.abort();
+        }
         let yt = self.yt.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let result = if is_youtube_url(&q) {
                 yt.search_or_extract(&q, SEARCH_BLOCK).await.map(|(label, tracks)| (label, tracks, None))
             } else {
@@ -47,12 +51,15 @@ impl FreePlayGui {
                 }
             }
         });
+        self.search_task = Some(task.abort_handle());
     }
 
     /// Pide el siguiente bloque de resultados en segundo plano.
     pub(super) fn load_more_search_results(&mut self) {
         if !self.search_has_more
             || self.search_loading_more
+            // Los resultados visibles son de la busqueda anterior.
+            || self.searching
             || self.search_query.is_empty()
             || net::is_offline()
         {
@@ -65,7 +72,7 @@ impl FreePlayGui {
         let yt = self.yt.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             match yt.search_candidates(&q, offset, SEARCH_BLOCK).await {
                 Ok(cands) => {
                     let tracks = rank_task(&db, &q, cands).await;
@@ -77,6 +84,7 @@ impl FreePlayGui {
                 }
             }
         });
+        self.search_task = Some(task.abort_handle());
     }
 
     pub(super) fn start_playlist_import(&mut self, url: String, custom_name: String) {
