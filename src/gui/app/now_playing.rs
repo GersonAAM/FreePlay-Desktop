@@ -274,14 +274,13 @@ impl FreePlayGui {
                 galleys,
             });
         }
-        let mut galleys = self
-            .lyrics_layout
-            .as_ref()
-            .map(|c| c.galleys.clone())
-            .unwrap_or_default();
+        let Some(layout) = &self.lyrics_layout else {
+            return None;
+        };
 
         // El verso activo con palabras se colorea segun el avance: se rehace
         // en cada frame, pero es una sola linea.
+        let mut active_galley = None;
         if active >= 0 {
             let line = &doc.lines[active as usize];
             if !line.words.is_empty() {
@@ -293,20 +292,25 @@ impl FreePlayGui {
                     let txt = if wi + 1 < line.words.len() { format!("{} ", w.text.trim()) } else { w.text.trim().to_string() };
                     job.append(&txt, 0.0, egui::TextFormat::simple(font.clone(), col));
                 }
-                galleys[active as usize] = ui.fonts_mut(|f| f.layout_job(job));
+                active_galley = Some(ui.fonts_mut(|f| f.layout_job(job)));
             }
         }
+        let galley_at = |i: usize| match &active_galley {
+            Some(galley) if i as isize == active => galley,
+            _ => &layout.galleys[i],
+        };
+        let count = layout.galleys.len();
 
-        let mut ys = Vec::with_capacity(galleys.len());
+        let mut ys = Vec::with_capacity(count);
         let mut y = 0.0;
-        for galley in &galleys {
+        for i in 0..count {
             ys.push(y);
-            y += galley.size().y + gap;
+            y += galley_at(i).size().y + gap;
         }
 
         let target = if active >= 0 {
             let a = active as usize;
-            ys[a] + galleys[a].size().y / 2.0
+            ys[a] + galley_at(a).size().y / 2.0
         } else {
             0.0
         };
@@ -316,9 +320,10 @@ impl FreePlayGui {
         let anchor = rect.top() + rect.height() * 0.40;
 
         let mut seek = None;
-        for (i, galley) in galleys.into_iter().enumerate() {
+        for (i, y) in ys.into_iter().enumerate() {
+            let galley = galley_at(i);
             let size = galley.size();
-            let top = anchor - anim + ys[i];
+            let top = anchor - anim + y;
             if top + size.y < rect.top() - 40.0 || top > rect.bottom() + 40.0 {
                 continue;
             }
@@ -339,7 +344,7 @@ impl FreePlayGui {
                 }
             }
             painter.add(
-                egui::epaint::TextShape::new(pos, galley, Color32::WHITE).with_opacity_factor(edge),
+                egui::epaint::TextShape::new(pos, galley.clone(), Color32::WHITE).with_opacity_factor(edge),
             );
         }
         seek

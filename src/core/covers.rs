@@ -10,12 +10,12 @@ use std::io::{BufReader, Cursor};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageReader, Limits, RgbImage};
 
+use crate::core::clock::unix_now;
 use crate::core::database::app_data_dir;
 use crate::core::net;
 use crate::core::youtube::is_valid_youtube_id;
@@ -73,13 +73,6 @@ pub fn youtube_cover_path(youtube_id: &str) -> PathBuf {
     covers_cache_dir().join(format!("{youtube_id}.jpg"))
 }
 
-pub fn build_http_client() -> reqwest::Client {
-    net::build_http_client(
-        "Mozilla/5.0 (X11; Linux x86_64) FreePlayDesktop",
-        Duration::from_secs(15),
-    )
-}
-
 /// Descarga (si hace falta) la miniatura de YouTube, la recorta a un cuadrado
 /// sin franjas negras y la guarda en la cache local.
 ///
@@ -88,7 +81,6 @@ pub fn build_http_client() -> reqwest::Client {
 /// devuelve ademas la portada lista para usar, sin releerla del disco. `None`
 /// si ya estaba guardada.
 pub async fn fetch_youtube_cover(
-    http: &reqwest::Client,
     youtube_id: &str,
     side: Option<u32>,
 ) -> Result<Option<DecodedCover>> {
@@ -98,16 +90,15 @@ pub async fn fetch_youtube_cover(
     if youtube_cover_path(youtube_id).is_file() {
         return Ok(None);
     }
-    match download_thumbnail(http, youtube_id, "hqdefault", side).await {
+    match download_thumbnail(youtube_id, "hqdefault", side).await {
         Ok(cover) => Ok(cover),
-        Err(_) => download_thumbnail(http, youtube_id, "maxresdefault", side).await,
+        Err(_) => download_thumbnail(youtube_id, "maxresdefault", side).await,
     }
 }
 
 /// Sustituye la miniatura guardada por la de maxima resolucion, si el video la
 /// tiene. `None` si la guardada ya es la grande.
 pub async fn upgrade_youtube_cover(
-    http: &reqwest::Client,
     youtube_id: &str,
     side: Option<u32>,
 ) -> Result<Option<DecodedCover>> {
@@ -118,17 +109,16 @@ pub async fn upgrade_youtube_cover(
     if image::image_dimensions(&saved).is_ok_and(|(w, _)| w >= MAX_COVER_SIDE) {
         return Ok(None);
     }
-    download_thumbnail(http, youtube_id, "maxresdefault", side).await
+    download_thumbnail(youtube_id, "maxresdefault", side).await
 }
 
 async fn download_thumbnail(
-    http: &reqwest::Client,
     youtube_id: &str,
     variant: &str,
     side: Option<u32>,
 ) -> Result<Option<DecodedCover>> {
     let url = format!("https://i.ytimg.com/vi/{youtube_id}/{variant}.jpg");
-    let resp = net::send(http.get(&url)).await?;
+    let resp = net::send(net::http().get(&url)).await?;
     if !resp.status().is_success() {
         bail!("HTTP {} en {variant}", resp.status());
     }
@@ -152,10 +142,7 @@ pub fn import_custom_cover(src: &Path, key: &str) -> Result<PathBuf> {
         .with_context(|| format!("No se pudo abrir la imagen {}", src.display()))?
         .into_rgb8();
     let square = square_crop(&img, 0..img.height());
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let stamp = unix_now() as u64;
     let safe_key: String = key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })

@@ -17,7 +17,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::core::database::Track;
-use crate::core::youtube::{limpiar_canal, limpiar_titulo, sim_ratio, split_artist_song, variant_tags};
+use crate::core::text::variant_tags;
+use crate::core::youtube::{limpiar_canal, limpiar_titulo, sim_ratio, split_artist_song};
 
 pub const NUM_DIMS: usize = 5;
 pub type DimScores = [f64; NUM_DIMS];
@@ -359,10 +360,6 @@ fn same_artist(a: &str, b: &str) -> bool {
     ta.is_subset(&tb) || tb.is_subset(&ta)
 }
 
-fn variant_words(title: &str) -> HashSet<&'static str> {
-    variant_tags(title)
-}
-
 fn similitud(cand_artist: &str, seed_artist: &str, mix_pos: usize, mix_len: usize) -> f64 {
     let pos_score = if mix_len <= 1 {
         1.0
@@ -421,8 +418,8 @@ fn calidad(cand: &Track, cand_artist: &str, seed: &Track) -> f64 {
     let official = chan_lower.trim_end().ends_with("- topic")
         || chan_lower.contains("vevo")
         || same_artist(&chan, cand_artist);
-    let seed_variants = variant_words(&seed.titulo);
-    let extra = variant_words(&cand.titulo)
+    let seed_variants = variant_tags(&seed.titulo);
+    let extra = variant_tags(&cand.titulo)
         .into_iter()
         .filter(|v| !seed_variants.contains(v))
         .count();
@@ -636,9 +633,9 @@ mod tests {
 
     #[test]
     fn variantes_sin_falsos_positivos() {
-        assert!(variant_words("Alive").is_empty());
-        assert!(variant_words("Believe").is_empty());
-        assert!(variant_words("Song (Live)").contains("live"));
+        assert!(variant_tags("Alive").is_empty());
+        assert!(variant_tags("Believe").is_empty());
+        assert!(variant_tags("Song (Live)").contains("live"));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -13,9 +13,13 @@ use tokio::process::Command;
 use tokio::sync::{watch, Mutex, OnceCell};
 use url::Url;
 
+use crate::core::clock::unix_now;
 use crate::core::database::{app_data_dir, Track};
 use crate::core::net;
-use crate::core::text::{brackets_re, collapse_spaces, strip_accents, TITLE_SEPARATORS};
+use crate::core::text::{
+    brackets_re, channel_suffix_re, label_word_re, normalize, normalize_title, variant_tags, video_noise_re,
+    TITLE_SEPARATORS,
+};
 
 const MAX_STREAM_CACHE: usize = 64;
 /// Datos que se piden a yt-dlp al resolver un video. El JSON completo ocupa
@@ -92,24 +96,15 @@ fn youtube_host_re() -> &'static Regex {
     })
 }
 
-fn noise_tags_re() -> &'static Regex {
+/// Palabras que distinguen versiones de una misma cancion. Solo se ignoran al
+/// buscar duplicados; para la letra la version si importa.
+fn version_noise_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:official\s+music\s+video|official\s+lyric\s+video|official\s+video|video\s+oficial|music\s+video|visual\s+video|visualizer|official\s+audio|audio\s+oficial|lyric\s+video|lyrics|lyric|letra\s+completa|con\s+letra|letra|audio|live\s+session|sessions|session|en\s+vivo|unplugged|acustico|acoustic|videoclip|oficial|remastered|remaster|old\s+version|new\s+version|version|hd|4k|8k|hq|1080p|720p|mv)\b"
+            r"\b(?:live\s+session|sessions|session|en\s+vivo|unplugged|acustico|acoustic|old\s+version|new\s+version|version)\b"
         ).unwrap()
     })
-}
-
-fn channel_noise_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(?:topic|vevo|official|oficial|music|records)\b").unwrap())
-}
-
-fn non_alnum_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // Conserva letras y numeros de cualquier alfabeto (japones, cirilico, etc.).
-    RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}\s]+").unwrap())
 }
 
 fn scheme_re() -> &'static Regex {
@@ -124,30 +119,6 @@ pub fn default_offline_dir() -> PathBuf {
 /// Carpeta usada por versiones anteriores; solo se lee.
 fn legacy_offline_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".local/share/termusic/offline"))
-}
-
-/// Etiquetas de version alternativa ("live", "cover", ...) presentes en un
-/// titulo, comparando palabras completas para no confundir "Alive" con "live".
-pub fn variant_tags(title: &str) -> HashSet<&'static str> {
-    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
-    let res = RES.get_or_init(|| {
-        const VARIANTS: &[&str] = &[
-            "live", "en vivo", "cover", "karaoke", "remix", "instrumental", "8d", "sped up",
-            "slowed", "nightcore", "reverb", "acustico", "acoustic",
-        ];
-        VARIANTS
-            .iter()
-            .map(|v| {
-                let pat = regex::escape(v).replace(' ', r"\s+");
-                (*v, Regex::new(&format!(r"(?i)\b{pat}\b")).unwrap())
-            })
-            .collect()
-    });
-    let normalized = strip_accents(&title.to_lowercase());
-    res.iter()
-        .filter(|(_, re)| re.is_match(&normalized))
-        .map(|(v, _)| *v)
-        .collect()
 }
 
 /// Parametro `list` de un enlace de YouTube, si lo tiene y es valido.
@@ -173,24 +144,13 @@ pub fn youtube_playlist_param(raw_url: &str) -> Option<String> {
     playlist_id_re().is_match(&list).then_some(list)
 }
 
+/// Titulo reducido a la cancion, para detectar duplicados.
 pub fn limpiar_titulo(titulo: &str) -> String {
-    let lowered = strip_accents(&titulo.to_lowercase());
-    let without_brackets = brackets_re().replace_all(&lowered, " ");
-    let without_tags = noise_tags_re().replace_all(&without_brackets, " ");
-    let alnum = non_alnum_re().replace_all(&without_tags, " ");
-    let cleaned = collapse_spaces(&alnum);
-    if !cleaned.is_empty() {
-        return cleaned;
-    }
-    let fallback_alnum = non_alnum_re().replace_all(&lowered, " ");
-    collapse_spaces(&fallback_alnum)
+    normalize_title(titulo, &[brackets_re(), video_noise_re(), version_noise_re()])
 }
 
 pub(crate) fn limpiar_canal(canal: &str) -> String {
-    let lowered = strip_accents(&canal.to_lowercase());
-    let no_noise = channel_noise_re().replace_all(&lowered, " ");
-    let alnum = non_alnum_re().replace_all(&no_noise, " ");
-    collapse_spaces(&alnum)
+    normalize(canal, &[channel_suffix_re(), label_word_re()])
 }
 
 pub(crate) fn split_artist_song(raw_title: &str) -> Option<(String, String)> {
@@ -294,20 +254,14 @@ pub struct SearchCandidate {
     pub views: u64,
 }
 
-fn normalizar_busqueda(text: &str) -> String {
-    let lowered = strip_accents(&text.to_lowercase());
-    let alnum = non_alnum_re().replace_all(&lowered, " ");
-    collapse_spaces(&alnum)
-}
-
 /// Fraccion (0..1) de palabras de la consulta presentes en el titulo o el canal.
 pub fn relevancia_busqueda(query: &str, track: &Track) -> f64 {
-    let q = normalizar_busqueda(query);
+    let q = normalize(query, &[]);
     let q_tokens: Vec<&str> = q.split_whitespace().collect();
     if q_tokens.is_empty() {
         return 1.0;
     }
-    let hay = normalizar_busqueda(&format!("{} {}", track.titulo, track.canal));
+    let hay = normalize(&format!("{} {}", track.titulo, track.canal), &[]);
     let hay_tokens: Vec<&str> = hay.split_whitespace().collect();
     let hits = q_tokens
         .iter()
@@ -439,15 +393,8 @@ pub struct ResolvedStream {
 
 impl ResolvedStream {
     pub fn is_expired(&self) -> bool {
-        now_unix_secs() >= self.expires_at
+        unix_now() >= self.expires_at
     }
-}
-
-fn now_unix_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 pub fn canonical_video_url(video_id: &str) -> Result<String> {
@@ -591,7 +538,7 @@ fn parse_stream_expiry(stream_url: &str) -> f64 {
             }
         }
     }
-    now_unix_secs() + 1500.0
+    unix_now() + 1500.0
 }
 
 #[derive(Default)]
@@ -1525,19 +1472,10 @@ mod tests {
     }
 
     #[test]
-    fn test_variantes_con_limites_de_palabra() {
-        assert!(variant_tags("Alive (Official Video)").is_empty());
-        assert!(variant_tags("Believe - Discover Oliver").is_empty());
-        assert!(variant_tags("Song (Live at Wembley)").contains("live"));
-        assert!(variant_tags("Canción (Acústico)").contains("acustico"));
-        assert!(variant_tags("Track - Sped   Up").contains("sped up"));
-    }
-
-    #[test]
     fn test_expiracion_stream() {
-        let past = format!("https://x.googlevideo.com/videoplayback?expire={}", now_unix_secs() as u64 - 10);
-        assert!(parse_stream_expiry(&past) < now_unix_secs());
-        let future = now_unix_secs() + 3600.0;
+        let past = format!("https://x.googlevideo.com/videoplayback?expire={}", unix_now() as u64 - 10);
+        assert!(parse_stream_expiry(&past) < unix_now());
+        let future = unix_now() + 3600.0;
         let url = format!("https://x.googlevideo.com/videoplayback?expire={}", future as u64);
         assert!(parse_stream_expiry(&url) <= future);
     }
@@ -1548,7 +1486,7 @@ mod tests {
             stream_url: format!("https://x.googlevideo.com/{id}"),
             http_headers: HashMap::new(),
             duration: 10,
-            expires_at: now_unix_secs() + expires_in,
+            expires_at: unix_now() + expires_in,
             meta: VideoMeta::default(),
         }
     }

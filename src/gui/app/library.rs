@@ -287,7 +287,7 @@ impl FreePlayGui {
             .map(|t| t.youtube_id.clone())
             .unwrap_or_default();
         let playing = self.cached_status.is_playing;
-        let queue_sources = (self.active_view == ViewKind::Queue).then(|| self.player.queue_sources());
+        let in_queue = self.active_view == ViewKind::Queue;
         let in_playlist = (self.active_view == ViewKind::Playlist)
             .then_some(self.active_playlist_id)
             .flatten();
@@ -312,9 +312,11 @@ impl FreePlayGui {
                 .auto_shrink([false, false])
                 .show_rows(ui, ROW_H, tracks.len(), |ui, range| {
                     near_end = range.end + 5 >= tracks.len();
-                    for i in range {
+                    // Solo el origen de las filas visibles.
+                    let sources = if in_queue { self.player.queue_sources(range.clone()) } else { Vec::new() };
+                    for (row, i) in range.enumerate() {
                         let tr = &tracks[i];
-                        let source = queue_sources.as_ref().and_then(|q| q.get(i).copied());
+                        let source = sources.get(row).copied();
                         self.track_row(ui, i, tr, tr.youtube_id == cur_vid, playing, now_t, source, in_playlist, &mut actions);
                     }
                 });

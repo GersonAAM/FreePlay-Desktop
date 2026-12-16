@@ -936,9 +936,14 @@ impl AudioPlayer {
         }
     }
 
-    /// Origen de cada elemento de la cola, sin clonar las pistas.
-    pub fn queue_sources(&self) -> Vec<QueueSource> {
-        self.inner.lock_safe().queue_items.iter().map(|i| i.source).collect()
+    pub fn last_in_queue(&self) -> Option<Track> {
+        self.inner.lock_safe().queue_items.last().map(|i| i.track.clone())
+    }
+
+    /// Origen de los elementos de la cola en `range`, sin clonar las pistas.
+    pub fn queue_sources(&self, range: std::ops::Range<usize>) -> Vec<QueueSource> {
+        let g = self.inner.lock_safe();
+        g.queue_items.iter().skip(range.start).take(range.len()).map(|i| i.source).collect()
     }
 
     pub fn recent_history(&self) -> Vec<Track> {

@@ -100,8 +100,7 @@ impl FreePlayGui {
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let http = build_http_client();
-            let imported = match importer::fetch_playlist(&http, &yt, &url).await {
+            let imported = match importer::fetch_playlist(&yt, &url).await {
                 Ok(pl) => pl,
                 Err(e) => {
                     let _ = tx.send(GuiEvent::ImportError(format!("{e:#}")));

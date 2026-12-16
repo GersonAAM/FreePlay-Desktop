@@ -1,4 +1,5 @@
 pub mod audio_fft;
+pub mod clock;
 pub mod covers;
 pub mod database;
 pub mod home;

@@ -2,6 +2,7 @@
 //! y descarga miniaturas de YouTube bajo demanda.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::core::covers::{
-    build_http_client, decode_cover, fetch_youtube_cover, upgrade_youtube_cover, youtube_cover_path,
+    decode_cover, fetch_youtube_cover, upgrade_youtube_cover, youtube_cover_path,
     DecodedCover,
 };
 use crate::core::database::Track;
@@ -131,7 +132,6 @@ enum CoverMsg {
 
 pub struct CoverCache {
     rt: tokio::runtime::Handle,
-    http: reqwest::Client,
     downloads: Arc<Semaphore>,
     decodes: Arc<Semaphore>,
     textures: HashMap<String, Cover>,
@@ -153,7 +153,6 @@ impl CoverCache {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             rt,
-            http: build_http_client(),
             downloads: Arc::new(Semaphore::new(MAX_PARALLEL_DOWNLOADS)),
             decodes: Arc::new(Semaphore::new(MAX_PARALLEL_DECODES)),
             textures: HashMap::new(),
@@ -360,8 +359,8 @@ impl CoverCache {
         self.yt_pending.insert(youtube_id.to_string());
         let tier = self.tier_for(side);
         let vid = youtube_id.to_string();
-        self.spawn_download(move |http| async move {
-            match fetch_youtube_cover(&http, &vid, Some(tier.side())).await {
+        self.spawn_download(async move {
+            match fetch_youtube_cover(&vid, Some(tier.side())).await {
                 Ok(dec) => Some(CoverMsg::Downloaded(vid, tier, dec.map(Texels::from))),
                 Err(_) => Some(CoverMsg::DownloadFailed(vid)),
             }
@@ -374,20 +373,16 @@ impl CoverCache {
             return;
         }
         let vid = youtube_id.to_string();
-        self.spawn_download(move |http| async move {
+        self.spawn_download(async move {
             let tier = Tier::Large;
-            let dec = upgrade_youtube_cover(&http, &vid, Some(tier.side())).await.ok()??;
+            let dec = upgrade_youtube_cover(&vid, Some(tier.side())).await.ok()??;
             Some(CoverMsg::Downloaded(vid, tier, Some(dec.into())))
         });
     }
 
     /// Ejecuta una descarga respetando el limite de simultaneas y entrega su
     /// resultado a la interfaz.
-    fn spawn_download<F>(&self, task: impl FnOnce(reqwest::Client) -> F + Send + 'static)
-    where
-        F: std::future::Future<Output = Option<CoverMsg>> + Send,
-    {
-        let http = self.http.clone();
+    fn spawn_download(&self, task: impl Future<Output = Option<CoverMsg>> + Send + 'static) {
         let sem = self.downloads.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -395,7 +390,7 @@ impl CoverCache {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
-            if let Some(msg) = task(http).await {
+            if let Some(msg) = task.await {
                 let _ = tx.send(msg);
                 if let Some(ctx) = ctx.get() {
                     ctx.request_repaint();

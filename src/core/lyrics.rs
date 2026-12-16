@@ -11,12 +11,17 @@ use url::Url;
 
 use crate::core::database::Track;
 use crate::core::net;
-use crate::core::text::{brackets_re as bracket_noise_re, collapse_spaces, multi_space_re, strip_accents as strip_combining_accents, TITLE_SEPARATORS};
+use crate::core::text::{
+    brackets_re, channel_suffix_re, collapse_spaces, label_word_re, normalize, normalize_title, variant_tags,
+    video_noise_re, TITLE_SEPARATORS,
+};
 use crate::core::youtube::YouTubeService;
 
 /// Tamano maximo de una respuesta JSON de letras o subtitulos.
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// LRCLIB pide que cada aplicacion se identifique.
 const USER_AGENT: &str = "FreePlay/2.0.0 (https://github.com/GersonAAM/freeplay)";
 pub const LYRICS_CACHE_TAG: &str = "[fp_ver:2]";
 const MAX_LYRICS_CACHE: usize = 32;
@@ -41,6 +46,13 @@ fn enhanced_word_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"<(\d{1,3}):(\d{2}(?:\.\d{1,3})?)>\s*([^<]+)").unwrap())
 }
 
+/// Etiquetas de formato de los subtitulos (`<i>`, `</font>`). Las marcas de
+/// tiempo (`<00:12.30>`) empiezan por un digito y no coinciden.
+fn markup_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"</?[a-zA-Z][^<>]*>").unwrap())
+}
+
 fn music_symbol_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[\u2669-\u266f]+").unwrap())
@@ -58,61 +70,12 @@ fn feat_extract_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\b(?:feat|ft|featuring)\.?\s+([^\)\]\n]+)").unwrap())
 }
 
-fn video_noise_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(?:official\s+music\s+video|official\s+lyric\s+video|official\s+video|video\s+oficial|music\s+video|visual\s+video|visualizer|official\s+audio|audio\s+oficial|lyric\s+video|lyrics|lyric|letra\s+completa|con\s+letra|letra|audio|videoclip|oficial|remastered|remaster|bonus\s+track|hd|4k|8k|hq|1080p|720p|mv)\b"
-        ).unwrap()
-    })
-}
-
 fn artist_split_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)\s*(?:&|,|;|/|\bx\b|\by\b|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bcon\b|\bwith\b)\s*"
         ).unwrap()
-    })
-}
-
-fn channel_suffix_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:\s*-\s*topic\b|\bvevo\b|\bofficial\b|\boficial\b)").unwrap()
-    })
-}
-
-fn label_word_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(?:music|records)\b").unwrap())
-}
-
-fn non_word_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}_\s]+").unwrap())
-}
-
-fn version_mods() -> &'static [(&'static str, Regex)] {
-    static MODS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
-    MODS.get_or_init(|| {
-        vec![
-            ("live", Regex::new(r"(?i)\b(?:en\s+vivo|live)\b").unwrap()),
-            ("remix", Regex::new(r"(?i)\bremix\b").unwrap()),
-            ("sped_up", Regex::new(r"(?i)\bsped\s+up\b").unwrap()),
-            ("slowed", Regex::new(r"(?i)\bslowed\b").unwrap()),
-            ("nightcore", Regex::new(r"(?i)\bnightcore\b").unwrap()),
-            (
-                "acoustic",
-                Regex::new(r"(?i)\b(?:acoustic|acustico|unplugged)\b").unwrap(),
-            ),
-            ("instrumental", Regex::new(r"(?i)\binstrumental\b").unwrap()),
-            (
-                "karaoke",
-                Regex::new(r"(?i)\b(?:karaoke|tribute)\b").unwrap(),
-            ),
-            ("cover", Regex::new(r"(?i)\bcover\b").unwrap()),
-        ]
     })
 }
 
@@ -185,37 +148,24 @@ pub fn max_lrc_timestamp(raw_text: &str) -> f64 {
     best
 }
 
+/// Variantes que cambian la letra o su sincronizacion. El 8D y la
+/// reverberacion son efectos de sonido sobre la misma grabacion.
 fn extract_version_flags(raw_text: &str) -> HashSet<&'static str> {
-    let lowered = strip_combining_accents(&raw_text.to_lowercase());
-    version_mods()
-        .iter()
-        .filter(|(_, pat)| pat.is_match(&lowered))
-        .map(|(flag, _)| *flag)
-        .collect()
+    let mut tags = variant_tags(raw_text);
+    tags.retain(|tag| !matches!(*tag, "8d" | "reverb"));
+    tags
 }
 
 fn norm_song_title(raw: &str, strip_brackets: bool) -> String {
-    let mut text = strip_combining_accents(&raw.to_lowercase());
-    text = feat_re().replace_all(&text, " ").into_owned();
     if strip_brackets {
-        text = bracket_noise_re().replace_all(&text, " ").into_owned();
+        normalize_title(raw, &[feat_re(), brackets_re(), video_noise_re()])
+    } else {
+        normalize_title(raw, &[feat_re(), video_noise_re()])
     }
-    text = video_noise_re().replace_all(&text, " ").into_owned();
-    text = non_word_re().replace_all(&text, " ").into_owned();
-    let cleaned = collapse_spaces(&text);
-    if !cleaned.is_empty() {
-        return cleaned;
-    }
-    let fb = strip_combining_accents(&raw.to_lowercase());
-    let fb2 = non_word_re().replace_all(&fb, " ");
-    collapse_spaces(&fb2)
 }
 
 fn norm_artist_name(raw: &str) -> String {
-    let text = strip_combining_accents(&raw.to_lowercase());
-    let text = channel_suffix_re().replace_all(&text, " ");
-    let text = non_word_re().replace_all(&text, " ");
-    collapse_spaces(&text)
+    normalize(raw, &[channel_suffix_re()])
 }
 
 fn extract_artists(raw_artist: &str) -> Vec<String> {
@@ -226,10 +176,7 @@ fn extract_artists(raw_artist: &str) -> Vec<String> {
         if !norm.is_empty() && seen.insert(norm.clone()) {
             result.push(norm.clone());
         }
-        let trimmed = multi_space_re()
-            .replace_all(&label_word_re().replace_all(&norm, " "), " ")
-            .trim()
-            .to_string();
+        let trimmed = collapse_spaces(&label_word_re().replace_all(&norm, " "));
         if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
             result.push(trimmed);
         }
@@ -361,7 +308,8 @@ pub fn parse_lyrics_payload(
     duration: f64,
     source: &str,
 ) -> LyricsDocument {
-    let cleaned_payload = raw_text.trim();
+    let without_markup = markup_re().replace_all(raw_text, "");
+    let cleaned_payload = without_markup.trim();
     if cleaned_payload.is_empty() {
         return LyricsDocument {
             youtube_id: youtube_id.to_string(),
@@ -599,7 +547,6 @@ pub struct LyricsService {
     cache: Arc<Mutex<LyricsCache>>,
     /// Busquedas en curso por video, para no repetir la misma en paralelo.
     inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    http: reqwest::Client,
     yt: YouTubeService,
 }
 
@@ -608,7 +555,6 @@ impl LyricsService {
         Self {
             cache: Arc::new(Mutex::new(LyricsCache::default())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
-            http: net::build_http_client(USER_AGENT, Duration::from_secs(5)),
             yt,
         }
     }
@@ -683,7 +629,7 @@ impl LyricsService {
             }
         }
 
-        let title_no_brackets = bracket_noise_re().replace_all(raw_title, " ");
+        let title_no_brackets = brackets_re().replace_all(raw_title, " ");
         for sep in TITLE_SEPARATORS {
             if let Some((left, right)) = title_no_brackets.split_once(sep) {
                 let n_left = norm_song_title(left, true);
@@ -825,9 +771,12 @@ impl LyricsService {
     }
 
     async fn http_get_json(&self, url: &str) -> Option<Value> {
-        let resp = net::send(self.http.get(url).header("Accept", "application/json"))
-            .await
-            .ok()?;
+        let req = net::http()
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .timeout(REQUEST_TIMEOUT);
+        let resp = net::send(req).await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -1133,6 +1082,15 @@ mod tests {
         assert_eq!(find_active_line_index(&doc, 10.5), 0);
         assert_eq!(find_active_line_index(&doc, 21.0), 1);
         assert_eq!(doc.lines[1].words.len(), 2);
+    }
+
+    #[test]
+    fn test_subtitulos_con_etiquetas_de_formato() {
+        let raw = "[00:57.91] <00:57.91><i>Show me the path</i>\n[01:03.95] <01:03.95><i>You and I'm</i> <01:04.50><i>the metal</i>";
+        let doc = parse_lyrics_payload("kJQP7kiw5Fk", raw, 200.0, "YouTube");
+        assert_eq!(doc.lines[0].text, "Show me the path");
+        assert_eq!(doc.lines[1].text, "You and I'm the metal");
+        assert!(doc.lines[1].words[4].start_sec > doc.lines[1].words[0].start_sec);
     }
 
     #[test]

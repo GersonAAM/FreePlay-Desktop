@@ -68,6 +68,9 @@ pub async fn run_online_cmd(cmd: &mut Command, timeout: Duration) -> Result<Outp
     }
 }
 
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) FreePlayDesktop";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Dominios a los que se permite llegar (incluidas redirecciones).
 const ALLOWED_DOMAINS: &[&str] = &[
     "ytimg.com",
@@ -107,13 +110,18 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-pub fn build_http_client(user_agent: &str, timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(user_agent)
-        .timeout(timeout)
-        .redirect(redirect_policy())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+/// Cliente HTTP de toda la aplicacion. Es uno solo para que las peticiones al
+/// mismo servidor reutilicen conexiones ya abiertas.
+pub fn http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(HTTP_TIMEOUT)
+            .redirect(redirect_policy())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 /// Lee el cuerpo de la respuesta sin superar `max_bytes`.

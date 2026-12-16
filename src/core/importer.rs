@@ -86,7 +86,6 @@ pub fn detect_source(raw: &str) -> Option<ImportSource> {
 }
 
 pub async fn fetch_playlist(
-    http: &reqwest::Client,
     yt: &YouTubeService,
     raw_url: &str,
 ) -> Result<ImportedPlaylist> {
@@ -133,7 +132,7 @@ pub async fn fetch_playlist(
         }
         ImportSource::Spotify => {
             let id = spotify_playlist_id(raw).context("El enlace de Spotify no es de una playlist.")?;
-            let html = fetch_html(http, &format!("https://open.spotify.com/embed/playlist/{id}")).await?;
+            let html = fetch_html(&format!("https://open.spotify.com/embed/playlist/{id}")).await?;
             let (name, tracks) = parse_spotify_embed(&html)?;
             Ok(ImportedPlaylist {
                 name,
@@ -149,7 +148,7 @@ pub async fn fetch_playlist(
             if !url.path().contains("/playlist/") {
                 bail!("El enlace de Apple Music no es de una playlist.");
             }
-            let html = fetch_html(http, url.as_str()).await?;
+            let html = fetch_html(url.as_str()).await?;
             let (name, tracks) = parse_apple_music(&html)?;
             Ok(ImportedPlaylist {
                 name,
@@ -160,9 +159,9 @@ pub async fn fetch_playlist(
     }
 }
 
-async fn fetch_html(http: &reqwest::Client, url: &str) -> Result<String> {
+async fn fetch_html(url: &str) -> Result<String> {
     net::ensure_online()?;
-    let resp = net::send(http.get(url).header("Accept-Language", "es,en;q=0.8"))
+    let resp = net::send(net::http().get(url).header("Accept-Language", "es,en;q=0.8"))
         .await
         .context("No se pudo conectar. Revisa tu conexion a internet.")?;
     if !resp.status().is_success() {
@@ -405,7 +404,7 @@ mod tests {
         crate::core::net::set_offline(true);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let pl = rt
-            .block_on(fetch_playlist(&reqwest::Client::new(), &YouTubeService::default_service(), &code))
+            .block_on(fetch_playlist(&YouTubeService::default_service(), &code))
             .unwrap();
         crate::core::net::set_offline(false);
         assert_eq!(pl.name, "Compartida");

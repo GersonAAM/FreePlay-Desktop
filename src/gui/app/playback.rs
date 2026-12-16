@@ -257,7 +257,7 @@ impl FreePlayGui {
             if let Some(seed) = self
                 .player
                 .current_track()
-                .or_else(|| self.player.queue().last().cloned())
+                .or_else(|| self.player.last_in_queue())
             {
                 self.trigger_radio(seed, self.radio_token, false);
             }
@@ -267,7 +267,7 @@ impl FreePlayGui {
     /// Se acabo la cola (busqueda suelta o fin de una playlist): sigue con
     /// recomendaciones a partir de la ultima cancion.
     pub(super) fn continue_with_radio(&mut self) {
-        let Some(seed) = self.player.queue().last().cloned() else {
+        let Some(seed) = self.player.last_in_queue() else {
             return;
         };
         if !self.auto_radio_enabled {
@@ -509,15 +509,14 @@ impl FreePlayGui {
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let http = build_http_client();
             let mut ok_count = 0usize;
             for (idx, tr) in tracks.iter().enumerate() {
                 if net::is_offline() {
                     break;
                 }
                 // La portada se guarda en cache para que este disponible sin conexion.
-                if upgrade_youtube_cover(&http, &tr.youtube_id, None).await.is_err() {
-                    let _ = fetch_youtube_cover(&http, &tr.youtube_id, None).await;
+                if upgrade_youtube_cover(&tr.youtube_id, None).await.is_err() {
+                    let _ = fetch_youtube_cover(&tr.youtube_id, None).await;
                 }
                 if let Ok(path) = yt.download_track_offline(tr).await {
                     let p = path.to_string_lossy().to_string();

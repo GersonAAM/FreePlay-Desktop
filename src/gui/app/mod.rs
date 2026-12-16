@@ -10,11 +10,12 @@ use eframe::egui::{
 };
 use tokio::sync::mpsc;
 
+use crate::core::clock::unix_now;
 use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
 use crate::core::memory::{format_bytes, release_free_memory, MemoryUsage};
 use crate::core::preferences::DesktopPreferences;
 use crate::core::covers::{
-    build_http_client, fetch_youtube_cover, import_custom_cover, remove_custom_cover_file, upgrade_youtube_cover,
+    fetch_youtube_cover, import_custom_cover, remove_custom_cover_file, upgrade_youtube_cover,
 };
 use crate::core::database::{
     format_seconds, MusicDatabase, Playlist, PlaylistSort, Track,
@@ -434,13 +435,6 @@ struct ActiveListen {
     started_at: f64,
     /// Segundos escuchados en tramos anteriores (al reanudar la misma pista).
     base_secs: f64,
-}
-
-fn unix_now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 impl FreePlayGui {
