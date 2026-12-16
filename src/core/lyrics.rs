@@ -5,7 +5,6 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::Value;
 use strsim::jaro_winkler;
-use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use url::Url;
@@ -13,10 +12,7 @@ use url::Url;
 use crate::core::database::Track;
 use crate::core::net;
 use crate::core::text::{brackets_re as bracket_noise_re, collapse_spaces, multi_space_re, strip_accents as strip_combining_accents, TITLE_SEPARATORS};
-use crate::core::youtube::{
-    canonical_video_url, configure_tokio_cmd, normalize_youtube_url, resolve_tool_bin,
-    TargetKind, YTDLP_QUERY_TIMEOUT,
-};
+use crate::core::youtube::YouTubeService;
 
 /// Tamano maximo de una respuesta JSON de letras o subtitulos.
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -142,6 +138,9 @@ pub struct LyricsDocument {
     pub lines: Vec<LyricLine>,
     pub raw_text: String,
     pub network_verified: bool,
+    /// Se consultaron todas las fuentes sin fallos: si no hay letra, es que no
+    /// existe y no vale la pena repetir la busqueda.
+    pub conclusive: bool,
 }
 
 pub fn is_verified_lyrics_payload(raw_text: Option<&str>) -> bool {
@@ -371,6 +370,7 @@ pub fn parse_lyrics_payload(
             lines: Vec::new(),
             raw_text: String::new(),
             network_verified: true,
+            conclusive: true,
         };
     }
 
@@ -487,6 +487,7 @@ pub fn parse_lyrics_payload(
             lines,
             raw_text: cleaned_payload.to_string(),
             network_verified: true,
+            conclusive: true,
         };
     }
 
@@ -505,6 +506,7 @@ pub fn parse_lyrics_payload(
             lines: Vec::new(),
             raw_text: String::new(),
             network_verified: true,
+            conclusive: true,
         };
     }
 
@@ -534,6 +536,7 @@ pub fn parse_lyrics_payload(
         lines: plain_lines,
         raw_text: cleaned_payload.to_string(),
         network_verified: true,
+        conclusive: true,
     }
 }
 
@@ -597,14 +600,16 @@ pub struct LyricsService {
     /// Busquedas en curso por video, para no repetir la misma en paralelo.
     inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     http: reqwest::Client,
+    yt: YouTubeService,
 }
 
 impl LyricsService {
-    pub fn new() -> Self {
+    pub fn new(yt: YouTubeService) -> Self {
         Self {
             cache: Arc::new(Mutex::new(LyricsCache::default())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             http: net::build_http_client(USER_AGENT, Duration::from_secs(5)),
+            yt,
         }
     }
 
@@ -925,88 +930,27 @@ impl LyricsService {
         &self,
         track: &Track,
     ) -> (Option<String>, Option<String>, Option<String>, bool) {
-        // Nunca se pasa la URL guardada tal cual: se reconstruye la canonica a
-        // partir de un ID validado y va despues de `--`.
-        let video_url = match normalize_youtube_url(&track.url_permanente) {
-            Ok(n) if n.kind == TargetKind::Video => n.canonical_url,
-            _ => match canonical_video_url(&track.youtube_id) {
-                Ok(u) => u,
-                Err(_) => return (None, None, None, false),
-            },
+        let Ok(meta) = self.yt.video_meta(track).await else {
+            return (None, None, None, false);
         };
-        let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
-        cmd.args([
-            "--dump-single-json",
-            "--skip-download",
-            "--quiet",
-            "--no-warnings",
-            "--no-playlist",
-            "--",
-            &video_url,
-        ]);
-        configure_tokio_cmd(&mut cmd);
-        let output = match net::run_online_cmd(&mut cmd, YTDLP_QUERY_TIMEOUT).await {
-            Ok(o) if o.status.success() => o,
-            _ => return (None, None, None, false),
-        };
+        let (yt_artist, yt_track) = (meta.artist, meta.track);
 
-        let Ok(info) = serde_json::from_slice::<Value>(&output.stdout) else {
-            return (None, None, None, true);
+        // Espanol e ingles primero; despues, cualquier otro idioma.
+        let usable = |(lang, url): &&(String, String)| {
+            lang != "live_chat" && lang != "rechat" && is_trusted_subtitle_url(url)
         };
-        let yt_artist = info
-            .get("artist")
-            .and_then(|v| v.as_str())
-            .or_else(|| info.get("creator").and_then(|v| v.as_str()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let yt_track = info
-            .get("track")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let Some(subtitles) = info.get("subtitles").and_then(|v| v.as_object()) else {
+        let preferred = |(lang, _): &&(String, String)| lang.starts_with("es") || lang.starts_with("en");
+        let subtitle = meta
+            .subtitles
+            .iter()
+            .filter(usable)
+            .find(preferred)
+            .or_else(|| meta.subtitles.iter().find(usable));
+        let Some((_, j_url)) = subtitle else {
             return (yt_artist, yt_track, None, true);
         };
-
-        let mut preferred: Vec<&String> = subtitles
-            .keys()
-            .filter(|l| {
-                (l.starts_with("es") || l.starts_with("en"))
-                    && *l != "live_chat"
-                    && *l != "rechat"
-            })
-            .collect();
-        let others: Vec<&String> = subtitles
-            .keys()
-            .filter(|l| !preferred.contains(l) && *l != "live_chat" && *l != "rechat")
-            .collect();
-        preferred.extend(others);
-
-        let mut json3_url: Option<String> = None;
-        for lang in preferred {
-            if let Some(fmts) = subtitles.get(lang).and_then(|v| v.as_array()) {
-                for fmt in fmts {
-                    if fmt.get("ext").and_then(|v| v.as_str()) == Some("json3") {
-                        if let Some(u) = fmt.get("url").and_then(|v| v.as_str()) {
-                            if is_trusted_subtitle_url(u) {
-                                json3_url = Some(u.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if json3_url.is_some() {
-                break;
-            }
-        }
-
-        let Some(j_url) = json3_url else {
-            return (yt_artist, yt_track, None, true);
-        };
-        let Some(data) = self.http_get_json(&j_url).await else {
-            return (yt_artist, yt_track, None, true);
+        let Some(data) = self.http_get_json(j_url).await else {
+            return (yt_artist, yt_track, None, false);
         };
 
         let mut lrc_lines = Vec::new();
@@ -1159,6 +1103,7 @@ impl LyricsService {
             lines: Vec::new(),
             raw_text: String::new(),
             network_verified: verified_net,
+            conclusive: lrclib_ok && yt_ok,
         };
         if verified_net {
             self.put_cached(empty.clone()).await;
@@ -1172,12 +1117,6 @@ fn is_trusted_subtitle_url(raw: &str) -> bool {
     Url::parse(raw)
         .map(|u| net::is_safe_https_url(&u, &["youtube.com"]))
         .unwrap_or(false)
-}
-
-impl Default for LyricsService {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]

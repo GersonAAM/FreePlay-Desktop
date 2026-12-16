@@ -19,6 +19,10 @@ use crate::core::youtube::is_valid_youtube_id;
 const MAX_HISTORY_ROWS: i64 = 20_000;
 /// Parametros por sentencia al consultar listas de IDs.
 const SQL_BATCH: usize = 400;
+/// Letras de canciones fuera de la biblioteca que se conservan.
+const MAX_CACHED_LYRICS: i64 = 2000;
+/// Tiempo durante el que se da por bueno que una cancion no tiene letra.
+const MISSING_LYRICS_DAYS: i64 = 14;
 
 const SONG_LIST_COLS: &str =
     "id, youtube_id, titulo, canal, duracion, url_permanente, ruta_local, cover_path, agregado_en";
@@ -406,6 +410,14 @@ impl MusicDatabase {
 
             CREATE INDEX IF NOT EXISTS idx_historial_youtube
                 ON historial_escucha(youtube_id);
+
+            -- Letras de canciones que no estan en la biblioteca (radio,
+            -- busqueda, Inicio). Vacia: se busco y no tiene letra.
+            CREATE TABLE IF NOT EXISTS letras_cache (
+                youtube_id TEXT PRIMARY KEY,
+                letra TEXT NOT NULL DEFAULT '',
+                guardada_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             "#,
         )?;
 
@@ -452,6 +464,12 @@ impl MusicDatabase {
         }
         Self::add_column_if_missing(conn, "playlist_canciones", "agregada_en DATETIME DEFAULT NULL")?;
         Self::prune_history(conn)?;
+        conn.execute(
+            "DELETE FROM letras_cache WHERE youtube_id NOT IN (
+                 SELECT youtube_id FROM letras_cache ORDER BY guardada_en DESC LIMIT ?1
+             );",
+            params![MAX_CACHED_LYRICS],
+        )?;
         Ok(())
     }
 
@@ -583,18 +601,35 @@ impl MusicDatabase {
         Ok(row)
     }
 
+    /// Letra guardada de una cancion, este o no en la biblioteca.
     pub fn get_song_lyrics(&self, youtube_id: &str) -> Result<Option<String>> {
         let conn = self.conn.lock_safe();
         let res = conn
             .query_row(
-                "SELECT letra_lrc FROM canciones WHERE youtube_id = ?1;",
+                "SELECT letra FROM (
+                     SELECT letra_lrc AS letra, 0 AS orden FROM canciones WHERE youtube_id = ?1
+                     UNION ALL
+                     SELECT letra, 1 FROM letras_cache WHERE youtube_id = ?1
+                 ) WHERE letra IS NOT NULL AND letra <> '' ORDER BY orden LIMIT 1;",
                 params![youtube_id],
-                |r| r.get::<_, Option<String>>(0),
+                |r| r.get(0),
             )
-            .optional()?
-            .flatten()
-            .filter(|s| !s.is_empty());
+            .optional()?;
         Ok(res)
+    }
+
+    /// Hace poco se busco la letra y se confirmo que no tiene.
+    pub fn lyrics_known_missing(&self, youtube_id: &str) -> Result<bool> {
+        let conn = self.conn.lock_safe();
+        let found = conn
+            .query_row(
+                "SELECT 1 FROM letras_cache
+                 WHERE youtube_id = ?1 AND letra = '' AND guardada_en > datetime('now', ?2);",
+                params![youtube_id, format!("-{MISSING_LYRICS_DAYS} days")],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// De los `youtube_ids` dados, los que tienen letra guardada. Una consulta
@@ -620,14 +655,25 @@ impl MusicDatabase {
         Ok(found)
     }
 
-    pub fn save_song_lyrics_if_exists(&self, youtube_id: &str, raw_lrc: &str) -> Result<()> {
-        if raw_lrc.trim().is_empty() {
-            return Ok(());
-        }
+    /// Guarda la letra junto a la cancion o, si no esta en la biblioteca, en la
+    /// cache de letras. Una letra vacia anota que la cancion no tiene.
+    pub fn save_song_lyrics(&self, youtube_id: &str, raw_lrc: &str) -> Result<()> {
         let conn = self.conn.lock_safe();
+        let letra = raw_lrc.trim();
+        if !letra.is_empty() {
+            let updated = conn.execute(
+                "UPDATE canciones SET letra_lrc = ?1 WHERE youtube_id = ?2;",
+                params![letra, youtube_id],
+            )?;
+            if updated > 0 {
+                conn.execute("DELETE FROM letras_cache WHERE youtube_id = ?1;", params![youtube_id])?;
+                return Ok(());
+            }
+        }
         conn.execute(
-            "UPDATE canciones SET letra_lrc = ?1 WHERE youtube_id = ?2;",
-            params![raw_lrc, youtube_id],
+            "INSERT INTO letras_cache (youtube_id, letra) VALUES (?1, ?2)
+             ON CONFLICT(youtube_id) DO UPDATE SET letra = excluded.letra, guardada_en = CURRENT_TIMESTAMP;",
+            params![youtube_id, letra],
         )?;
         Ok(())
     }
@@ -638,6 +684,7 @@ impl MusicDatabase {
             "UPDATE canciones SET letra_lrc = NULL WHERE youtube_id = ?1;",
             params![youtube_id],
         )?;
+        conn.execute("DELETE FROM letras_cache WHERE youtube_id = ?1;", params![youtube_id])?;
         Ok(())
     }
 
@@ -1297,7 +1344,16 @@ mod tests {
         assert_eq!(db.get_playlist_songs(pl.id, "").unwrap().len(), 1);
 
         assert!(db.ids_with_lyrics(["abc12345678"]).unwrap().is_empty());
-        db.save_song_lyrics_if_exists("abc12345678", "[00:01.00] hola").unwrap();
+        db.save_song_lyrics("abc12345678", "[00:01.00] hola").unwrap();
+        // Fuera de la biblioteca tambien se recuerda, incluso que no tiene letra.
+        db.save_song_lyrics("radio123456", "").unwrap();
+        assert!(db.lyrics_known_missing("radio123456").unwrap());
+        assert_eq!(db.get_song_lyrics("radio123456").unwrap(), None);
+        db.save_song_lyrics("radio123456", "[00:01.00] radio").unwrap();
+        assert!(!db.lyrics_known_missing("radio123456").unwrap());
+        assert_eq!(db.get_song_lyrics("radio123456").unwrap().as_deref(), Some("[00:01.00] radio"));
+        db.clear_song_lyrics("radio123456").unwrap();
+        assert_eq!(db.get_song_lyrics("radio123456").unwrap(), None);
         let with = db.ids_with_lyrics(["abc12345678", "zzz99999999"]).unwrap();
         assert_eq!(with.len(), 1);
         assert!(with.contains("abc12345678"));

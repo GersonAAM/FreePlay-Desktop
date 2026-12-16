@@ -22,7 +22,7 @@ const RELEASES_PER_ARTIST: usize = 3;
 const NEW_TRACKS_PER_ARTIST: usize = 4;
 const NEW_TRACKS_MAX: usize = 24;
 /// Consultas a yt-dlp en paralelo.
-const MAX_CONCURRENT: usize = 4;
+const MAX_CONCURRENT: usize = 2;
 /// Antiguedad a partir de la cual el contenido se vuelve a pedir.
 pub const FEED_TTL_SECS: f64 = 6.0 * 3600.0;
 

@@ -6,22 +6,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strsim::{jaro_winkler, normalized_levenshtein};
 use tokio::process::Command;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{watch, Mutex, OnceCell};
 use url::Url;
 
 use crate::core::database::{app_data_dir, Track};
 use crate::core::net;
 use crate::core::text::{brackets_re, collapse_spaces, strip_accents, TITLE_SEPARATORS};
 
-const MAX_STREAM_CACHE: usize = 24;
+const MAX_STREAM_CACHE: usize = 64;
+/// Datos que se piden a yt-dlp al resolver un video. El JSON completo ocupa
+/// cientos de KB, casi todo formatos que no se usan.
+const RESOLVE_TEMPLATE: &str = "%(.{url,http_headers,duration,artist,creator,track,subtitles})j";
 /// Consultas de busqueda cuyos resultados se conservan para paginar.
 const MAX_SEARCH_CACHE: usize = 8;
 
 /// Plazos maximos para los procesos externos.
-pub const YTDLP_QUERY_TIMEOUT: Duration = Duration::from_secs(45);
+const YTDLP_QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const TOOL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -377,13 +381,60 @@ pub struct NormalizedTarget {
     pub canonical_url: String,
 }
 
-#[derive(Debug, Clone)]
+/// Metadatos del video que sirven para buscar su letra.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VideoMeta {
+    pub artist: Option<String>,
+    pub track: Option<String>,
+    /// Subtitulos manuales en formato json3: `(idioma, url)`.
+    pub subtitles: Vec<(String, String)>,
+}
+
+impl VideoMeta {
+    fn from_info(info: &Value) -> Self {
+        let text = |key: &str| {
+            info.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let json3 = |formats: &Value| -> Option<String> {
+            formats
+                .as_array()?
+                .iter()
+                .find(|f| f.get("ext").and_then(Value::as_str) == Some("json3"))?
+                .get("url")?
+                .as_str()
+                .map(str::to_string)
+        };
+        let subtitles = info
+            .get("subtitles")
+            .and_then(Value::as_object)
+            .map(|langs| {
+                langs
+                    .iter()
+                    .filter_map(|(lang, formats)| Some((lang.clone(), json3(formats)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            artist: text("artist").or_else(|| text("creator")),
+            track: text("track"),
+            subtitles,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedStream {
     pub youtube_id: String,
     pub stream_url: String,
     pub http_headers: HashMap<String, String>,
     pub duration: u64,
     pub expires_at: f64,
+    #[serde(default)]
+    pub meta: VideoMeta,
 }
 
 impl ResolvedStream {
@@ -575,6 +626,66 @@ impl StreamCache {
     }
 }
 
+impl StreamCache {
+    /// Recupera las URLs aun vigentes de la sesion anterior.
+    fn load(path: &Path) -> Self {
+        let saved: Vec<ResolvedStream> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut cache = Self::default();
+        for entry in saved {
+            if !entry.is_expired()
+                && is_valid_youtube_id(&entry.youtube_id)
+                && entry.stream_url.starts_with("https://")
+            {
+                cache.insert(entry);
+            }
+        }
+        cache
+    }
+
+    /// Entradas de la menos a la mas reciente, como las espera `load`.
+    fn entries(&self) -> Vec<ResolvedStream> {
+        self.order.iter().filter_map(|id| self.map.get(id).cloned()).collect()
+    }
+}
+
+/// Escribe `data` en `path` con permisos solo para el usuario: las URLs de
+/// stream incluyen su direccion IP.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("{}.part", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let res = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(data))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Mientras exista, las consultas secundarias a yt-dlp (radio, Inicio, letras,
+/// precargas) esperan: la cancion elegida tiene prioridad.
+pub struct PlaybackPriority(Arc<watch::Sender<usize>>);
+
+impl Drop for PlaybackPriority {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 /// Resultados ya obtenidos de una busqueda, para servir bloques sucesivos.
 struct SearchPages {
     results: Vec<SearchCandidate>,
@@ -605,6 +716,11 @@ pub struct YouTubeService {
     cache: Arc<Mutex<StreamCache>>,
     inflight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     search_cache: Arc<Mutex<SearchCache>>,
+    /// Donde se guardan las URLs resueltas entre sesiones, y su turno de escritura.
+    cache_file: Option<PathBuf>,
+    saving: Arc<Mutex<()>>,
+    /// Canciones elegidas por el usuario que se estan resolviendo.
+    priority: Arc<watch::Sender<usize>>,
 }
 
 impl YouTubeService {
@@ -614,15 +730,62 @@ impl YouTubeService {
             cache: Arc::new(Mutex::new(StreamCache::default())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             search_cache: Arc::new(Mutex::new(SearchCache::default())),
+            cache_file: None,
+            saving: Arc::default(),
+            priority: Arc::new(watch::channel(0).0),
         }
     }
 
     pub fn default_service() -> Self {
         Self::new(default_offline_dir())
+            .with_cache_file(dirs::cache_dir().map(|d| d.join("freeplay").join("streams.json")))
+    }
+
+    fn with_cache_file(mut self, path: Option<PathBuf>) -> Self {
+        if let Some(path) = &path {
+            self.cache = Arc::new(Mutex::new(StreamCache::load(path)));
+        }
+        self.cache_file = path;
+        self
+    }
+
+    /// Da prioridad a la cancion que se va a reproducir hasta soltar el valor.
+    pub fn prioritize_playback(&self) -> PlaybackPriority {
+        self.priority.send_modify(|n| *n += 1);
+        PlaybackPriority(self.priority.clone())
+    }
+
+    /// Espera a que no haya ninguna cancion elegida resolviendose. Llamar sin
+    /// tener tomado el turno de una pista: la elegida podria necesitarlo.
+    async fn yield_to_playback(&self) {
+        let _ = self.priority.subscribe().wait_for(|n| *n == 0).await;
+    }
+
+    /// Guarda la URL en memoria y, en segundo plano, en disco.
+    async fn remember(&self, resolved: ResolvedStream) {
+        self.cache.lock().await.insert(resolved);
+        let Some(path) = self.cache_file.clone() else {
+            return;
+        };
+        let svc = self.clone();
+        tokio::spawn(async move {
+            // De una en una y leyendo la cache al llegar el turno: la ultima
+            // escritura siempre contiene lo mas reciente.
+            let _turn = svc.saving.lock().await;
+            let entries = svc.cache.lock().await.entries();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(data) = serde_json::to_vec(&entries) {
+                    let _ = write_private(&path, &data);
+                }
+            })
+            .await;
+        });
     }
 
     async fn track_lock(&self, vid: &str) -> Arc<Mutex<()>> {
         let mut guard = self.inflight.lock().await;
+        // Una tarea cancelada no llega a quitar su entrada.
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
         guard
             .entry(vid.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -888,6 +1051,7 @@ impl YouTubeService {
     /// Busca en YouTube la version que mejor coincide con una cancion de otra
     /// plataforma, usando la duracion para descartar en vivo, covers o remixes.
     pub async fn find_best_match(&self, artist: &str, title: &str, duration_secs: u64) -> Option<Track> {
+        self.yield_to_playback().await;
         let query = if artist.trim().is_empty() {
             title.trim().to_string()
         } else {
@@ -916,6 +1080,7 @@ impl YouTubeService {
     /// Solo acepta canales cuyo nombre coincide con el artista, prefiriendo
     /// los verificados, para no confundirlo con canales de letras o fans.
     pub async fn find_artist_channel(&self, artist: &str) -> Option<(String, String)> {
+        self.yield_to_playback().await;
         let key = limpiar_canal(artist);
         if key.is_empty() {
             return None;
@@ -954,6 +1119,7 @@ impl YouTubeService {
     /// Albumes y sencillos de un canal, del mas reciente al mas antiguo:
     /// `(playlist_id, titulo)`.
     pub async fn channel_releases(&self, channel_id: &str, max: usize) -> Result<Vec<(String, String)>> {
+        self.yield_to_playback().await;
         if !is_valid_channel_id(channel_id) {
             bail!("ID de canal de YouTube invalido: {channel_id:?}");
         }
@@ -989,6 +1155,7 @@ impl YouTubeService {
 
     /// Canciones de una playlist (o album) de YouTube, en su orden original.
     pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        self.yield_to_playback().await;
         let url = canonical_playlist_url(playlist_id)?;
         let info = self
             .run_ytdlp_json(&[
@@ -1018,6 +1185,7 @@ impl YouTubeService {
         if !is_valid_youtube_id(video_id) {
             return Vec::new();
         }
+        self.yield_to_playback().await;
         let mix_url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}");
         let max_str = max_extract.to_string();
         let mut raw_entries: Vec<Value> = self
@@ -1123,6 +1291,7 @@ impl YouTubeService {
             return Ok(p);
         }
 
+        self.yield_to_playback().await;
         let has_ffmpeg = ffmpeg_available().await;
         let outtmpl = self.offline_dir.join(format!("{vid}.%(ext)s"));
         let outtmpl_str = outtmpl.to_string_lossy().to_string();
@@ -1209,7 +1378,8 @@ impl YouTubeService {
             .run_ytdlp_json(&[
                 "-f",
                 "bestaudio/best",
-                "--dump-single-json",
+                "--print",
+                RESOLVE_TEMPLATE,
                 "--no-playlist",
                 "--quiet",
                 "--no-warnings",
@@ -1251,17 +1421,24 @@ impl YouTubeService {
             stream_url,
             http_headers: headers,
             duration,
+            meta: VideoMeta::from_info(&info),
         };
 
-        let mut cache = self.cache.lock().await;
-        cache.insert(resolved.clone());
+        self.remember(resolved.clone()).await;
         Ok(resolved)
     }
 
+    /// Deja resuelto el stream de una pista que quiza suene despues.
     pub async fn preload_stream(&self, track: &Track) -> Result<ResolvedStream> {
+        self.yield_to_playback().await;
         self.resolve_audio_stream(track, false).await
     }
 
+    /// Metadatos del video. Comparte consulta con la resolucion del stream: si
+    /// la cancion acaba de resolverse, no se vuelve a llamar a yt-dlp.
+    pub async fn video_meta(&self, track: &Track) -> Result<VideoMeta> {
+        Ok(self.preload_stream(track).await?.meta)
+    }
 }
 
 /// Cabecera HTTP sin saltos de linea ni caracteres de control.
@@ -1363,6 +1540,69 @@ mod tests {
         let future = now_unix_secs() + 3600.0;
         let url = format!("https://x.googlevideo.com/videoplayback?expire={}", future as u64);
         assert!(parse_stream_expiry(&url) <= future);
+    }
+
+    fn stream(id: &str, expires_in: f64) -> ResolvedStream {
+        ResolvedStream {
+            youtube_id: id.to_string(),
+            stream_url: format!("https://x.googlevideo.com/{id}"),
+            http_headers: HashMap::new(),
+            duration: 10,
+            expires_at: now_unix_secs() + expires_in,
+            meta: VideoMeta::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn las_urls_vigentes_sobreviven_al_reinicio() {
+        let dir = std::env::temp_dir().join(format!("fp_streams_{}", std::process::id()));
+        let file = dir.join("streams.json");
+        let svc = YouTubeService::new(dir.clone()).with_cache_file(Some(file.clone()));
+        svc.remember(stream("aaaaaaaaaa1", 3600.0)).await;
+        svc.remember(stream("aaaaaaaaaa2", -1.0)).await;
+        for _ in 0..200 {
+            if StreamCache::load(&file).map.contains_key("aaaaaaaaaa1") && svc.saving.try_lock().is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut loaded = StreamCache::load(&file);
+        assert!(loaded.get("aaaaaaaaaa1").is_some());
+        assert!(loaded.get("aaaaaaaaaa2").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lo_secundario_espera_a_la_cancion_elegida() {
+        let svc = YouTubeService::new(PathBuf::new());
+        let (first, second) = (svc.prioritize_playback(), svc.prioritize_playback());
+        let wait = || tokio::time::timeout(Duration::from_millis(30), svc.yield_to_playback());
+        assert!(wait().await.is_err());
+        drop(first);
+        assert!(wait().await.is_err());
+        drop(second);
+        assert!(wait().await.is_ok());
+    }
+
+    #[test]
+    fn metadatos_del_video() {
+        let info = serde_json::json!({
+            "creator": " Artista ",
+            "track": "",
+            "subtitles": {
+                "es": [{"ext": "vtt", "url": "v"}, {"ext": "json3", "url": "j"}],
+                "live_chat": [{"ext": "json"}],
+            },
+        });
+        let meta = VideoMeta::from_info(&info);
+        assert_eq!(meta.artist.as_deref(), Some("Artista"));
+        assert_eq!(meta.track, None);
+        assert_eq!(meta.subtitles, vec![("es".to_string(), "j".to_string())]);
     }
 
     #[test]

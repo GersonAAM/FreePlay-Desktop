@@ -160,6 +160,9 @@ impl FreePlayGui {
         });
 
         if save {
+            // Lo pendiente ya es mas viejo que esto.
+            let mut pending = self.rec_to_save.lock_safe();
+            *pending = None;
             self.rec_settings.save(&self.db.recommender_settings_path());
         }
     }

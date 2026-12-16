@@ -1,22 +1,43 @@
 use super::*;
 
+/// Archivo descargado de una cancion, segun la biblioteca o la carpeta de
+/// descargas. Si solo estaba en la carpeta, lo anota en la biblioteca.
+fn locate_local_file(db: &MusicDatabase, yt: &YouTubeService, youtube_id: &str) -> Option<String> {
+    if let Ok(Some(song)) = db.get_song_by_youtube_id(youtube_id) {
+        if song.tiene_archivo_local() {
+            return song.ruta_local;
+        }
+    }
+    let path = yt.find_existing_offline_file(youtube_id)?.to_string_lossy().into_owned();
+    let _ = db.set_song_local_path(youtube_id, Some(&path));
+    Some(path)
+}
+
+/// Guarda los ajustes pendientes del recomendador, si los hay.
+pub(super) fn save_pending_settings(pending: &Mutex<Option<RecommenderSettings>>, path: &std::path::Path) {
+    let mut slot = pending.lock_safe();
+    if let Some(settings) = slot.take() {
+        settings.save(path);
+    }
+}
+
+/// Letra guardada y verificada; vacia si se sabe que la cancion no tiene.
+fn stored_lyrics(db: &MusicDatabase, youtube_id: &str) -> Option<String> {
+    let saved = db.get_song_lyrics(youtube_id).ok().flatten();
+    if let Some(raw) = saved.filter(|raw| is_verified_lyrics_payload(Some(raw))) {
+        return Some(raw);
+    }
+    db.lyrics_known_missing(youtube_id).unwrap_or(false).then(String::new)
+}
+
 impl FreePlayGui {
     pub(super) fn start_playback(&mut self, mut track: Track, start_at_sec: f64) {
         // Descarta una cola que aun se estuviera preparando.
         self.queue_token += 1;
-        if track.ruta_local.is_none() {
-            if let Ok(Some(db_track)) = self.db.get_song_by_youtube_id(&track.youtube_id) {
-                if db_track.tiene_archivo_local() {
-                    track.ruta_local = db_track.ruta_local;
-                }
-            }
-            if track.ruta_local.is_none() {
-                if let Some(hit) = self.yt.find_existing_offline_file(&track.youtube_id) {
-                    let p = hit.to_string_lossy().to_string();
-                    let _ = self.db.set_song_local_path(&track.youtube_id, Some(&p));
-                    track.ruta_local = Some(p);
-                }
-            }
+        // Con red, la busqueda del archivo local va en `resolve_and_play`; sin
+        // ella hay que saber ya si la cancion se puede reproducir.
+        if net::is_offline() && track.ruta_local.is_none() {
+            track.ruta_local = locate_local_file(&self.db, &self.yt, &track.youtube_id);
         }
         track.refresh_local_ok();
         if net::is_offline() && !track.local_ok {
@@ -46,6 +67,7 @@ impl FreePlayGui {
         if self.stream_retry_id.as_deref() != Some(track.youtube_id.as_str()) {
             self.stream_retry_id = None;
         }
+        self.cancel_track_tasks();
         self.play_token += 1;
         let token = self.play_token;
         self.preloaded_target_id = None;
@@ -78,6 +100,7 @@ impl FreePlayGui {
         }
         self.offline_skips = 0;
         self.close_listening();
+        self.cancel_track_tasks();
         self.play_token += 1;
         self.player.stop_with_resume(0.0);
         self.notify("Sin conexión: no hay canciones descargadas en la cola", ACCENT_CYAN);
@@ -108,20 +131,40 @@ impl FreePlayGui {
         self.save_session();
     }
 
-    /// Resuelve el stream de la pista en segundo plano y lo reproduce al llegar.
+    /// Busca en segundo plano el archivo descargado o, si no hay, resuelve el
+    /// stream, y lo reproduce al llegar. `force_refresh` pide siempre un stream
+    /// nuevo.
     pub(super) fn resolve_and_play(&mut self, track: Track, start_at_sec: f64, token: u64, seq: u64, force_refresh: bool) {
-        let yt = self.yt.clone();
+        let (yt, db) = (self.yt.clone(), self.db.clone());
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            match yt.resolve_audio_stream(&track, force_refresh).await {
+        let player = self.player.clone();
+        // Se toma aqui y no en la tarea, para que la radio o las letras que se
+        // piden a continuacion ya esperen.
+        let priority = self.yt.prioritize_playback();
+        let mut track = track;
+        let task = self.rt.spawn(async move {
+            if !force_refresh && !track.local_ok {
+                let (svc, id) = (yt.clone(), track.youtube_id.clone());
+                let path = db_task(&db, move |db| locate_local_file(db, &svc, &id)).await.flatten();
+                if path.is_some() {
+                    let mut local = track.clone();
+                    local.ruta_local = path;
+                    local.refresh_local_ok();
+                    if player.play_local_if_available(&local, start_at_sec, seq) {
+                        let _ = tx.send(GuiEvent::StreamStarted { token, track: local });
+                        return;
+                    }
+                }
+            }
+            let resolved = yt.resolve_audio_stream(&track, force_refresh).await;
+            drop(priority);
+            match resolved {
                 Ok(resolved) => {
-                    let _ = tx.send(GuiEvent::StreamResolved {
-                        token,
-                        seq,
-                        track,
-                        resolved,
-                        start_at_sec,
-                    });
+                    // Directo a mpv, sin esperar al siguiente frame. `seq`
+                    // descarta la carga si ya se eligio otra cancion.
+                    if player.start_resolved_stream(&mut track, &resolved, start_at_sec, seq) {
+                        let _ = tx.send(GuiEvent::StreamStarted { token, track });
+                    }
                 }
                 Err(e) => {
                     let _ = tx.send(GuiEvent::StreamError {
@@ -130,6 +173,39 @@ impl FreePlayGui {
                         err: e.to_string(),
                     });
                 }
+            }
+        });
+        self.resolve_task = Some(task.abort_handle());
+    }
+
+    /// Cancela lo pendiente de la pista anterior, con su proceso de yt-dlp.
+    fn cancel_track_tasks(&mut self) {
+        for task in [self.resolve_task.take(), self.lyrics_task.take()].into_iter().flatten() {
+            task.abort();
+        }
+    }
+
+    /// Resuelve por adelantado la siguiente cancion de la cola si se va a
+    /// reproducir por streaming, para que «Siguiente» suene al instante.
+    pub(super) fn preload_next(&mut self) {
+        if net::is_offline() || self.next_checked_at.elapsed() < NEXT_CHECK_EVERY {
+            return;
+        }
+        self.next_checked_at = Instant::now();
+        let Some(next) = self.player.peek_next_track(true) else {
+            return;
+        };
+        if next.local_ok || self.preloaded_target_id.as_deref() == Some(&next.youtube_id) {
+            return;
+        }
+        self.preloaded_target_id = Some(next.youtube_id.clone());
+        let (yt, db) = (self.yt.clone(), self.db.clone());
+        self.rt.spawn(async move {
+            // La cola puede no saber aun que la cancion esta descargada.
+            let (svc, id) = (yt.clone(), next.youtube_id.clone());
+            let local = db_task(&db, move |db| locate_local_file(db, &svc, &id)).await.flatten();
+            if local.is_none() {
+                let _ = yt.preload_stream(&next).await;
             }
         });
     }
@@ -221,9 +297,16 @@ impl FreePlayGui {
     /// tiempo realmente reproducido, no la posicion de la barra: adelantar
     /// hasta el final no registra una escucha completa.
     pub(super) fn close_listening(&mut self) {
-        let Some(listen) = self.listening_now.take() else {
-            return;
-        };
+        if let Some(record) = self.take_listening() {
+            let db = self.db.clone();
+            self.rt.spawn_blocking(move || record(&db));
+        }
+    }
+
+    /// Mide la escucha en curso y devuelve su escritura en el historial, para
+    /// hacerla sin retrasar la siguiente cancion.
+    pub(super) fn take_listening(&mut self) -> Option<impl FnOnce(&MusicDatabase) + Send + 'static> {
+        let listen = self.listening_now.take()?;
         let (_, _, dur, _) = self.player.get_smooth_playback_state();
         let dur = if dur > 0.0 { dur } else { listen.track.duracion as f64 };
         let mut seconds = listen.base_secs + self.player.played_seconds();
@@ -231,11 +314,11 @@ impl FreePlayGui {
             seconds = seconds.min(dur);
         }
         let fraction = if dur > 0.0 { (seconds / dur).clamp(0.0, 1.0) } else { 0.0 };
-        let artist = artist_key(&listen.track);
-        let _ = self
-            .db
-            .record_listen(&listen.track.youtube_id, &artist, listen.started_at, fraction, seconds);
         self.apply_feedback(&listen.track.youtube_id, ListenEvent::Listened { fraction, seconds });
+        Some(move |db: &MusicDatabase| {
+            let artist = artist_key(&listen.track);
+            let _ = db.record_listen(&listen.track.youtube_id, &artist, listen.started_at, fraction, seconds);
+        })
     }
 
     pub(super) fn apply_feedback(&mut self, youtube_id: &str, event: ListenEvent) {
@@ -243,7 +326,10 @@ impl FreePlayGui {
             return;
         };
         if self.rec_settings.learn(&scores, reward_for(event)) {
-            self.rec_settings.save(&self.db.recommender_settings_path());
+            // Se escribe siempre lo ultimo: la tarea toma lo que haya al llegar.
+            *self.rec_to_save.lock_safe() = Some(self.rec_settings.clone());
+            let (pending, path) = (self.rec_to_save.clone(), self.db.recommender_settings_path());
+            self.rt.spawn_blocking(move || save_pending_settings(&pending, &path));
         }
     }
 
@@ -291,41 +377,41 @@ impl FreePlayGui {
         let token = self.lyrics_token;
         self.lyrics_offset_sec = 0.0;
 
-        if !force_refresh {
-            if let Ok(Some(raw)) = self.db.get_song_lyrics(&track.youtube_id) {
-                if is_verified_lyrics_payload(Some(&raw)) {
-                    self.current_lyrics = Some(parse_lyrics_payload(
-                        &track.youtube_id,
-                        &raw,
-                        track.duracion as f64,
-                        "Offline",
-                    ));
-                    self.lyrics_loading = false;
-                    return;
-                }
-            }
+        // Una busqueda anterior no debe guardar su resultado sobre esta.
+        if let Some(task) = self.lyrics_task.take() {
+            task.abort();
         }
-
         self.current_lyrics = None;
-        if net::is_offline() {
-            self.lyrics_loading = false;
-            return;
-        }
         self.lyrics_loading = true;
         let ls = self.lyrics_service.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
         let tr = track.clone();
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
+            if !force_refresh {
+                let id = tr.youtube_id.clone();
+                let stored = db_task(&db, move |db| stored_lyrics(db, &id)).await.flatten();
+                if let Some(raw) = stored {
+                    let doc = parse_lyrics_payload(&tr.youtube_id, &raw, tr.duracion as f64, "Offline");
+                    let _ = tx.send(GuiEvent::LyricsDone { token, doc: Some(doc) });
+                    return;
+                }
+            }
+            if net::is_offline() {
+                let _ = tx.send(GuiEvent::LyricsDone { token, doc: None });
+                return;
+            }
             let doc = ls
                 .fetch_lyrics(&tr, tr.duracion as f64, force_refresh)
                 .await;
-            if doc.network_verified && !doc.raw_text.is_empty() {
+            let has_text = !doc.raw_text.is_empty();
+            if (doc.network_verified && has_text) || (doc.conclusive && !has_text) {
                 let tagged = tag_verified_lyrics(&doc.raw_text);
-                db_task(&db, move |db| db.save_song_lyrics_if_exists(&tr.youtube_id, &tagged)).await;
+                db_task(&db, move |db| db.save_song_lyrics(&tr.youtube_id, &tagged)).await;
             }
-            let _ = tx.send(GuiEvent::LyricsDone { token, doc });
+            let _ = tx.send(GuiEvent::LyricsDone { token, doc: Some(doc) });
         });
+        self.lyrics_task = Some(task.abort_handle());
     }
 
     pub(super) fn play_track_at_row(&mut self, row: usize) {

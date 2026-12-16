@@ -130,18 +130,8 @@ impl FreePlayGui {
                     self.import_busy = false;
                     self.notify(&format!("No se pudo importar: {e}"), ACCENT_RED);
                 }
-                GuiEvent::StreamResolved {
-                    token,
-                    seq,
-                    mut track,
-                    resolved,
-                    start_at_sec,
-                } => {
-                    if token == self.play_token
-                        && self
-                            .player
-                            .start_resolved_stream(&mut track, &resolved, start_at_sec, seq)
-                    {
+                GuiEvent::StreamStarted { token, track } => {
+                    if token == self.play_token {
                         self.consecutive_errors = 0;
                         self.open_listening(&track);
                         self.maybe_replenish_radio();
@@ -186,7 +176,7 @@ impl FreePlayGui {
                 GuiEvent::LyricsDone { token, doc } => {
                     if token == self.lyrics_token {
                         self.lyrics_loading = false;
-                        self.current_lyrics = Some(doc);
+                        self.current_lyrics = doc;
                     }
                 }
                 GuiEvent::OfflineProgress { done, total } => {
@@ -237,16 +227,8 @@ impl FreePlayGui {
         if status.is_playing && self.last_session_save.elapsed() >= Duration::from_secs(15) {
             self.save_session();
         }
-        if status.is_playing && status.progress_ratio >= 0.80 && !net::is_offline() {
-            if let Some(nxt) = self.player.peek_next_track(false) {
-                if self.preloaded_target_id.as_deref() != Some(&nxt.youtube_id) {
-                    self.preloaded_target_id = Some(nxt.youtube_id.clone());
-                    let yt = self.yt.clone();
-                    self.rt.spawn(async move {
-                        let _ = yt.preload_stream(&nxt).await;
-                    });
-                }
-            }
+        if status.is_playing && status.time_pos >= PRELOAD_AFTER_SECS {
+            self.preload_next();
         }
         self.cached_status = status;
         self.sync_media_controls();

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -29,6 +29,7 @@ use crate::core::player::{
 };
 use crate::core::importer::{self, ImportSource, ImportedTracks};
 use crate::core::home::{self, HomeAlbum, HomeFeed};
+use crate::core::sync::LockExt;
 use crate::core::{net, share};
 use crate::core::recommender::{
     artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext, RecommenderSettings,
@@ -36,7 +37,7 @@ use crate::core::recommender::{
 };
 use crate::core::audio_fft::ColorMode;
 use crate::core::youtube::{
-    is_youtube_url, rank_search_results, titulo_indica_letra, ResolvedStream, SearchCandidate, YouTubeService,
+    is_youtube_url, rank_search_results, titulo_indica_letra, SearchCandidate, YouTubeService,
 };
 use crate::gui::covers::{CoverArt, CoverCache};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
@@ -91,6 +92,10 @@ const REPAINT_PLAYING: Duration = Duration::from_millis(250);
 const REPAINT_HIDDEN: Duration = Duration::from_secs(1);
 /// Margen sin sonido (cargando la siguiente) antes de detener la captura.
 const CAPTURE_GRACE: Duration = Duration::from_secs(5);
+/// Segundos de reproduccion tras los que se prepara la siguiente cancion.
+const PRELOAD_AFTER_SECS: f64 = 3.0;
+/// Cada cuanto se mira si cambio la siguiente cancion.
+const NEXT_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// Canciones de «Agregadas recientemente» en el Inicio.
 const HOME_RECENT: usize = 12;
 /// Cada cuanto se comprueba si el contenido del Inicio esta desactualizado.
@@ -215,12 +220,10 @@ enum GuiEvent {
         missing: usize,
     },
     ImportError(String),
-    StreamResolved {
+    /// El stream de la pista ya se entrego al reproductor.
+    StreamStarted {
         token: u64,
-        seq: u64,
         track: Track,
-        resolved: ResolvedStream,
-        start_at_sec: f64,
     },
     StreamError {
         token: u64,
@@ -235,7 +238,8 @@ enum GuiEvent {
     },
     LyricsDone {
         token: u64,
-        doc: LyricsDocument,
+        /// `None` si no se pudo buscar (sin conexion).
+        doc: Option<LyricsDocument>,
     },
     OfflineProgress {
         done: usize,
@@ -379,6 +383,10 @@ struct FreePlayGui {
     auto_radio_enabled: bool,
     radio_fetching: bool,
     preloaded_target_id: Option<String>,
+    next_checked_at: Instant,
+    /// Tareas de la pista actual; se cancelan al cambiar de cancion.
+    resolve_task: Option<tokio::task::AbortHandle>,
+    lyrics_task: Option<tokio::task::AbortHandle>,
     consecutive_errors: usize,
     /// Pistas sin descargar saltadas seguidas en modo sin conexion.
     offline_skips: usize,
@@ -405,6 +413,8 @@ struct FreePlayGui {
     show_eq_detail: bool,
     /// El ecualizador cambio y falta guardarlo en la sesion.
     eq_save_pending: bool,
+    /// Ajustes del recomendador a la espera de escribirse en disco.
+    rec_to_save: Arc<Mutex<Option<RecommenderSettings>>>,
     cover_dialog_open: bool,
     settings_offline_songs: Vec<Track>,
     rec_settings: RecommenderSettings,
@@ -437,7 +447,7 @@ impl FreePlayGui {
     fn new(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<Self> {
         let db = MusicDatabase::open_default()?;
         let yt = YouTubeService::default_service();
-        let lyrics_service = LyricsService::new();
+        let lyrics_service = LyricsService::new(yt.clone());
         let (raw_tx, rx) = mpsc::unbounded_channel();
         let ui_ctx = Arc::new(OnceLock::new());
         let tx = EventTx {
@@ -531,6 +541,9 @@ impl FreePlayGui {
             auto_radio_enabled: false,
             radio_fetching: false,
             preloaded_target_id: None,
+            next_checked_at: Instant::now(),
+            resolve_task: None,
+            lyrics_task: None,
             consecutive_errors: 0,
             offline_skips: 0,
             stream_retry_id: None,
@@ -550,6 +563,7 @@ impl FreePlayGui {
             tint_animating: false,
             show_eq_detail: false,
             eq_save_pending: false,
+            rec_to_save: Arc::default(),
             cover_dialog_open: false,
             settings_offline_songs: Vec::new(),
         };
@@ -820,7 +834,10 @@ impl eframe::App for FreePlayGui {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.media_controls = None;
         self.tray = None;
-        self.close_listening();
+        if let Some(record) = self.take_listening() {
+            record(&self.db);
+        }
+        playback::save_pending_settings(&self.rec_to_save, &self.db.recommender_settings_path());
         // Al salir se escribe en este hilo: el runtime puede cerrarse antes.
         let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
         (self.db.session_writer(state))();
