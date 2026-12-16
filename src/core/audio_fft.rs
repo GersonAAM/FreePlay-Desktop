@@ -412,7 +412,9 @@ fn discover_monitor_sources() -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn spawn_parec(device: &str) -> Option<Child> {
-    let mut child = Command::new("parec")
+    let mut cmd = Command::new("parec");
+    crate::core::child::die_with_app(&mut cmd);
+    let mut child = cmd
         .args([
             "--format=s16le",
             &format!("--rate={SAMPLE_RATE}"),

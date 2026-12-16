@@ -64,6 +64,8 @@ pub fn configure_tokio_cmd(cmd: &mut Command) {
     // subproceso se termina en lugar de quedar huerfano.
     cmd.kill_on_drop(true);
     cmd.stdin(std::process::Stdio::null());
+    #[cfg(target_os = "linux")]
+    crate::core::child::die_with_app(cmd.as_std_mut());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

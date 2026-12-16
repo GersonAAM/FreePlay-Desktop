@@ -340,10 +340,9 @@ pub fn parse_lyrics_payload(
             continue;
         }
         let matches: Vec<regex::Captures<'_>> = lrc_multi_ts_re().captures_iter(line).collect();
-        if matches.is_empty() {
+        let Some(content_start) = matches.last().and_then(|m| m.get(0)).map(|m| m.end()) else {
             continue;
-        }
-        let content_start = matches.last().unwrap().get(0).unwrap().end();
+        };
         let body = line[content_start..].trim().to_string();
         for cap in &matches {
             let ts = (ts_to_seconds(&cap[1], &cap[2]) - offset_sec).max(0.0);
@@ -772,6 +771,7 @@ impl LyricsService {
 
     async fn http_get_json(&self, url: &str) -> Option<Value> {
         let req = net::http()
+            .ok()?
             .get(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")

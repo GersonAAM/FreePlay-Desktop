@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use tokio::process::Command;
 use tokio::sync::watch;
 use url::Url;
@@ -112,16 +112,17 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 
 /// Cliente HTTP de toda la aplicacion. Es uno solo para que las peticiones al
 /// mismo servidor reutilicen conexiones ya abiertas.
-pub fn http() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
+pub fn http() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Result<reqwest::Client>> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(HTTP_TIMEOUT)
             .redirect(redirect_policy())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    });
+    // Sin plazo ni control de redirecciones no se usa ningun otro cliente.
+    client.as_ref().map_err(|e| anyhow!("No se pudo preparar la conexion HTTP: {e}"))
 }
 
 /// Lee el cuerpo de la respuesta sin superar `max_bytes`.

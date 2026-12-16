@@ -161,7 +161,7 @@ pub async fn fetch_playlist(
 
 async fn fetch_html(url: &str) -> Result<String> {
     net::ensure_online()?;
-    let resp = net::send(net::http().get(url).header("Accept-Language", "es,en;q=0.8"))
+    let resp = net::send(net::http()?.get(url).header("Accept-Language", "es,en;q=0.8"))
         .await
         .context("No se pudo conectar. Revisa tu conexion a internet.")?;
     if !resp.status().is_success() {

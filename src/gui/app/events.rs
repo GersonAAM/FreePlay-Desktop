@@ -38,6 +38,14 @@ impl FreePlayGui {
                         self.load_queue();
                     }
                 }
+                GuiEvent::EngineLost { resume } => {
+                    if resume && self.player.has_pending_resume() {
+                        self.notify("El motor de audio se cerró: reanudando la canción", ACCENT_CYAN);
+                        self.toggle_pause_or_resume();
+                    } else {
+                        self.notify("El motor de audio se cerró: pulsa reproducir para continuar", ACCENT_RED);
+                    }
+                }
                 GuiEvent::TrackFinished => {
                     self.close_listening();
                     if let Some(nxt) = self.player.step_next(false) {

@@ -206,13 +206,12 @@ fn interleave_new_tracks(found: &[(usize, usize, HomeAlbum)]) -> Vec<Track> {
     let mut by_artist: Vec<&(usize, usize, HomeAlbum)> = found.iter().collect();
     by_artist.sort_by_key(|(idx, rank, _)| (*idx, *rank));
     for (idx, _, album) in by_artist {
-        let slot = match per_artist.iter_mut().find(|(i, _)| i == idx) {
-            Some((_, v)) => v,
-            None => {
-                per_artist.push((*idx, Vec::new()));
-                &mut per_artist.last_mut().expect("recien agregado").1
-            }
-        };
+        let found = per_artist.iter().position(|(i, _)| i == idx);
+        let pos = found.unwrap_or_else(|| {
+            per_artist.push((*idx, Vec::new()));
+            per_artist.len() - 1
+        });
+        let slot = &mut per_artist[pos].1;
         for t in &album.tracks {
             if slot.len() < NEW_TRACKS_PER_ARTIST {
                 slot.push(t);

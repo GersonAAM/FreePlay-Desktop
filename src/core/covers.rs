@@ -118,7 +118,7 @@ async fn download_thumbnail(
     side: Option<u32>,
 ) -> Result<Option<DecodedCover>> {
     let url = format!("https://i.ytimg.com/vi/{youtube_id}/{variant}.jpg");
-    let resp = net::send(net::http().get(&url)).await?;
+    let resp = net::send(net::http()?.get(&url)).await?;
     if !resp.status().is_success() {
         bail!("HTTP {} en {variant}", resp.status());
     }

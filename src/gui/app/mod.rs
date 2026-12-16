@@ -185,6 +185,8 @@ enum PlaylistAction {
 
 enum GuiEvent {
     TrackFinished,
+    /// mpv se cerro y ya se relanzo (o se esta intentando).
+    EngineLost { resume: bool },
     /// mpv no pudo reproducir la pista (archivo danado, URL caducada...).
     PlaybackFailed {
         track: Track,
@@ -462,6 +464,7 @@ impl FreePlayGui {
                 PlayerEvent::PlaybackError { track, message } => {
                     GuiEvent::PlaybackFailed { track: *track, message }
                 }
+                PlayerEvent::EngineLost { resume } => GuiEvent::EngineLost { resume },
             });
         }))?);
 

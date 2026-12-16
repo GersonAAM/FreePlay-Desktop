@@ -18,6 +18,8 @@ use anyhow::{bail, Context, Result};
 use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 
+#[cfg(any(target_os = "linux", windows))]
+use crate::core::child;
 use crate::core::database::{SessionState, SessionTrackEntry, Track};
 use crate::core::sync::LockExt;
 use crate::core::youtube::{is_safe_header, resolve_tool_bin, ResolvedStream};
@@ -28,8 +30,12 @@ const SEEK_TOLERANCE: f64 = 1.0;
 const SEEK_SETTLE: Duration = Duration::from_secs(2);
 /// Desfase del reloj a partir del cual se corrige de golpe.
 const CLOCK_SNAP: f64 = 0.25;
-/// Espera maxima por la respuesta de un comando sincronico a mpv.
-const IPC_REPLY_TIMEOUT: Duration = Duration::from_millis(800);
+/// Espera maxima a que mpv abra su canal al arrancar.
+const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(4);
+/// Cierres inesperados de mpv por minuto a partir de los cuales se deja de
+/// reanudar la cancion sola: probablemente sea ella la que lo tumba.
+const ENGINE_MAX_CRASHES: usize = 3;
+const ENGINE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 #[cfg(unix)]
 struct IpcStream(UnixStream);
@@ -199,9 +205,11 @@ pub enum PlayerEvent {
     /// mpv no pudo reproducir la pista actual (archivo danado, formato no
     /// soportado, conexion caida o URL de stream caducada).
     PlaybackError { track: Box<Track>, message: String },
+    /// mpv se cerro inesperadamente. La pista quedo pendiente de reanudar; con
+    /// `resume` conviene hacerlo ya.
+    EngineLost { resume: bool },
 }
 
-/// Estado de mpv que llega por `observe_property`; leerlo no hace E/S.
 /// Posicion que informo mpv y cuando llego, para interpolar entre avisos.
 #[derive(Debug, Clone, Copy)]
 struct TimeSample {
@@ -215,6 +223,7 @@ impl TimeSample {
     }
 }
 
+/// Estado de mpv que llega por `observe_property`; leerlo no hace E/S.
 #[derive(Debug, Clone)]
 struct MpvSnapshot {
     idle: bool,
@@ -279,13 +288,6 @@ struct EqState {
     live: [i32; 5],
 }
 
-enum IpcJob {
-    Command {
-        payload: Value,
-        reply: Option<mpsc::Sender<Option<Value>>>,
-    },
-}
-
 /// Propiedades que mpv notifica en el canal de eventos.
 const OBSERVED_PROPS: [(u64, &str); 5] = [
     (1, "pause"),
@@ -302,6 +304,10 @@ struct BackendCallbacks {
     on_eof: SeqCallback,
     on_playback_restart: SeqCallback,
     on_error: ErrorCallback,
+    /// mpv se cerro; `true` si conviene reanudar sin preguntar.
+    on_lost: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Volumen y silencio con los que arrancar mpv de nuevo.
+    audio_settings: Arc<dyn Fn() -> (i32, bool) + Send + Sync>,
 }
 
 struct IpcMpvBackend {
@@ -309,12 +315,12 @@ struct IpcMpvBackend {
     /// Directorio privado del socket, si lo creamos nosotros.
     #[cfg(unix)]
     ipc_dir: Option<PathBuf>,
-    proc: Mutex<Option<Child>>,
-    jobs: mpsc::Sender<IpcJob>,
+    proc: Arc<Mutex<Option<Child>>>,
+    jobs: mpsc::Sender<Value>,
     running: Arc<AtomicBool>,
     shut_down: AtomicBool,
     shared: Arc<Mutex<IpcShared>>,
-    eq: Mutex<EqState>,
+    eq: Arc<Mutex<EqState>>,
 }
 
 /// Crea (o reutiliza) un directorio accesible solo por el usuario para el
@@ -369,8 +375,6 @@ impl IpcMpvBackend {
             let (dir, owned) =
                 private_ipc_dir().context("No se pudo preparar el socket IPC de mpv")?;
             let sock = dir.join(format!("mpv-{}.sock", std::process::id()));
-            // El directorio es privado: borrar un socket viejo aqui es seguro.
-            let _ = std::fs::remove_file(&sock);
             (sock.to_string_lossy().into_owned(), owned.then_some(dir))
         };
         #[cfg(windows)]
@@ -382,131 +386,107 @@ impl IpcMpvBackend {
             format!(r"\\.\pipe\freeplay-mpv-{}-{nanos:x}", std::process::id())
         };
 
-        let ipc_arg = format!("--input-ipc-server={ipc_addr}");
-        let mut cmd = Command::new(resolve_tool_bin("mpv"));
-        cmd.args([
-            "--no-video",
-            "--no-terminal",
-            "--idle=yes",
-            "--ytdl=no",
-            "--volume=75",
-            &ipc_arg,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd
-            .spawn()
-            .context("No se encontro o no se pudo iniciar 'mpv'. Instalalo en tu sistema.")?;
-
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut event_stream = None;
-        while Instant::now() < deadline {
-            if let Ok(s) = IpcStream::connect_event_listener(&ipc_addr) {
-                event_stream = Some(s);
-                break;
-            }
-            if let Ok(Some(_)) = child.try_wait() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        let Some(event_stream) = event_stream else {
-            // Sin socket no hay forma de controlar mpv: no dejarlo huerfano.
-            let _ = child.kill();
-            let _ = child.wait();
-            #[cfg(unix)]
-            {
-                let _ = std::fs::remove_file(&ipc_addr);
+        let (child, event_stream) = match launch_mpv(&ipc_addr, 75, false, &[0; 5]) {
+            Ok(started) => started,
+            Err(e) => {
+                #[cfg(unix)]
                 if let Some(dir) = &ipc_dir {
                     let _ = std::fs::remove_dir(dir);
                 }
+                return Err(e);
             }
-            bail!("No se pudo inicializar el socket/pipe IPC de mpv.");
         };
 
         let running = Arc::new(AtomicBool::new(true));
         let shared = Arc::<Mutex<IpcShared>>::default();
 
-        let (jobs_tx, jobs_rx) = mpsc::channel::<IpcJob>();
+        let (jobs_tx, jobs_rx) = mpsc::channel::<Value>();
         let cmd_addr = ipc_addr.clone();
         thread::Builder::new()
             .name("mpv-ipc-cmd".into())
             .spawn(move || Self::command_loop(&cmd_addr, jobs_rx))
             .context("No se pudo iniciar el hilo IPC de mpv")?;
 
-        let ev_running = running.clone();
-        let ev_shared = shared.clone();
+        let proc = Arc::new(Mutex::new(Some(child)));
+        let eq = Arc::<Mutex<EqState>>::default();
+        let supervisor = Supervisor {
+            ipc_addr: ipc_addr.clone(),
+            proc: proc.clone(),
+            running: running.clone(),
+            shared: shared.clone(),
+            eq: eq.clone(),
+            cb: callbacks,
+        };
         thread::Builder::new()
             .name("mpv-ipc-events".into())
-            .spawn(move || Self::event_loop(event_stream, ev_running, ev_shared, callbacks))
+            .spawn(move || supervisor.run(event_stream))
             .context("No se pudo iniciar el hilo de eventos de mpv")?;
 
         Ok(Self {
             ipc_addr,
             #[cfg(unix)]
             ipc_dir,
-            proc: Mutex::new(Some(child)),
+            proc,
             jobs: jobs_tx,
             running,
             shut_down: AtomicBool::new(false),
             shared,
-            eq: Mutex::default(),
+            eq,
         })
     }
 
     /// Backend sin proceso mpv, para pruebas de la logica de cola.
     #[cfg(test)]
-    fn detached_for_test(jobs: mpsc::Sender<IpcJob>) -> Self {
+    fn detached_for_test(jobs: mpsc::Sender<Value>) -> Self {
         Self {
             ipc_addr: String::new(),
             #[cfg(unix)]
             ipc_dir: None,
-            proc: Mutex::new(None),
+            proc: Arc::default(),
             jobs,
             running: Arc::new(AtomicBool::new(false)),
             shut_down: AtomicBool::new(false),
             shared: Arc::default(),
-            eq: Mutex::default(),
+            eq: Arc::default(),
         }
     }
 
     /// Hilo dueno de la conexion de comandos: escribe cada comando y lee con un
     /// unico `BufReader` persistente hasta encontrar su respuesta, asi ninguna
     /// trama leida de mas se pierde entre comandos.
-    fn command_loop(addr: &str, jobs: mpsc::Receiver<IpcJob>) {
+    fn command_loop(addr: &str, jobs: mpsc::Receiver<Value>) {
         let mut conn: Option<(IpcStream, BufReader<IpcStream>)> = None;
         let mut next_id = 0u64;
-        while let Ok(IpcJob::Command { payload, reply }) = jobs.recv() {
+        while let Ok(payload) = jobs.recv() {
             next_id += 1;
-            let result = Self::exchange(addr, &mut conn, next_id, &payload);
-            if let Some(tx) = reply {
-                let _ = tx.send(result);
-            }
+            Self::exchange(addr, &mut conn, next_id, &payload);
         }
     }
 
+    /// Envia un comando y espera a que mpv lo atienda. Si mpv no esta en marcha
+    /// el comando se pierde: al relanzarlo se parte del estado actual.
     fn exchange(
         addr: &str,
         conn: &mut Option<(IpcStream, BufReader<IpcStream>)>,
         req_id: u64,
         payload: &Value,
-    ) -> Option<Value> {
+    ) {
         let line = json!({ "command": payload, "request_id": req_id }).to_string() + "\n";
         for _attempt in 0..2 {
             if conn.is_none() {
-                let mut writer = IpcStream::connect(addr).ok()?;
-                let reader = BufReader::new(writer.try_clone().ok()?);
+                let Ok(mut writer) = IpcStream::connect(addr) else {
+                    return;
+                };
+                let Ok(reader) = writer.try_clone().map(BufReader::new) else {
+                    return;
+                };
                 // Este canal solo necesita respuestas; los eventos van por el otro.
                 let _ = writer.write_all(b"{\"command\":[\"disable_event\",\"all\"],\"request_id\":0}\n");
                 *conn = Some((writer, reader));
             }
-            let (writer, reader) = conn.as_mut()?;
+            let Some((writer, reader)) = conn.as_mut() else {
+                return;
+            };
             if writer.write_all(line.as_bytes()).is_err() {
                 *conn = None;
                 continue;
@@ -519,27 +499,26 @@ impl IpcMpvBackend {
                         // La respuesta se perdio: se reabre la conexion para no
                         // emparejar respuestas viejas con comandos nuevos.
                         *conn = None;
-                        return None;
+                        return;
                     }
                     Ok(_) => {
                         let Ok(msg) = serde_json::from_str::<Value>(buf.trim()) else {
                             continue;
                         };
                         if msg.get("request_id").and_then(|v| v.as_u64()) == Some(req_id) {
-                            return Some(msg.get("data").cloned().unwrap_or(Value::Null));
+                            return;
                         }
                     }
                 }
             }
         }
-        None
     }
 
     fn event_loop(
         stream: IpcStream,
-        running: Arc<AtomicBool>,
-        shared: Arc<Mutex<IpcShared>>,
-        cb: BackendCallbacks,
+        running: &AtomicBool,
+        shared: &Mutex<IpcShared>,
+        cb: &BackendCallbacks,
     ) {
         if let Ok(mut writer) = stream.try_clone() {
             for (id, name) in OBSERVED_PROPS {
@@ -634,22 +613,7 @@ impl IpcMpvBackend {
 
     /// Encola un comando sin esperar respuesta (no bloquea a quien llama).
     fn send(&self, args: Value) {
-        let _ = self.jobs.send(IpcJob::Command {
-            payload: args,
-            reply: None,
-        });
-    }
-
-    /// Envia un comando y espera su respuesta como maximo `timeout`.
-    fn request(&self, args: Value, timeout: Duration) -> Option<Value> {
-        let (tx, rx) = mpsc::channel();
-        self.jobs
-            .send(IpcJob::Command {
-                payload: args,
-                reply: Some(tx),
-            })
-            .ok()?;
-        rx.recv_timeout(timeout).ok().flatten()
+        let _ = self.jobs.send(args);
     }
 
     /// Carga una URL o archivo para la transicion `play_seq`. Se ignora si ya
@@ -796,18 +760,143 @@ impl IpcMpvBackend {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.running.store(false, Ordering::Relaxed);
-        let _ = self.request(json!(["quit"]), IPC_REPLY_TIMEOUT);
-        if let Some(mut child) = self.proc.lock_safe().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.running.store(false, Ordering::SeqCst);
+        // mpv no guarda nada al salir: no hace falta pedirselo y esperar.
+        kill_engine(&self.proc);
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.ipc_addr);
             if let Some(dir) = &self.ipc_dir {
                 let _ = std::fs::remove_dir(dir);
             }
+        }
+    }
+}
+
+/// Termina el proceso de mpv, si sigue en marcha, y lo recoge.
+fn kill_engine(proc: &Mutex<Option<Child>>) {
+    if let Some(mut child) = proc.lock_safe().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Arranca mpv y abre su canal de eventos.
+fn launch_mpv(ipc_addr: &str, volume: i32, muted: bool, gains: &[i32; 5]) -> Result<(Child, IpcStream)> {
+    // El directorio es privado: borrar un socket viejo aqui es seguro.
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(ipc_addr);
+
+    let mut cmd = Command::new(resolve_tool_bin("mpv"));
+    cmd.args(["--no-video", "--no-terminal", "--idle=yes", "--ytdl=no"])
+        .arg(format!("--volume={volume}"))
+        .arg(format!("--mute={}", if muted { "yes" } else { "no" }))
+        .arg(format!("--af={}", build_mpv_equalizer_af(gains)))
+        .arg(format!("--input-ipc-server={ipc_addr}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    child::die_with_app(&mut cmd);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut proc = cmd
+        .spawn()
+        .context("No se encontro o no se pudo iniciar 'mpv'. Instalalo en tu sistema.")?;
+    #[cfg(windows)]
+    child::die_with_app(&proc);
+
+    let deadline = Instant::now() + ENGINE_START_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Ok(events) = IpcStream::connect_event_listener(ipc_addr) {
+            return Ok((proc, events));
+        }
+        if let Ok(Some(_)) = proc.try_wait() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    // Sin socket no hay forma de controlar mpv: no dejarlo huerfano.
+    let _ = proc.kill();
+    let _ = proc.wait();
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(ipc_addr);
+    bail!("No se pudo inicializar el socket/pipe IPC de mpv.")
+}
+
+/// Atiende los eventos de mpv y lo relanza si se cierra sin que se le pida.
+struct Supervisor {
+    ipc_addr: String,
+    proc: Arc<Mutex<Option<Child>>>,
+    running: Arc<AtomicBool>,
+    shared: Arc<Mutex<IpcShared>>,
+    eq: Arc<Mutex<EqState>>,
+    cb: BackendCallbacks,
+}
+
+impl Supervisor {
+    /// Vive en su propio hilo hasta el cierre de la aplicacion.
+    fn run(self, mut events: IpcStream) {
+        let mut crashes: Vec<Instant> = Vec::new();
+        loop {
+            IpcMpvBackend::event_loop(events, &self.running, &self.shared, &self.cb);
+            if !self.is_running() {
+                return;
+            }
+            kill_engine(&self.proc);
+            {
+                let mut s = self.shared.lock_safe();
+                s.file_loaded = false;
+                s.reset_time();
+            }
+            crashes.retain(|at| at.elapsed() < Duration::from_secs(60));
+            crashes.push(Instant::now());
+
+            events = match self.relaunch() {
+                Some(events) => events,
+                None => return,
+            };
+            let paused = self.shared.lock_safe().snap.pause;
+            (self.cb.on_lost)(!paused && crashes.len() < ENGINE_MAX_CRASHES);
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Insiste hasta que mpv arranque, cada vez mas espaciado. `None` si la
+    /// aplicacion se cierra mientras tanto.
+    fn relaunch(&self) -> Option<IpcStream> {
+        let mut wait = Duration::from_millis(500);
+        loop {
+            let (volume, muted) = (self.cb.audio_settings)();
+            let gains = {
+                let mut eq = self.eq.lock_safe();
+                eq.property = eq.live;
+                eq.live
+            };
+            if let Ok((child, events)) = launch_mpv(&self.ipc_addr, volume, muted, &gains) {
+                *self.proc.lock_safe() = Some(child);
+                if self.is_running() {
+                    return Some(events);
+                }
+                // El cierre no llego a ver este proceso.
+                kill_engine(&self.proc);
+                return None;
+            }
+            (self.cb.on_lost)(false);
+            let until = Instant::now() + wait;
+            while Instant::now() < until {
+                if !self.is_running() {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            wait = (wait * 2).min(ENGINE_RETRY_MAX);
         }
     }
 }
@@ -853,6 +942,25 @@ fn sync_clock(shown: f64, predicted: f64, target: f64) -> f64 {
 }
 
 impl PlayerInner {
+    /// Indice de la pista actual, si hay una y sigue dentro de la cola.
+    fn playing_index(&self) -> Option<usize> {
+        self.current_track.as_ref()?;
+        self.current_index.filter(|i| *i < self.queue_items.len())
+    }
+
+    /// Deja la pista que sonaba en pausa donde iba, lista para reanudar.
+    /// `false` si no habia ninguna o aun no habia empezado a cargarse.
+    fn park_for_resume(&mut self) -> bool {
+        let seq = self.active_play_seq;
+        if self.current_track.is_none() || self.loading_stream || seq == 0 || self.last_eof_dispatched_seq == seq {
+            return false;
+        }
+        self.pending_resume_sec = Some(self.clock_pos);
+        self.active_play_seq = 0;
+        self.set_clock_playing(false);
+        true
+    }
+
     /// Avanza el reloj hasta ahora y devuelve la posicion. Entre avisos de mpv
     /// (unos diez por segundo) interpola.
     fn advance_clock(&mut self, sample: TimeSample, playing: bool, duration: f64) -> f64 {
@@ -949,7 +1057,7 @@ impl AudioPlayer {
         });
 
         let err_inner = inner.clone();
-        let err_event = on_event;
+        let err_event = on_event.clone();
         let error_cb = Arc::new(move |seq: u64, message: String| {
             let failed = {
                 let mut g = err_inner.lock_safe();
@@ -971,6 +1079,19 @@ impl AudioPlayer {
             }
         });
 
+        let lost_inner = inner.clone();
+        let on_lost = Arc::new(move |resume: bool| {
+            if lost_inner.lock_safe().park_for_resume() {
+                on_event(PlayerEvent::EngineLost { resume });
+            }
+        });
+
+        let settings_inner = inner.clone();
+        let audio_settings = Arc::new(move || {
+            let g = settings_inner.lock_safe();
+            (g.volume, g.muted)
+        });
+
         let restart_inner = inner.clone();
         let restart_cb = Arc::new(move |seq: u64| {
             let mut g = restart_inner.lock_safe();
@@ -989,8 +1110,9 @@ impl AudioPlayer {
             on_eof: eof_cb,
             on_playback_restart: restart_cb,
             on_error: error_cb,
+            on_lost,
+            audio_settings,
         })?);
-        backend.set_volume(75);
         Ok(Self { inner, backend })
     }
 
@@ -1273,7 +1395,7 @@ impl AudioPlayer {
 
     pub fn enqueue_user(&self, track: Track) -> (usize, bool) {
         let mut g = self.inner.lock_safe();
-        if g.queue_items.is_empty() || g.current_track.is_none() || g.current_index.is_none() {
+        let Some(cur_idx) = g.playing_index() else {
             if g.queue_items.is_empty() {
                 g.queue_items = vec![QueueItem {
                     track: track.clone(),
@@ -1292,9 +1414,8 @@ impl AudioPlayer {
             g.current_track = Some(Arc::new(track.clone()));
             Self::record_history_unlocked(&mut g, &track);
             return (0, true);
-        }
+        };
 
-        let cur_idx = g.current_index.unwrap();
         let mut idx_counter = 0usize;
         g.queue_items.retain(|item| {
             let keep = !(idx_counter > cur_idx
@@ -1519,7 +1640,7 @@ impl AudioPlayer {
                 Self::record_history_unlocked(&mut g, &chosen);
                 return Some(chosen);
             }
-            let cur_idx = g.current_index.unwrap_or(0);
+            let cur_idx = g.current_index.unwrap_or(0).min(g.queue_items.len());
             if cur_idx > 0 {
                 let prev = cur_idx - 1;
                 let chosen = g.queue_items[prev].track.clone();
@@ -1692,7 +1813,7 @@ impl AudioPlayer {
         }
         let mut rng = rand::rng();
 
-        if g.current_track.is_none() || g.current_index.is_none() {
+        let Some(cur_idx) = g.playing_index() else {
             let user_items: Vec<QueueItem> = g
                 .queue_items
                 .iter()
@@ -1730,9 +1851,8 @@ impl AudioPlayer {
             g.queue_items = next_q;
             g.current_index = None;
             return g.shuffle;
-        }
+        };
 
-        let cur_idx = g.current_index.unwrap();
         let past: Vec<QueueItem> = g.queue_items[..cur_idx].to_vec();
         let current_item = g.queue_items[cur_idx].clone();
         let tail = &g.queue_items[cur_idx + 1..];
@@ -2051,7 +2171,7 @@ mod tests {
         let (tx, jobs) = mpsc::channel();
         let backend = IpcMpvBackend::detached_for_test(tx);
         let sent = || -> Vec<String> {
-            jobs.try_iter().map(|IpcJob::Command { payload, .. }| payload[0].as_str().unwrap().to_string()).collect()
+            jobs.try_iter().map(|payload| payload[0].as_str().unwrap().to_string()).collect()
         };
         backend.shared.lock_safe().file_loaded = true;
         backend.set_equalizer([1, 0, 0, 0, 0]);
@@ -2089,5 +2209,35 @@ mod tests {
         // Desvio pequeno: no retrocede. Grande: salta.
         assert_eq!(sync_clock(5.0, 5.01, 4.9), 5.0);
         assert_eq!(sync_clock(5.0, 5.01, 2.0), 2.0);
+    }
+
+    #[test]
+    fn un_indice_fuera_de_la_cola_no_rompe_nada() {
+        let (tx, _jobs) = mpsc::channel();
+        let mut g = inner_with(vec![item("A", QueueSource::Context), item("B", QueueSource::User)], vec!["A"], 0);
+        g.current_index = Some(9);
+        let player = AudioPlayer {
+            inner: Arc::new(Mutex::new(g)),
+            backend: Arc::new(IpcMpvBackend::detached_for_test(tx)),
+        };
+        player.toggle_shuffle();
+        assert_eq!(player.queue_len(), 2);
+        player.inner.lock_safe().current_index = Some(9);
+        assert!(player.step_previous().is_some());
+        player.inner.lock_safe().current_index = Some(9);
+        player.enqueue_user(item("C", QueueSource::User).track);
+        assert_eq!(player.queue_len(), 3);
+    }
+
+    #[test]
+    fn si_mpv_muere_la_pista_queda_pendiente() {
+        let mut g = inner_with(vec![item("A", QueueSource::Context)], vec![], 0);
+        g.clock_pos = 42.0;
+        g.active_play_seq = 0;
+        assert!(!g.park_for_resume());
+        g.active_play_seq = 3;
+        assert!(g.park_for_resume());
+        assert_eq!(g.pending_resume_sec, Some(42.0));
+        assert!(!g.park_for_resume());
     }
 }
