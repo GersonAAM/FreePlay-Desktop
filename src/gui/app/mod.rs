@@ -95,6 +95,8 @@ const REPAINT_HIDDEN: Duration = Duration::from_secs(1);
 const CAPTURE_GRACE: Duration = Duration::from_secs(5);
 /// Segundos de reproduccion tras los que se prepara la siguiente cancion.
 const PRELOAD_AFTER_SECS: f64 = 3.0;
+/// Tope de la prioridad de una cancion desde que se envia a mpv hasta que suena.
+const START_PRIORITY_LIMIT: Duration = Duration::from_secs(3);
 /// Cada cuanto se mira si cambio la siguiente cancion.
 const NEXT_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// Canciones de «Agregadas recientemente» en el Inicio.

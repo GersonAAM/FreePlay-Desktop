@@ -158,13 +158,16 @@ impl FreePlayGui {
                 }
             }
             let resolved = yt.resolve_audio_stream(&track, force_refresh).await;
-            drop(priority);
             match resolved {
                 Ok(resolved) => {
                     // Directo a mpv, sin esperar al siguiente frame. `seq`
                     // descarta la carga si ya se eligio otra cancion.
                     if player.start_resolved_stream(&mut track, &resolved, start_at_sec, seq) {
                         let _ = tx.send(GuiEvent::StreamStarted { token, track });
+                        // Radio, letras y precarga siguen esperando hasta que
+                        // suene: la red y la CPU son para el primer segundo.
+                        player.wait_until_started(seq, START_PRIORITY_LIMIT).await;
+                        drop(priority);
                     }
                 }
                 Err(e) => {

@@ -1761,6 +1761,24 @@ impl AudioPlayer {
         armed
     }
 
+    /// La transicion `seq` aun no suena: mpv esta abriendo o llenando el
+    /// stream. Deja de ser cierto si falla, se pausa o se elige otra cancion.
+    fn is_starting(&self, seq: u64) -> bool {
+        let starting = {
+            let g = self.inner.lock_safe();
+            g.active_play_seq == seq && !g.clock_playing && g.last_eof_dispatched_seq != seq
+        };
+        starting && !self.backend.get_pause()
+    }
+
+    /// Espera a que la transicion `seq` empiece a sonar, como mucho `limit`.
+    pub async fn wait_until_started(&self, seq: u64, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while self.is_starting(seq) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub fn toggle_pause(&self) -> bool {
         let paused = !self.backend.get_pause();
         self.backend.set_pause(paused);
@@ -2227,6 +2245,31 @@ mod tests {
         player.inner.lock_safe().current_index = Some(9);
         player.enqueue_user(item("C", QueueSource::User).track);
         assert_eq!(player.queue_len(), 3);
+    }
+
+    #[tokio::test]
+    async fn la_espera_termina_al_sonar_fallar_o_cambiar() {
+        let (tx, _jobs) = mpsc::channel();
+        let mut g = inner_with(vec![item("A", QueueSource::Context)], vec![], 0);
+        g.active_play_seq = 3;
+        let player = AudioPlayer {
+            inner: Arc::new(Mutex::new(g)),
+            backend: Arc::new(IpcMpvBackend::detached_for_test(tx)),
+        };
+        assert!(player.is_starting(3));
+        assert!(!player.is_starting(2));
+        // Sin noticias de mpv no se queda esperando.
+        player.wait_until_started(3, Duration::from_millis(60)).await;
+        assert!(player.is_starting(3));
+
+        player.inner.lock_safe().set_clock_playing(true);
+        assert!(!player.is_starting(3));
+        player.inner.lock_safe().set_clock_playing(false);
+        player.backend.set_pause(true);
+        assert!(!player.is_starting(3));
+        player.backend.set_pause(false);
+        player.inner.lock_safe().last_eof_dispatched_seq = 3;
+        assert!(!player.is_starting(3));
     }
 
     #[test]
