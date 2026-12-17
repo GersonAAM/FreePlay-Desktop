@@ -131,7 +131,12 @@ pub(super) struct KeyCombo {
 impl KeyCombo {
     /// Lee "Ctrl+Shift+K". Devuelve `None` si esta vacio o no se reconoce.
     pub(super) fn parse(text: &str) -> Option<Self> {
-        let mut combo = KeyCombo { ctrl: false, shift: false, alt: false, key: Key::Space };
+        let mut combo = KeyCombo {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key: Key::Space,
+        };
         let mut key = None;
         for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
             match part.to_ascii_lowercase().as_str() {
@@ -162,7 +167,11 @@ impl KeyCombo {
     /// Texto con el que se guarda, reversible con `parse`.
     pub(super) fn encode(self) -> String {
         let mut out = String::new();
-        for (on, name) in [(self.ctrl, "Ctrl+"), (self.shift, "Shift+"), (self.alt, "Alt+")] {
+        for (on, name) in [
+            (self.ctrl, "Ctrl+"),
+            (self.shift, "Shift+"),
+            (self.alt, "Alt+"),
+        ] {
             if on {
                 out.push_str(name);
             }
@@ -174,7 +183,11 @@ impl KeyCombo {
     /// Texto para mostrar: flechas y simbolos en vez de nombres.
     pub(super) fn display(self) -> String {
         let mut out = String::new();
-        for (on, name) in [(self.ctrl, "Ctrl + "), (self.shift, "Mayús + "), (self.alt, "Alt + ")] {
+        for (on, name) in [
+            (self.ctrl, "Ctrl + "),
+            (self.shift, "Mayús + "),
+            (self.alt, "Alt + "),
+        ] {
             if on {
                 out.push_str(name);
             }
@@ -222,7 +235,10 @@ pub(super) fn resolve_bindings(
     ShortcutAction::ALL
         .iter()
         .map(|&a| {
-            let text = overrides.get(a.id()).map(String::as_str).unwrap_or(a.default_combo());
+            let text = overrides
+                .get(a.id())
+                .map(String::as_str)
+                .unwrap_or(a.default_combo());
             (a, KeyCombo::parse(text))
         })
         .collect()
@@ -241,14 +257,18 @@ impl FreePlayGui {
 
     /// Sufijo para tooltips: " (Ctrl + K)" o nada si la accion no tiene atajo.
     pub(super) fn shortcut_hint(&self, action: ShortcutAction) -> String {
-        self.binding(action).map(|c| format!(" ({})", c.display())).unwrap_or_default()
+        self.binding(action)
+            .map(|c| format!(" ({})", c.display()))
+            .unwrap_or_default()
     }
 
     /// Lee las teclas del frame y ejecuta los atajos que coincidan. Las
     /// teclas usadas se retiran de la entrada para que ningun widget las
     /// vuelva a procesar (p. ej. Espacio sobre un boton con foco).
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.shortcut_capture.is_some() && (self.active_view != ViewKind::Settings || self.mini.is_some()) {
+        if self.shortcut_capture.is_some()
+            && (self.active_view != ViewKind::Settings || self.mini.is_some())
+        {
             self.shortcut_capture = None;
         }
         if self.shortcut_capture.is_some() {
@@ -262,7 +282,13 @@ impl FreePlayGui {
         let mut fired = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|ev| {
-                let Event::Key { key, pressed: true, modifiers, .. } = ev else {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                else {
                     return true;
                 };
                 let combo = KeyCombo::from_event(*key, *modifiers);
@@ -295,7 +321,12 @@ impl FreePlayGui {
         let mut pressed = None;
         ctx.input_mut(|i| {
             i.events.retain(|ev| match ev {
-                Event::Key { key, pressed: true, modifiers, .. } if pressed.is_none() => {
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if pressed.is_none() => {
                     pressed = Some(KeyCombo::from_event(*key, *modifiers));
                     false
                 }
@@ -312,7 +343,10 @@ impl FreePlayGui {
                 self.set_shortcut(action, None);
             }
             _ if combo.is_reserved() => {
-                self.notify("Esa tecla está reservada; elige otra combinación.", ACCENT_RED);
+                self.notify(
+                    "Esa tecla está reservada; elige otra combinación.",
+                    ACCENT_RED,
+                );
             }
             _ => self.set_shortcut(action, Some(combo)),
         }
@@ -330,7 +364,12 @@ impl FreePlayGui {
             for other in taken {
                 self.store_shortcut(other, None);
                 self.notify(
-                    &format!("{} quedó sin atajo: {} ahora es para «{}».", other.label(), combo.display(), action.label()),
+                    &format!(
+                        "{} quedó sin atajo: {} ahora es para «{}».",
+                        other.label(),
+                        combo.display(),
+                        action.label()
+                    ),
                     ACCENT_PRIMARY,
                 );
             }
@@ -362,13 +401,21 @@ impl FreePlayGui {
             ShortcutAction::SeekForward | ShortcutAction::SeekBackward => {
                 let st = &self.cached_status;
                 if st.current_track.is_some() && st.duration.is_finite() && st.duration > 0.0 {
-                    let delta = if action == ShortcutAction::SeekForward { SEEK_STEP_SECS } else { -SEEK_STEP_SECS };
+                    let delta = if action == ShortcutAction::SeekForward {
+                        SEEK_STEP_SECS
+                    } else {
+                        -SEEK_STEP_SECS
+                    };
                     let target = (st.time_pos + delta).clamp(0.0, (st.duration - 1.0).max(0.0));
                     self.player.seek_to_seconds(target);
                 }
             }
             ShortcutAction::VolumeUp | ShortcutAction::VolumeDown => {
-                let step = if action == ShortcutAction::VolumeUp { VOLUME_STEP } else { -VOLUME_STEP };
+                let step = if action == ShortcutAction::VolumeUp {
+                    VOLUME_STEP
+                } else {
+                    -VOLUME_STEP
+                };
                 let vol = (self.cached_status.volume + step).clamp(0, 100);
                 self.player.set_volume_and_mute(vol, false);
             }
@@ -419,7 +466,13 @@ mod tests {
 
     #[test]
     fn las_combinaciones_se_leen_y_escriben_igual() {
-        for text in ["Ctrl+K", "Space", "Ctrl+Shift+Right", "Alt+F5", "Ctrl+Comma"] {
+        for text in [
+            "Ctrl+K",
+            "Space",
+            "Ctrl+Shift+Right",
+            "Alt+F5",
+            "Ctrl+Comma",
+        ] {
             let combo = KeyCombo::parse(text).unwrap_or_else(|| panic!("no se leyó {text}"));
             assert_eq!(KeyCombo::parse(&combo.encode()), Some(combo));
         }
@@ -432,9 +485,16 @@ mod tests {
     #[test]
     fn los_atajos_por_defecto_son_validos_y_distintos() {
         let bindings = resolve_bindings(&Default::default());
-        let combos: Vec<KeyCombo> = bindings.iter().map(|(a, c)| c.unwrap_or_else(|| panic!("{a:?}"))).collect();
+        let combos: Vec<KeyCombo> = bindings
+            .iter()
+            .map(|(a, c)| c.unwrap_or_else(|| panic!("{a:?}")))
+            .collect();
         for (i, a) in combos.iter().enumerate() {
-            assert!(!combos[i + 1..].contains(a), "atajo repetido: {}", a.encode());
+            assert!(
+                !combos[i + 1..].contains(a),
+                "atajo repetido: {}",
+                a.encode()
+            );
         }
     }
 
@@ -442,14 +502,19 @@ mod tests {
     fn cadena_vacia_quita_el_atajo() {
         let overrides = std::collections::BTreeMap::from([("mute".to_string(), String::new())]);
         let bindings = resolve_bindings(&overrides);
-        let mute = bindings.iter().find(|(a, _)| *a == ShortcutAction::Mute).unwrap();
+        let mute = bindings
+            .iter()
+            .find(|(a, _)| *a == ShortcutAction::Mute)
+            .unwrap();
         assert_eq!(mute.1, None);
     }
 
     #[test]
     fn escribir_no_dispara_atajos_sin_modificador() {
         assert!(!KeyCombo::parse("M").unwrap().allowed_while_typing());
-        assert!(!KeyCombo::parse("Ctrl+Right").unwrap().allowed_while_typing());
+        assert!(!KeyCombo::parse("Ctrl+Right")
+            .unwrap()
+            .allowed_while_typing());
         assert!(KeyCombo::parse("Ctrl+K").unwrap().allowed_while_typing());
     }
 }

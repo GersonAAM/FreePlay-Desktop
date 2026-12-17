@@ -26,8 +26,13 @@ impl FreePlayGui {
         if !self.prefs.memory_monitor || self.window_invisible(ctx) {
             return;
         }
-        if self.memory.sampled_at.is_none_or(|at| at.elapsed() >= SAMPLE_EVERY) {
-            self.memory.set(MemoryUsage::measure(self.player.engine_pid()));
+        if self
+            .memory
+            .sampled_at
+            .is_none_or(|at| at.elapsed() >= SAMPLE_EVERY)
+        {
+            self.memory
+                .set(MemoryUsage::measure(self.player.engine_pid()));
         }
         ctx.request_repaint_after(SAMPLE_EVERY);
     }
@@ -67,7 +72,10 @@ impl FreePlayGui {
             _ => 0,
         };
         if freed >= 1024 * 1024 {
-            self.notify(&format!("Memoria liberada: {}", format_bytes(freed)), ACCENT_GREEN);
+            self.notify(
+                &format!("Memoria liberada: {}", format_bytes(freed)),
+                ACCENT_GREEN,
+            );
         } else {
             self.notify("No había memoria que liberar", TEXT_SECONDARY);
         }
@@ -81,16 +89,27 @@ impl FreePlayGui {
             |ui| {
                 ui.add_space(14.0);
                 let total = memory_label(self.memory.usage.total());
-                ui.label(RichText::new(format!("RAM  ·  {total}")).color(TEXT_SECONDARY).size(12.5))
-                    .on_hover_text(self.memory_breakdown());
+                ui.label(
+                    RichText::new(format!("RAM  ·  {total}"))
+                        .color(TEXT_SECONDARY)
+                        .size(12.5),
+                )
+                .on_hover_text(self.memory_breakdown());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if self.memory.cleaning { "Limpiando…" } else { "Limpiar" };
-                    let button = egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-                        .fill(Color32::from_white_alpha(14))
-                        .corner_radius(CornerRadius::same(12));
+                    let label = if self.memory.cleaning {
+                        "Limpiando…"
+                    } else {
+                        "Limpiar"
+                    };
+                    let button =
+                        egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
+                            .fill(Color32::from_white_alpha(14))
+                            .corner_radius(CornerRadius::same(12));
                     if ui
                         .add_enabled(!self.memory.cleaning, button)
-                        .on_hover_text("Liberar la memoria que no se está usando, sin parar la música")
+                        .on_hover_text(
+                            "Liberar la memoria que no se está usando, sin parar la música",
+                        )
                         .clicked()
                     {
                         self.clean_memory();
@@ -117,16 +136,21 @@ impl FreePlayGui {
         ui.add_space(14.0);
 
         if ui
-            .checkbox(&mut self.prefs.memory_monitor, "Activar el control y monitoreo de memoria RAM")
+            .checkbox(
+                &mut self.prefs.memory_monitor,
+                "Activar el control y monitoreo de memoria RAM",
+            )
             .changed()
         {
             self.prefs.save(&self.db.preferences_path());
             self.sample_memory(ui.ctx());
         }
         ui.label(
-            RichText::new("Muestra el consumo en la barra lateral, junto a un botón para limpiar la memoria.")
-                .color(TEXT_MUTED)
-                .size(11.5),
+            RichText::new(
+                "Muestra el consumo en la barra lateral, junto a un botón para limpiar la memoria.",
+            )
+            .color(TEXT_MUTED)
+            .size(11.5),
         );
         if !self.prefs.memory_monitor {
             return;
@@ -134,19 +158,31 @@ impl FreePlayGui {
 
         ui.add_space(14.0);
         let usage = self.memory.usage;
-        egui::Grid::new("memory_usage").num_columns(2).spacing(vec2(28.0, 8.0)).show(ui, |ui| {
-            for (name, bytes, color) in [
-                ("Aplicación", usage.app, TEXT_PRIMARY),
-                ("Motor de audio (mpv)", usage.engine, TEXT_PRIMARY),
-                ("Total", usage.total(), ACCENT_CYAN),
-            ] {
-                ui.label(RichText::new(name).color(TEXT_SECONDARY).size(13.0));
-                ui.label(RichText::new(memory_label(bytes)).color(color).size(14.0).strong());
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("memory_usage")
+            .num_columns(2)
+            .spacing(vec2(28.0, 8.0))
+            .show(ui, |ui| {
+                for (name, bytes, color) in [
+                    ("Aplicación", usage.app, TEXT_PRIMARY),
+                    ("Motor de audio (mpv)", usage.engine, TEXT_PRIMARY),
+                    ("Total", usage.total(), ACCENT_CYAN),
+                ] {
+                    ui.label(RichText::new(name).color(TEXT_SECONDARY).size(13.0));
+                    ui.label(
+                        RichText::new(memory_label(bytes))
+                            .color(color)
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.end_row();
+                }
+            });
         ui.add_space(14.0);
-        let label = if self.memory.cleaning { "Limpiando…" } else { "Limpiar memoria" };
+        let label = if self.memory.cleaning {
+            "Limpiando…"
+        } else {
+            "Limpiar memoria"
+        };
         ui.add_enabled_ui(!self.memory.cleaning, |ui| {
             if outline_button(ui, label).clicked() {
                 self.clean_memory();

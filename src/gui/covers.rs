@@ -11,8 +11,7 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::core::covers::{
-    decode_cover, fetch_youtube_cover, upgrade_youtube_cover, youtube_cover_path,
-    DecodedCover,
+    decode_cover, fetch_youtube_cover, upgrade_youtube_cover, youtube_cover_path, DecodedCover,
 };
 use crate::core::database::Track;
 use crate::core::net;
@@ -93,7 +92,9 @@ impl Cover {
     /// Textura que cubre `tier` o, si no hay, la mayor de las pequenas.
     fn best(&mut self, tier: Tier) -> Option<(bool, CoverArt)> {
         let t = tier as usize;
-        let idx = (t..3).chain((0..t).rev()).find(|i| self.ready[*i].is_some())?;
+        let idx = (t..3)
+            .chain((0..t).rev())
+            .find(|i| self.ready[*i].is_some())?;
         let hit = self.ready[idx].as_mut()?;
         hit.used = Instant::now();
         Some((idx >= t, hit.art.clone()))
@@ -104,7 +105,8 @@ impl Cover {
     }
 
     fn recently_failed(&self) -> bool {
-        self.failed.is_some_and(|at| at.elapsed() < FAILED_RETRY_AFTER)
+        self.failed
+            .is_some_and(|at| at.elapsed() < FAILED_RETRY_AFTER)
     }
 }
 
@@ -206,7 +208,10 @@ impl CoverCache {
         cover.failed = None;
         let slot = &mut cover.ready[tier as usize];
         // Una lectura del disco que llega tarde no pisa la version grande.
-        if slot.as_ref().is_some_and(|r| r.art.texture.size()[0] > texels.image.width()) {
+        if slot
+            .as_ref()
+            .is_some_and(|r| r.art.texture.size()[0] > texels.image.width())
+        {
             return;
         }
         let options = TextureOptions {
@@ -219,7 +224,10 @@ impl CoverCache {
             primary,
             secondary,
         };
-        *slot = Some(Ready { art, used: Instant::now() });
+        *slot = Some(Ready {
+            art,
+            used: Instant::now(),
+        });
     }
 
     fn set_yt_status(&mut self, vid: String, status: Option<String>) {
@@ -237,7 +245,13 @@ impl CoverCache {
     /// Suelta las texturas menos usadas hasta respetar `MAX_TEXTURE_BYTES`, y
     /// limita el registro de portadas fallidas.
     fn evict(&mut self) {
-        let mut total: usize = self.textures.values().flat_map(|c| &c.ready).flatten().map(Ready::bytes).sum();
+        let mut total: usize = self
+            .textures
+            .values()
+            .flat_map(|c| &c.ready)
+            .flatten()
+            .map(Ready::bytes)
+            .sum();
         if total > MAX_TEXTURE_BYTES {
             let mut by_use: Vec<(Instant, String, usize)> = self
                 .textures
@@ -263,7 +277,11 @@ impl CoverCache {
             self.drop_empty();
         }
 
-        let failed = self.textures.values().filter(|c| c.failed.is_some()).count();
+        let failed = self
+            .textures
+            .values()
+            .filter(|c| c.failed.is_some())
+            .count();
         if failed > MAX_FAILED {
             let mut by_age: Vec<(Instant, String)> = self
                 .textures
@@ -278,8 +296,9 @@ impl CoverCache {
     }
 
     fn drop_empty(&mut self) {
-        self.textures
-            .retain(|_, c| c.is_loading() || c.failed.is_some() || c.ready.iter().any(Option::is_some));
+        self.textures.retain(|_, c| {
+            c.is_loading() || c.failed.is_some() || c.ready.iter().any(Option::is_some)
+        });
     }
 
     /// Tamano de textura para una portada de `side` puntos por lado.
@@ -320,7 +339,9 @@ impl CoverCache {
                 Ok(_permit) => {
                     let k = key.clone();
                     tokio::task::spawn_blocking(move || {
-                        decode_cover(Path::new(&k), tier.side()).ok().map(Texels::from)
+                        decode_cover(Path::new(&k), tier.side())
+                            .ok()
+                            .map(Texels::from)
                     })
                     .await
                     .ok()
@@ -375,7 +396,9 @@ impl CoverCache {
         let vid = youtube_id.to_string();
         self.spawn_download(async move {
             let tier = Tier::Large;
-            let dec = upgrade_youtube_cover(&vid, Some(tier.side())).await.ok()??;
+            let dec = upgrade_youtube_cover(&vid, Some(tier.side()))
+                .await
+                .ok()??;
             Some(CoverMsg::Downloaded(vid, tier, Some(dec.into())))
         });
     }
@@ -409,7 +432,12 @@ impl CoverCache {
 
     /// Portada de una cancion para pintarla a `side` puntos por lado: prioriza
     /// la personalizada sobre la de YouTube.
-    pub fn for_track(&mut self, track: &Track, custom: Option<&str>, side: f32) -> Option<CoverArt> {
+    pub fn for_track(
+        &mut self,
+        track: &Track,
+        custom: Option<&str>,
+        side: f32,
+    ) -> Option<CoverArt> {
         if let Some(path) = custom.filter(|p| !p.is_empty()) {
             if let Some(art) = self.from_path(path, side) {
                 return Some(art);
@@ -435,7 +463,10 @@ impl CoverCache {
         for cover in self.textures.values_mut() {
             cover.failed = None;
             for slot in &mut cover.ready {
-                if slot.as_ref().is_some_and(|r| r.used.elapsed() >= RECENTLY_USED) {
+                if slot
+                    .as_ref()
+                    .is_some_and(|r| r.used.elapsed() >= RECENTLY_USED)
+                {
                     *slot = None;
                 }
             }
@@ -484,13 +515,25 @@ mod tests {
         for i in 0..80 {
             cache.store(&ctx, format!("p{i}"), Tier::Large, texels(512));
             if i > 0 {
-                cache.textures.get_mut(&format!("p{i}")).unwrap().ready[2].as_mut().unwrap().used = old;
+                cache.textures.get_mut(&format!("p{i}")).unwrap().ready[2]
+                    .as_mut()
+                    .unwrap()
+                    .used = old;
             }
         }
         cache.evict();
-        let total: usize = cache.textures.values().flat_map(|c| &c.ready).flatten().map(Ready::bytes).sum();
+        let total: usize = cache
+            .textures
+            .values()
+            .flat_map(|c| &c.ready)
+            .flatten()
+            .map(Ready::bytes)
+            .sum();
         assert!(total <= MAX_TEXTURE_BYTES && total > MAX_TEXTURE_BYTES / 2);
-        assert!(cache.textures.contains_key("p0"), "la usada hace poco se conserva");
+        assert!(
+            cache.textures.contains_key("p0"),
+            "la usada hace poco se conserva"
+        );
     }
 
     #[tokio::test]
@@ -503,7 +546,10 @@ mod tests {
         assert!(!cache.textures["a"].is_loading());
         // Una version peor que llega tarde no la sustituye.
         cache.store(&ctx, "a".into(), Tier::Large, texels(270));
-        assert_eq!(cache.load("a", Tier::Large).unwrap().texture.size(), [512, 512]);
+        assert_eq!(
+            cache.load("a", Tier::Large).unwrap().texture.size(),
+            [512, 512]
+        );
         // Con solo la pequena se muestra mientras carga la grande.
         cache.store(&ctx, "b".into(), Tier::Small, texels(128));
         assert!(cache.load("b", Tier::Large).is_some());

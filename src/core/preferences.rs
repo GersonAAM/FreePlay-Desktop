@@ -113,7 +113,8 @@ mod tests {
 
     #[test]
     fn campos_ausentes_toman_el_valor_por_defecto() {
-        let prefs: DesktopPreferences = serde_json::from_str(r#"{"close_to_tray": false}"#).unwrap();
+        let prefs: DesktopPreferences =
+            serde_json::from_str(r#"{"close_to_tray": false}"#).unwrap();
         assert!(!prefs.close_to_tray);
         assert!(prefs.notify_track_change);
         assert!(!prefs.memory_monitor);

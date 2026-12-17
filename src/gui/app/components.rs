@@ -1,6 +1,5 @@
 use super::*;
 
-
 // ----------------------------------------------------------------------
 // Helpers de UI
 // ----------------------------------------------------------------------
@@ -35,7 +34,11 @@ pub(super) async fn hydrate_task(db: &MusicDatabase, mut tracks: Vec<Track>) -> 
     .unwrap_or_default()
 }
 
-pub(super) async fn rank_task(db: &MusicDatabase, query: &str, cands: Vec<SearchCandidate>) -> Vec<Track> {
+pub(super) async fn rank_task(
+    db: &MusicDatabase,
+    query: &str,
+    cands: Vec<SearchCandidate>,
+) -> Vec<Track> {
     let query = query.to_string();
     db_task(db, move |db| rank_candidates(db, &query, cands))
         .await
@@ -78,7 +81,11 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
     let painter = ui.painter();
     if active || resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(8), if active { BG_ELEVATED } else { BG_HOVER });
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            if active { BG_ELEVATED } else { BG_HOVER },
+        );
     }
     if active {
         painter.rect_filled(
@@ -94,7 +101,8 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
         FontId::proportional(14.0),
         if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// Titulo de una seccion del Inicio.
@@ -135,7 +143,8 @@ pub(super) fn media_card(
     }
     let hovered = resp.hovered();
     if hovered {
-        ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(12));
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(12));
     }
     let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
     soft_shadow(ui.painter(), cover, 10, 20, 120);
@@ -153,9 +162,11 @@ pub(super) fn media_card(
     );
     let mut play_hit = false;
     if hovered {
-        let btn = Rect::from_center_size(cover.right_bottom() - vec2(26.0, 26.0), Vec2::splat(40.0));
+        let btn =
+            Rect::from_center_size(cover.right_bottom() - vec2(26.0, 26.0), Vec2::splat(40.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(btn).id_salt(salt));
-        play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE).clicked();
+        play_hit = round_fill_button(&mut child, Icon::Play, 40.0, ACCENT_PRIMARY, Color32::WHITE)
+            .clicked();
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     (resp, play_hit)
@@ -205,12 +216,16 @@ pub(super) fn outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
     ui.add(
-        egui::Button::new(
-            RichText::new(text)
-                .size(12.5)
-                .color(if active { Color32::BLACK } else { TEXT_PRIMARY }),
-        )
-        .fill(if active { Color32::WHITE } else { Color32::from_white_alpha(14) })
+        egui::Button::new(RichText::new(text).size(12.5).color(if active {
+            Color32::BLACK
+        } else {
+            TEXT_PRIMARY
+        }))
+        .fill(if active {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(14)
+        })
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(15))
         .min_size(vec2(0.0, 30.0)),
@@ -219,7 +234,12 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Respons
 }
 
 /// Boton pequeno superpuesto que no altera el cursor de layout del padre.
-pub(super) fn overlay_button(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash, text: &str) -> egui::Response {
+pub(super) fn overlay_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: impl std::hash::Hash,
+    text: &str,
+) -> egui::Response {
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(salt));
     child.add_sized(
         rect.size(),
@@ -230,16 +250,29 @@ pub(super) fn overlay_button(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash
     )
 }
 
-pub(super) fn arrow_button(ui: &mut egui::Ui, rect: Rect, salt: impl std::hash::Hash, up: bool) -> egui::Response {
+pub(super) fn arrow_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: impl std::hash::Hash,
+    up: bool,
+) -> egui::Response {
     let resp = ui
         .interact(rect, ui.id().with(salt), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
-    let bg = if resp.hovered() { Color32::from_white_alpha(34) } else { Color32::from_white_alpha(18) };
+    let bg = if resp.hovered() {
+        Color32::from_white_alpha(34)
+    } else {
+        Color32::from_white_alpha(18)
+    };
     p.rect_filled(rect, CornerRadius::same(13), bg);
     let c = rect.center();
     let (dy, s) = (if up { -1.0 } else { 1.0 }, 4.5);
-    let pts = vec![pos2(c.x - s, c.y - dy * s * 0.5), pos2(c.x + s, c.y - dy * s * 0.5), pos2(c.x, c.y + dy * s * 0.7)];
+    let pts = vec![
+        pos2(c.x - s, c.y - dy * s * 0.5),
+        pos2(c.x + s, c.y - dy * s * 0.5),
+        pos2(c.x, c.y + dy * s * 0.7),
+    ];
     p.add(egui::Shape::convex_polygon(pts, TEXT_PRIMARY, Stroke::NONE));
     resp
 }
@@ -261,7 +294,11 @@ pub(super) fn tone_card(ui: &mut egui::Ui, title: &str, range: &str, value: i32)
                     ui.label(
                         RichText::new(db_label(value))
                             .size(24.0)
-                            .color(if value == 0 { TEXT_SECONDARY } else { ACCENT_PRIMARY })
+                            .color(if value == 0 {
+                                TEXT_SECONDARY
+                            } else {
+                                ACCENT_PRIMARY
+                            })
                             .strong(),
                     );
                 });
@@ -283,9 +320,17 @@ pub(super) fn tone_card(ui: &mut egui::Ui, title: &str, range: &str, value: i32)
                 out = Some(0);
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{EQ_MIN_DB} dB")).size(10.5).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(format!("{EQ_MIN_DB} dB"))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("+{EQ_MAX_DB} dB")).size(10.5).color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(format!("+{EQ_MAX_DB} dB"))
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
                 });
             });
         });

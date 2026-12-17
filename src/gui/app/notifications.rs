@@ -53,7 +53,12 @@ impl FreePlayGui {
         self.show_desktop_notification(&track.titulo, &track.canal, cover);
     }
 
-    pub(super) fn show_desktop_notification(&self, summary: &str, body: &str, image: Option<PathBuf>) {
+    pub(super) fn show_desktop_notification(
+        &self,
+        summary: &str,
+        body: &str,
+        image: Option<PathBuf>,
+    ) {
         let mut n = notify_rust::Notification::new();
         n.appname("FreePlay Desktop").summary(summary).body(body);
         if let Some(path) = image.as_deref().and_then(|p| p.to_str()) {

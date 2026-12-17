@@ -44,7 +44,11 @@ impl FreePlayGui {
                 return;
             }
             let _ = db.hydrate_local_paths(&mut tracks);
-            let _ = tx.send(GuiEvent::QueueLoaded { token, tracks, index });
+            let _ = tx.send(GuiEvent::QueueLoaded {
+                token,
+                tracks,
+                index,
+            });
         });
     }
 
@@ -72,7 +76,11 @@ impl FreePlayGui {
         if self.home_loading || net::is_offline() {
             return;
         }
-        if !force && self.home_checked_at.is_some_and(|t| t.elapsed() < HOME_RECHECK) {
+        if !force
+            && self
+                .home_checked_at
+                .is_some_and(|t| t.elapsed() < HOME_RECHECK)
+        {
             return;
         }
         self.home_checked_at = Some(Instant::now());
@@ -125,8 +133,16 @@ impl FreePlayGui {
             return;
         };
         let name = album.title.trim().to_string();
-        if let Some(pl) = self.playlists.iter().find(|p| p.nombre.eq_ignore_ascii_case(&name)).cloned() {
-            self.notify(&format!("Ya tienes una playlist llamada '{}'", pl.nombre), ACCENT_CYAN);
+        if let Some(pl) = self
+            .playlists
+            .iter()
+            .find(|p| p.nombre.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            self.notify(
+                &format!("Ya tienes una playlist llamada '{}'", pl.nombre),
+                ACCENT_CYAN,
+            );
             self.load_playlist(&pl, "");
             return;
         }
@@ -141,12 +157,18 @@ impl FreePlayGui {
             Ok(added) => added,
             Err(e) => {
                 self.refresh_playlists();
-                self.notify(&format!("No se pudieron guardar las canciones: {e}"), ACCENT_RED);
+                self.notify(
+                    &format!("No se pudieron guardar las canciones: {e}"),
+                    ACCENT_RED,
+                );
                 return;
             }
         };
         self.refresh_playlists();
-        self.notify(&format!("'{}' guardado como playlist · {added} canciones", pl.nombre), ACCENT_GREEN);
+        self.notify(
+            &format!("'{}' guardado como playlist · {added} canciones", pl.nombre),
+            ACCENT_GREEN,
+        );
     }
 
     pub(super) fn play_tracks_from_start(&mut self, tracks: Vec<Track>) {
@@ -164,7 +186,10 @@ impl FreePlayGui {
         match self.search_mode {
             SearchMode::Youtube => self.trigger_youtube_search(q),
             SearchMode::Local => {
-                if let Some(pl_id) = self.active_playlist_id.filter(|_| self.active_view == ViewKind::Playlist) {
+                if let Some(pl_id) = self
+                    .active_playlist_id
+                    .filter(|_| self.active_view == ViewKind::Playlist)
+                {
                     if let Some(pl) = self.db.get_playlist(pl_id).ok().flatten() {
                         self.load_playlist(&pl, &q);
                     }
@@ -293,7 +318,9 @@ impl FreePlayGui {
             }
             if ui
                 .button("Compartir (copiar código)")
-                .on_hover_text("Copia un código con las canciones para pegarlo en «Importar playlist»")
+                .on_hover_text(
+                    "Copia un código con las canciones para pegarlo en «Importar playlist»",
+                )
                 .clicked()
             {
                 actions.push(PlaylistAction::Share(pl.id));
@@ -315,14 +342,20 @@ impl FreePlayGui {
         let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() else {
             return;
         };
-        let tracks = self.db.get_playlist_songs(playlist_id, "").unwrap_or_default();
+        let tracks = self
+            .db
+            .get_playlist_songs(playlist_id, "")
+            .unwrap_or_default();
         match share::encode(&pl.nombre, &tracks) {
             Ok(code) => {
                 if let Some(ctx) = self.ui_ctx.get() {
                     ctx.copy_text(code);
                 }
                 self.notify(
-                    &format!("Código de «{}» copiado: pégalo en «Importar playlist»", pl.nombre),
+                    &format!(
+                        "Código de «{}» copiado: pégalo en «Importar playlist»",
+                        pl.nombre
+                    ),
                     ACCENT_GREEN,
                 );
             }
@@ -341,7 +374,11 @@ impl FreePlayGui {
                         Ok(()) => {
                             self.refresh_playlists();
                             self.notify(
-                                if pinned { "Playlist fijada" } else { "Playlist desfijada" },
+                                if pinned {
+                                    "Playlist fijada"
+                                } else {
+                                    "Playlist desfijada"
+                                },
                                 ACCENT_CYAN,
                             );
                         }

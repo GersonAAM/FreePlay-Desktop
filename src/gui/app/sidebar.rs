@@ -24,11 +24,22 @@ impl FreePlayGui {
                         egui::Image::from_texture(egui::load::SizedTexture::from_handle(logo))
                             .paint_at(ui, r);
                     } else {
-                        ui.painter().rect_filled(r, CornerRadius::same(8), ACCENT_PRIMARY);
-                        crate::gui::widgets::paint_icon(ui.painter(), r.shrink(7.0), Icon::Play, Color32::WHITE);
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(8), ACCENT_PRIMARY);
+                        crate::gui::widgets::paint_icon(
+                            ui.painter(),
+                            r.shrink(7.0),
+                            Icon::Play,
+                            Color32::WHITE,
+                        );
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("FreePlay").color(TEXT_PRIMARY).size(20.0).strong());
+                    ui.label(
+                        RichText::new("FreePlay")
+                            .color(TEXT_PRIMARY)
+                            .size(20.0)
+                            .strong(),
+                    );
                 });
                 ui.add_space(18.0);
 
@@ -54,7 +65,11 @@ impl FreePlayGui {
                         if nav_item(ui, &q_lbl, self.active_view == ViewKind::Queue) {
                             self.load_queue();
                         }
-                        if nav_item(ui, "Ahora suena / Letras", self.active_view == ViewKind::Lyrics) {
+                        if nav_item(
+                            ui,
+                            "Ahora suena / Letras",
+                            self.active_view == ViewKind::Lyrics,
+                        ) {
                             self.open_now_playing();
                         }
                         if nav_item(ui, "Visualizador", self.active_view == ViewKind::Visualizer) {
@@ -65,9 +80,11 @@ impl FreePlayGui {
                         ui.horizontal(|ui| {
                             section_label(ui, "PLAYLISTS");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let add = egui::Button::new(RichText::new("+ Nueva").size(12.0).color(TEXT_SECONDARY))
-                                    .fill(Color32::TRANSPARENT)
-                                    .corner_radius(CornerRadius::same(12));
+                                let add = egui::Button::new(
+                                    RichText::new("+ Nueva").size(12.0).color(TEXT_SECONDARY),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(12));
                                 if ui.add(add).on_hover_text("Crear playlist").clicked() {
                                     self.new_playlist_modal = Some(NameModal {
                                         playlist_id: None,
@@ -75,13 +92,21 @@ impl FreePlayGui {
                                         focus_pending: true,
                                     });
                                 }
-                                let import_lbl = if self.import_busy { "Importando..." } else { "Importar" };
-                                let import = egui::Button::new(RichText::new(import_lbl).size(12.0).color(TEXT_SECONDARY))
-                                    .fill(Color32::TRANSPARENT)
-                                    .corner_radius(CornerRadius::same(12));
+                                let import_lbl = if self.import_busy {
+                                    "Importando..."
+                                } else {
+                                    "Importar"
+                                };
+                                let import = egui::Button::new(
+                                    RichText::new(import_lbl).size(12.0).color(TEXT_SECONDARY),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(12));
                                 if ui
                                     .add_enabled(!self.import_busy, import)
-                                    .on_hover_text("Importar playlist de Spotify, YouTube Music o Apple Music")
+                                    .on_hover_text(
+                                        "Importar playlist de Spotify, YouTube Music o Apple Music",
+                                    )
                                     .clicked()
                                 {
                                     self.import_modal = Some(ImportModal::default());
@@ -135,7 +160,11 @@ impl FreePlayGui {
         }
         let painter = ui.painter().clone();
         if active || resp.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(8), if active { BG_ELEVATED } else { BG_HOVER });
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(8),
+                if active { BG_ELEVATED } else { BG_HOVER },
+            );
         }
         let cover = Rect::from_min_size(rect.min + vec2(6.0, 7.0), Vec2::splat(36.0));
         let art = self.playlist_art(pl.id, cover.width());
@@ -144,9 +173,16 @@ impl FreePlayGui {
         let tx = cover.right() + 10.0;
         let max_w = rect.right() - tx - if pl.pinned { 22.0 } else { 6.0 };
         let name_col = if active { ACCENT_PRIMARY } else { TEXT_PRIMARY };
-        painter.galley(pos2(tx, rect.top() + 8.0), trunc_galley(ui, &pl.nombre, 13.5, name_col, max_w), name_col);
+        painter.galley(
+            pos2(tx, rect.top() + 8.0),
+            trunc_galley(ui, &pl.nombre, 13.5, name_col, max_w),
+            name_col,
+        );
         if pl.pinned {
-            let pin_rect = Rect::from_center_size(pos2(rect.right() - 12.0, rect.top() + 16.0), Vec2::splat(12.0));
+            let pin_rect = Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.top() + 16.0),
+                Vec2::splat(12.0),
+            );
             paint_icon(&painter, pin_rect, Icon::Pin, ACCENT_PRIMARY);
         }
         let sub = if self.downloading_playlists.contains_key(&pl.id) {
@@ -158,8 +194,13 @@ impl FreePlayGui {
                 if pl.offline { " · Offline" } else { "" }
             )
         };
-        painter.galley(pos2(tx, rect.top() + 28.0), trunc_galley(ui, &sub, 11.5, TEXT_MUTED, max_w), TEXT_MUTED);
+        painter.galley(
+            pos2(tx, rect.top() + 28.0),
+            trunc_galley(ui, &sub, 11.5, TEXT_MUTED, max_w),
+            TEXT_MUTED,
+        );
         self.show_playlist_context_menu(&resp, pl, actions);
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
     }
 }

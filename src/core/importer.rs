@@ -13,8 +13,8 @@ use crate::core::database::Track;
 use crate::core::net;
 use crate::core::share;
 use crate::core::youtube::{
-    canonical_playlist_url, is_youtube_url, normalize_youtube_url, youtube_playlist_param, TargetKind,
-    YouTubeService,
+    canonical_playlist_url, is_youtube_url, normalize_youtube_url, youtube_playlist_param,
+    TargetKind, YouTubeService,
 };
 
 /// Tamano maximo de una pagina HTML descargada al importar.
@@ -61,8 +61,7 @@ pub struct ImportedPlaylist {
     pub tracks: ImportedTracks,
 }
 
-const PRIVATE_HINT: &str =
-    "Verifica que la playlist sea publica y que el enlace este completo.";
+const PRIVATE_HINT: &str = "Verifica que la playlist sea publica y que el enlace este completo.";
 
 pub fn detect_source(raw: &str) -> Option<ImportSource> {
     let raw = raw.trim();
@@ -85,10 +84,7 @@ pub fn detect_source(raw: &str) -> Option<ImportSource> {
     }
 }
 
-pub async fn fetch_playlist(
-    yt: &YouTubeService,
-    raw_url: &str,
-) -> Result<ImportedPlaylist> {
+pub async fn fetch_playlist(yt: &YouTubeService, raw_url: &str) -> Result<ImportedPlaylist> {
     let raw = raw_url.trim();
     let source = detect_source(raw).context(
         "Enlace no reconocido. Pega un enlace de playlist de Spotify, YouTube Music o Apple Music.",
@@ -119,10 +115,12 @@ pub async fn fetch_playlist(
                     target.canonical_url
                 }
             };
-            let (label, tracks) = yt
-                .search_or_extract(&playlist_url, 0)
-                .await
-                .with_context(|| format!("No se pudo leer la playlist de YouTube. {PRIVATE_HINT}"))?;
+            let (label, tracks) =
+                yt.search_or_extract(&playlist_url, 0)
+                    .await
+                    .with_context(|| {
+                        format!("No se pudo leer la playlist de YouTube. {PRIVATE_HINT}")
+                    })?;
             let name = label.trim_start_matches("Playlist YT:").trim().to_string();
             Ok(ImportedPlaylist {
                 name,
@@ -131,7 +129,8 @@ pub async fn fetch_playlist(
             })
         }
         ImportSource::Spotify => {
-            let id = spotify_playlist_id(raw).context("El enlace de Spotify no es de una playlist.")?;
+            let id =
+                spotify_playlist_id(raw).context("El enlace de Spotify no es de una playlist.")?;
             let html = fetch_html(&format!("https://open.spotify.com/embed/playlist/{id}")).await?;
             let (name, tracks) = parse_spotify_embed(&html)?;
             Ok(ImportedPlaylist {
@@ -161,9 +160,13 @@ pub async fn fetch_playlist(
 
 async fn fetch_html(url: &str) -> Result<String> {
     net::ensure_online()?;
-    let resp = net::send(net::http()?.get(url).header("Accept-Language", "es,en;q=0.8"))
-        .await
-        .context("No se pudo conectar. Revisa tu conexion a internet.")?;
+    let resp = net::send(
+        net::http()?
+            .get(url)
+            .header("Accept-Language", "es,en;q=0.8"),
+    )
+    .await
+    .context("No se pudo conectar. Revisa tu conexion a internet.")?;
     if !resp.status().is_success() {
         bail!("La plataforma respondio {}. {PRIVATE_HINT}", resp.status());
     }
@@ -239,8 +242,14 @@ pub fn parse_spotify_embed(html: &str) -> Result<(String, Vec<ExternalTrack>)> {
                     }
                     Some(ExternalTrack {
                         title,
-                        artist: t.get("subtitle").and_then(Value::as_str).unwrap_or("").trim().to_string(),
-                        duration_secs: t.get("duration").and_then(Value::as_u64).unwrap_or(0) / 1000,
+                        artist: t
+                            .get("subtitle")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        duration_secs: t.get("duration").and_then(Value::as_u64).unwrap_or(0)
+                            / 1000,
                     })
                 })
                 .collect()
@@ -256,19 +265,27 @@ pub fn parse_spotify_embed(html: &str) -> Result<(String, Vec<ExternalTrack>)> {
 pub fn parse_apple_music(html: &str) -> Result<(String, Vec<ExternalTrack>)> {
     static LD_RE: OnceLock<Regex> = OnceLock::new();
     static SERVER_RE: OnceLock<Regex> = OnceLock::new();
-    let ld_re = LD_RE.get_or_init(|| Regex::new(r#"<script[^>]*type="application/ld\+json"[^>]*>"#).unwrap());
-    let server_re =
-        SERVER_RE.get_or_init(|| Regex::new(r#"<script[^>]*id="serialized-server-data"[^>]*>"#).unwrap());
+    let ld_re = LD_RE
+        .get_or_init(|| Regex::new(r#"<script[^>]*type="application/ld\+json"[^>]*>"#).unwrap());
+    let server_re = SERVER_RE
+        .get_or_init(|| Regex::new(r#"<script[^>]*id="serialized-server-data"[^>]*>"#).unwrap());
 
     // El ld+json trae nombre y canciones pero no los artistas.
     let mut name = String::new();
     let mut ld_tracks = Vec::new();
     for raw in script_content(html, ld_re) {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
         if v.get("@type").and_then(Value::as_str) != Some("MusicPlaylist") {
             continue;
         }
-        name = v.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        name = v
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if let Some(list) = v.get("track").and_then(Value::as_array) {
             ld_tracks = list
                 .iter()
@@ -301,7 +318,11 @@ pub fn parse_apple_music(html: &str) -> Result<(String, Vec<ExternalTrack>)> {
         }
     }
 
-    let tracks = if server_tracks.is_empty() { ld_tracks } else { server_tracks };
+    let tracks = if server_tracks.is_empty() {
+        ld_tracks
+    } else {
+        server_tracks
+    };
     if tracks.is_empty() {
         bail!("No se encontraron canciones en la playlist de Apple Music. {PRIVATE_HINT}");
     }
@@ -323,8 +344,14 @@ fn collect_apple_track_lockups(v: &Value, out: &mut Vec<ExternalTrack>) {
                         }
                         Some(ExternalTrack {
                             title,
-                            artist: it.get("artistName").and_then(Value::as_str).unwrap_or("").trim().to_string(),
-                            duration_secs: it.get("duration").and_then(Value::as_u64).unwrap_or(0) / 1000,
+                            artist: it
+                                .get("artistName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            duration_secs: it.get("duration").and_then(Value::as_u64).unwrap_or(0)
+                                / 1000,
                         })
                     }));
                 }
@@ -386,7 +413,9 @@ mod tests {
             Some(ImportSource::Spotify)
         );
         assert_eq!(
-            detect_source("https://music.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"),
+            detect_source(
+                "https://music.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"
+            ),
             Some(ImportSource::YouTube)
         );
         assert_eq!(
@@ -394,32 +423,58 @@ mod tests {
             Some(ImportSource::AppleMusic)
         );
         assert_eq!(detect_source("https://example.com/playlist/1"), None);
-        assert_eq!(detect_source("  FreePlay:abc"), Some(ImportSource::FreePlay));
+        assert_eq!(
+            detect_source("  FreePlay:abc"),
+            Some(ImportSource::FreePlay)
+        );
     }
 
     #[test]
     fn importa_codigo_de_freeplay_sin_red() {
-        let tracks = vec![Track::new("dQw4w9WgXcQ", "Uno", "Canal", 213, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")];
+        let tracks = vec![Track::new(
+            "dQw4w9WgXcQ",
+            "Uno",
+            "Canal",
+            213,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )];
         let code = share::encode("Compartida", &tracks).unwrap();
         crate::core::net::set_offline(true);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let pl = rt
             .block_on(fetch_playlist(&YouTubeService::default_service(), &code))
             .unwrap();
         crate::core::net::set_offline(false);
         assert_eq!(pl.name, "Compartida");
         assert_eq!(pl.source, ImportSource::FreePlay);
-        let ImportedTracks::Resolved(list) = pl.tracks else { panic!("se esperaban pistas resueltas") };
+        let ImportedTracks::Resolved(list) = pl.tracks else {
+            panic!("se esperaban pistas resueltas")
+        };
         assert_eq!(list[0].youtube_id, "dQw4w9WgXcQ");
     }
 
     #[test]
     fn extrae_id_de_spotify() {
         let id = "37i9dQZF1DXcBWIGoYBM5M";
-        assert_eq!(spotify_playlist_id(&format!("https://open.spotify.com/playlist/{id}?si=x")).as_deref(), Some(id));
-        assert_eq!(spotify_playlist_id(&format!("open.spotify.com/intl-es/playlist/{id}")).as_deref(), Some(id));
-        assert_eq!(spotify_playlist_id(&format!("spotify:playlist:{id}")).as_deref(), Some(id));
-        assert_eq!(spotify_playlist_id("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M"), None);
+        assert_eq!(
+            spotify_playlist_id(&format!("https://open.spotify.com/playlist/{id}?si=x")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            spotify_playlist_id(&format!("open.spotify.com/intl-es/playlist/{id}")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            spotify_playlist_id(&format!("spotify:playlist:{id}")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            spotify_playlist_id("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M"),
+            None
+        );
     }
 
     #[test]
@@ -440,7 +495,11 @@ mod tests {
         assert_eq!(name, "Mix");
         assert_eq!(
             tracks,
-            vec![ExternalTrack { title: "DtMF".into(), artist: "Bad Bunny".into(), duration_secs: 237 }]
+            vec![ExternalTrack {
+                title: "DtMF".into(),
+                artist: "Bad Bunny".into(),
+                duration_secs: 237
+            }]
         );
     }
 

@@ -41,15 +41,21 @@ impl FreePlayGui {
                     pos2((right.left() - 16.0).max(center_l), full.bottom()),
                 );
                 ui.scope_builder(
-                    UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)),
+                    UiBuilder::new()
+                        .max_rect(left)
+                        .layout(Layout::left_to_right(Align::Center)),
                     |ui| self.bar_now_playing(ui),
                 );
                 ui.scope_builder(
-                    UiBuilder::new().max_rect(center).layout(Layout::top_down(Align::Center)),
+                    UiBuilder::new()
+                        .max_rect(center)
+                        .layout(Layout::top_down(Align::Center)),
                     |ui| self.bar_transport(ui),
                 );
                 ui.scope_builder(
-                    UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)),
+                    UiBuilder::new()
+                        .max_rect(right)
+                        .layout(Layout::right_to_left(Align::Center)),
                     |ui| self.bar_actions(ui, right_w),
                 );
             });
@@ -58,12 +64,21 @@ impl FreePlayGui {
     pub(super) fn bar_now_playing(&mut self, ui: &mut egui::Ui) {
         let Some(tr) = self.cached_status.current_track.clone() else {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(PLAYER_COVER), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(8), BG_ELEVATED);
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(8), BG_ELEVATED);
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(16.0);
-                ui.label(RichText::new("Sin reproducción").color(TEXT_SECONDARY).size(14.0));
-                ui.label(RichText::new("Busca o elige una canción").color(TEXT_MUTED).size(12.0));
+                ui.label(
+                    RichText::new("Sin reproducción")
+                        .color(TEXT_SECONDARY)
+                        .size(14.0),
+                );
+                ui.label(
+                    RichText::new("Busca o elige una canción")
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
             });
             return;
         };
@@ -82,11 +97,19 @@ impl FreePlayGui {
             ui.set_max_width(text_w);
             ui.add_space(16.0);
             let title = ui.add(
-                egui::Label::new(RichText::new(&tr.titulo).color(TEXT_PRIMARY).size(14.0).strong())
-                    .truncate()
-                    .sense(Sense::click()),
+                egui::Label::new(
+                    RichText::new(&tr.titulo)
+                        .color(TEXT_PRIMARY)
+                        .size(14.0)
+                        .strong(),
+                )
+                .truncate()
+                .sense(Sense::click()),
             );
-            if title.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if title
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 open = true;
             }
             let tag = if tr.local_ok {
@@ -124,7 +147,14 @@ impl FreePlayGui {
             let total = 32.0 * 4.0 + 40.0 + gap * 4.0;
             ui.add_space(((w - total) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = gap;
-            self.transport_buttons(ui, 32.0, 40.0, Color32::WHITE, Color32::from_rgb(0x10, 0x10, 0x14), TEXT_SECONDARY);
+            self.transport_buttons(
+                ui,
+                32.0,
+                40.0,
+                Color32::WHITE,
+                Color32::from_rgb(0x10, 0x10, 0x14),
+                TEXT_SECONDARY,
+            );
         });
         ui.add_space(4.0);
         self.progress_row(ui, w.min(620.0), false);
@@ -145,9 +175,19 @@ impl FreePlayGui {
         let accent = self.accent();
 
         let shuffle_col = if shuffle { accent } else { idle };
-        if icon_button(ui, Icon::Shuffle, small, shuffle_col, if shuffle { accent } else { TEXT_PRIMARY })
-            .on_hover_text(if shuffle { "Aleatorio: activado" } else { "Aleatorio" })
-            .clicked()
+        if icon_button(
+            ui,
+            Icon::Shuffle,
+            small,
+            shuffle_col,
+            if shuffle { accent } else { TEXT_PRIMARY },
+        )
+        .on_hover_text(if shuffle {
+            "Aleatorio: activado"
+        } else {
+            "Aleatorio"
+        })
+        .clicked()
         {
             self.toggle_shuffle();
         }
@@ -175,9 +215,19 @@ impl FreePlayGui {
             LoopMode::Queue => (Icon::Repeat, accent, "Repetir: cola"),
             LoopMode::One => (Icon::RepeatOne, accent, "Repetir: una"),
         };
-        if icon_button(ui, rep_icon, small, rep_col, if loop_mode == LoopMode::Off { TEXT_PRIMARY } else { accent })
-            .on_hover_text(rep_tip)
-            .clicked()
+        if icon_button(
+            ui,
+            rep_icon,
+            small,
+            rep_col,
+            if loop_mode == LoopMode::Off {
+                TEXT_PRIMARY
+            } else {
+                accent
+            },
+        )
+        .on_hover_text(rep_tip)
+        .clicked()
         {
             self.player.cycle_loop();
         }
@@ -200,42 +250,60 @@ impl FreePlayGui {
         } else {
             TEXT_SECONDARY
         };
-        ui.allocate_ui_with_layout(vec2(width, 18.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_sized(
-                [time_w, 16.0],
-                egui::Label::new(RichText::new(format_seconds(shown_pos)).monospace().size(11.0).color(lbl_col)),
-            );
-            let bar_w = (width - 2.0 * time_w - 16.0).max(60.0);
-            let track_col = Color32::from_white_alpha(if immersive { 55 } else { 40 });
-            let fill = if immersive { Color32::WHITE } else { self.accent() };
-            let (resp, picked) = thin_slider(ui, bar_w, ratio, fill, track_col);
-            if has_dur {
-                if let Some(v) = picked {
-                    if resp.drag_stopped() || resp.clicked() {
-                        self.player.seek_ratio(v as f64);
+        ui.allocate_ui_with_layout(
+            vec2(width, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_sized(
+                    [time_w, 16.0],
+                    egui::Label::new(
+                        RichText::new(format_seconds(shown_pos))
+                            .monospace()
+                            .size(11.0)
+                            .color(lbl_col),
+                    ),
+                );
+                let bar_w = (width - 2.0 * time_w - 16.0).max(60.0);
+                let track_col = Color32::from_white_alpha(if immersive { 55 } else { 40 });
+                let fill = if immersive {
+                    Color32::WHITE
+                } else {
+                    self.accent()
+                };
+                let (resp, picked) = thin_slider(ui, bar_w, ratio, fill, track_col);
+                if has_dur {
+                    if let Some(v) = picked {
+                        if resp.drag_stopped() || resp.clicked() {
+                            self.player.seek_ratio(v as f64);
+                            self.seek_drag = None;
+                        } else {
+                            self.seek_drag = Some(v);
+                        }
+                    } else if resp.drag_stopped() {
+                        if let Some(v) = self.seek_drag.take() {
+                            self.player.seek_ratio(v as f64);
+                        }
+                    } else if self.seek_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
                         self.seek_drag = None;
-                    } else {
-                        self.seek_drag = Some(v);
                     }
-                } else if resp.drag_stopped() {
-                    if let Some(v) = self.seek_drag.take() {
-                        self.player.seek_ratio(v as f64);
-                    }
-                } else if self.seek_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
-                    self.seek_drag = None;
                 }
-            }
-            let remaining = if has_dur {
-                format!("-{}", format_seconds((dur - shown_pos).max(0.0)))
-            } else {
-                "--:--".to_string()
-            };
-            ui.add_sized(
-                [time_w, 16.0],
-                egui::Label::new(RichText::new(remaining).monospace().size(11.0).color(lbl_col)),
-            );
-        });
+                let remaining = if has_dur {
+                    format!("-{}", format_seconds((dur - shown_pos).max(0.0)))
+                } else {
+                    "--:--".to_string()
+                };
+                ui.add_sized(
+                    [time_w, 16.0],
+                    egui::Label::new(
+                        RichText::new(remaining)
+                            .monospace()
+                            .size(11.0)
+                            .color(lbl_col),
+                    ),
+                );
+            },
+        );
     }
 
     pub(super) fn bar_actions(&mut self, ui: &mut egui::Ui, right_w: f32) {
@@ -252,29 +320,57 @@ impl FreePlayGui {
         );
         vresp.on_hover_text(format!("Volumen {}%", self.cached_status.volume));
         if let Some(v) = picked {
-            self.player.set_volume_and_mute((v * 100.0).round() as i32, false);
+            self.player
+                .set_volume_and_mute((v * 100.0).round() as i32, false);
         }
-        let vol_icon = if muted || self.cached_status.volume == 0 { Icon::Mute } else { Icon::Volume };
-        if icon_button(ui, vol_icon, 30.0, if muted { ACCENT_RED } else { TEXT_SECONDARY }, TEXT_PRIMARY)
-            .on_hover_text(if muted { "Activar sonido" } else { "Silenciar" })
-            .clicked()
+        let vol_icon = if muted || self.cached_status.volume == 0 {
+            Icon::Mute
+        } else {
+            Icon::Volume
+        };
+        if icon_button(
+            ui,
+            vol_icon,
+            30.0,
+            if muted { ACCENT_RED } else { TEXT_SECONDARY },
+            TEXT_PRIMARY,
+        )
+        .on_hover_text(if muted { "Activar sonido" } else { "Silenciar" })
+        .clicked()
         {
             self.player.toggle_mute();
         }
         ui.add_space(4.0);
         let accent = self.accent();
         if icon_button(ui, Icon::Mini, 30.0, TEXT_SECONDARY, accent)
-            .on_hover_text(format!("Mini-reproductor flotante{}", self.shortcut_hint(ShortcutAction::MiniPlayer)))
+            .on_hover_text(format!(
+                "Mini-reproductor flotante{}",
+                self.shortcut_hint(ShortcutAction::MiniPlayer)
+            ))
             .clicked()
         {
             self.enter_mini_player();
         }
         let settings_lbl = if compact { "Ajustes" } else { "Configuración" };
-        if soft_button(ui, settings_lbl, self.active_view == ViewKind::Settings, accent).clicked() {
+        if soft_button(
+            ui,
+            settings_lbl,
+            self.active_view == ViewKind::Settings,
+            accent,
+        )
+        .clicked()
+        {
             self.open_settings();
         }
         let viz_lbl = if compact { "Visual" } else { "Visualizador" };
-        if soft_button(ui, viz_lbl, self.active_view == ViewKind::Visualizer, accent).clicked() {
+        if soft_button(
+            ui,
+            viz_lbl,
+            self.active_view == ViewKind::Visualizer,
+            accent,
+        )
+        .clicked()
+        {
             self.active_view = ViewKind::Visualizer;
         }
         if soft_button(ui, "Letras", self.active_view == ViewKind::Lyrics, accent).clicked() {

@@ -219,7 +219,10 @@ struct TimeSample {
 
 impl TimeSample {
     fn now(pos: f64) -> Self {
-        Self { pos: pos.max(0.0), at: Instant::now() }
+        Self {
+            pos: pos.max(0.0),
+            at: Instant::now(),
+        }
     }
 }
 
@@ -354,7 +357,10 @@ fn private_ipc_dir() -> io::Result<(PathBuf, bool)> {
         .unwrap_or(0);
     let tmp = std::env::temp_dir();
     for attempt in 0..16u32 {
-        let dir = tmp.join(format!("freeplay-{}-{nanos:x}-{attempt}", std::process::id()));
+        let dir = tmp.join(format!(
+            "freeplay-{}-{nanos:x}-{attempt}",
+            std::process::id()
+        ));
         // `create` falla si ya existe: el directorio es nuevo y nuestro.
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok((dir, true)),
@@ -481,7 +487,8 @@ impl IpcMpvBackend {
                     return;
                 };
                 // Este canal solo necesita respuestas; los eventos van por el otro.
-                let _ = writer.write_all(b"{\"command\":[\"disable_event\",\"all\"],\"request_id\":0}\n");
+                let _ = writer
+                    .write_all(b"{\"command\":[\"disable_event\",\"all\"],\"request_id\":0}\n");
                 *conn = Some((writer, reader));
             }
             let Some((writer, reader)) = conn.as_mut() else {
@@ -551,7 +558,9 @@ impl IpcMpvBackend {
                     let data = msg.get("data");
                     let mut s = shared.lock_safe();
                     match msg.get("name").and_then(|v| v.as_str()) {
-                        Some("pause") => s.snap.pause = data.and_then(Value::as_bool).unwrap_or(false),
+                        Some("pause") => {
+                            s.snap.pause = data.and_then(Value::as_bool).unwrap_or(false)
+                        }
                         Some("core-idle") => {
                             s.snap.core_idle = data.and_then(Value::as_bool).unwrap_or(true)
                         }
@@ -685,7 +694,12 @@ impl IpcMpvBackend {
             let before = std::mem::replace(&mut eq.live, gains);
             if running && eq.property != [0; 5] {
                 for (band, gain) in gains.iter().enumerate().filter(|(i, g)| before[*i] != **g) {
-                    self.send(json!(["af-command", format!("eq{band}"), "gain", gain.to_string()]));
+                    self.send(json!([
+                        "af-command",
+                        format!("eq{band}"),
+                        "gain",
+                        gain.to_string()
+                    ]));
                 }
                 return;
             }
@@ -699,7 +713,11 @@ impl IpcMpvBackend {
         let mut eq = self.eq.lock_safe();
         if eq.property != eq.live {
             eq.property = eq.live;
-            self.send(json!(["set_property", "af", build_mpv_equalizer_af(&eq.live)]));
+            self.send(json!([
+                "set_property",
+                "af",
+                build_mpv_equalizer_af(&eq.live)
+            ]));
         }
     }
 
@@ -782,7 +800,12 @@ fn kill_engine(proc: &Mutex<Option<Child>>) {
 }
 
 /// Arranca mpv y abre su canal de eventos.
-fn launch_mpv(ipc_addr: &str, volume: i32, muted: bool, gains: &[i32; 5]) -> Result<(Child, IpcStream)> {
+fn launch_mpv(
+    ipc_addr: &str,
+    volume: i32,
+    muted: bool,
+    gains: &[i32; 5],
+) -> Result<(Child, IpcStream)> {
     // El directorio es privado: borrar un socket viejo aqui es seguro.
     #[cfg(unix)]
     let _ = std::fs::remove_file(ipc_addr);
@@ -952,7 +975,11 @@ impl PlayerInner {
     /// `false` si no habia ninguna o aun no habia empezado a cargarse.
     fn park_for_resume(&mut self) -> bool {
         let seq = self.active_play_seq;
-        if self.current_track.is_none() || self.loading_stream || seq == 0 || self.last_eof_dispatched_seq == seq {
+        if self.current_track.is_none()
+            || self.loading_stream
+            || seq == 0
+            || self.last_eof_dispatched_seq == seq
+        {
             return false;
         }
         self.pending_resume_sec = Some(self.clock_pos);
@@ -971,7 +998,11 @@ impl PlayerInner {
         }
         if self.clock_sample != Some(sample.at) {
             self.clock_sample = Some(sample.at);
-            let since = if playing { now.duration_since(sample.at).as_secs_f64() } else { 0.0 };
+            let since = if playing {
+                now.duration_since(sample.at).as_secs_f64()
+            } else {
+                0.0
+            };
             pos = sync_clock(self.clock_pos, pos, sample.pos + since);
         }
         if duration > 0.0 {
@@ -1075,7 +1106,10 @@ impl AudioPlayer {
                 }
             };
             if let Some(track) = failed {
-                err_event(PlayerEvent::PlaybackError { track: Box::new(track), message });
+                err_event(PlayerEvent::PlaybackError {
+                    track: Box::new(track),
+                    message,
+                });
             }
         });
 
@@ -1134,13 +1168,20 @@ impl AudioPlayer {
     /// sonar (descuenta pausas y saltos con la barra).
     pub fn played_seconds(&self) -> f64 {
         let g = self.inner.lock_safe();
-        g.listen_accum + g.listen_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+        g.listen_accum
+            + g.listen_since
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
     }
 
     pub fn queue(&self) -> Vec<Track> {
-        self.inner.lock_safe().queue_items.iter().map(|i| i.track.clone()).collect()
+        self.inner
+            .lock_safe()
+            .queue_items
+            .iter()
+            .map(|i| i.track.clone())
+            .collect()
     }
-
 
     /// Estado completo para guardar la sesion, leido con un solo bloqueo.
     pub fn session_state(&self, auto_radio: bool, offline_mode: bool) -> SessionState {
@@ -1180,17 +1221,31 @@ impl AudioPlayer {
     }
 
     pub fn last_in_queue(&self) -> Option<Track> {
-        self.inner.lock_safe().queue_items.last().map(|i| i.track.clone())
+        self.inner
+            .lock_safe()
+            .queue_items
+            .last()
+            .map(|i| i.track.clone())
     }
 
     /// Origen de los elementos de la cola en `range`, sin clonar las pistas.
     pub fn queue_sources(&self, range: std::ops::Range<usize>) -> Vec<QueueSource> {
         let g = self.inner.lock_safe();
-        g.queue_items.iter().skip(range.start).take(range.len()).map(|i| i.source).collect()
+        g.queue_items
+            .iter()
+            .skip(range.start)
+            .take(range.len())
+            .map(|i| i.source)
+            .collect()
     }
 
     pub fn recent_history(&self) -> Vec<Track> {
-        self.inner.lock_safe().recent_history.iter().cloned().collect()
+        self.inner
+            .lock_safe()
+            .recent_history
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn current_index(&self) -> Option<usize> {
@@ -1672,7 +1727,13 @@ impl AudioPlayer {
 
     /// Activa la reproduccion de la transicion `seq`. Devuelve `false` si
     /// despues de ella ya empezo otra (cambio rapido de cancion).
-    fn arm_playback_unlocked(inner: &mut PlayerInner, seq: u64, track: &Track, pos: f64, dur: f64) -> bool {
+    fn arm_playback_unlocked(
+        inner: &mut PlayerInner,
+        seq: u64,
+        track: &Track,
+        pos: f64,
+        dur: f64,
+    ) -> bool {
         if seq == 0 || seq != inner.play_seq_counter {
             return false;
         }
@@ -1913,7 +1974,8 @@ impl AudioPlayer {
             // la pista actual y las de usuario/radio; solo las pistas de contexto
             // pendientes vuelven a su orden original, continuando desde la
             // posicion de la pista actual cuando esta es de contexto.
-            let mut pending: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut pending: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for item in &future_ctx {
                 *pending.entry(item.track.youtube_id.clone()).or_default() += 1;
             }
@@ -1974,7 +2036,12 @@ impl AudioPlayer {
     pub fn get_audio_activity(&self) -> (bool, f32) {
         let (has_track, vol, muted, playing_clock) = {
             let g = self.inner.lock_safe();
-            (g.current_track.is_some(), g.volume, g.muted, g.clock_playing)
+            (
+                g.current_track.is_some(),
+                g.volume,
+                g.muted,
+                g.clock_playing,
+            )
         };
         if !has_track || muted || vol <= 0 || !playing_clock {
             return (false, 0.0);
@@ -2013,7 +2080,11 @@ impl AudioPlayer {
             )
         };
 
-        let status = |current_track: Option<Arc<Track>>, is_playing, is_paused, time_pos: f64, duration: f64| {
+        let status = |current_track: Option<Arc<Track>>,
+                      is_playing,
+                      is_paused,
+                      time_pos: f64,
+                      duration: f64| {
             let progress_ratio = if duration > 0.0 {
                 (time_pos / duration).clamp(0.0, 1.0)
             } else {
@@ -2088,7 +2159,11 @@ impl AudioPlayer {
 
     /// PID del proceso de mpv mientras siga en marcha.
     pub fn engine_pid(&self) -> Option<u32> {
-        self.backend.proc.lock_safe().as_ref().map(|child| child.id())
+        self.backend
+            .proc
+            .lock_safe()
+            .as_ref()
+            .map(|child| child.id())
     }
 
     pub fn shutdown(&self) {
@@ -2108,7 +2183,13 @@ mod tests {
 
     fn item(id: &str, source: QueueSource) -> QueueItem {
         QueueItem {
-            track: Track::new(id, id, "c", 100, format!("https://www.youtube.com/watch?v={id}")),
+            track: Track::new(
+                id,
+                id,
+                "c",
+                100,
+                format!("https://www.youtube.com/watch?v={id}"),
+            ),
             source,
         }
     }
@@ -2123,7 +2204,15 @@ mod tests {
             queue_items: queue,
             unshuffled_context: ctx
                 .into_iter()
-                .map(|id| Track::new(id, id, "c", 100, format!("https://www.youtube.com/watch?v={id}")))
+                .map(|id| {
+                    Track::new(
+                        id,
+                        id,
+                        "c",
+                        100,
+                        format!("https://www.youtube.com/watch?v={id}"),
+                    )
+                })
                 .collect(),
             recent_history: VecDeque::new(),
             current_index: Some(cur),
@@ -2152,7 +2241,15 @@ mod tests {
     fn desactivar_aleatorio_conserva_historial() {
         use QueueSource::*;
         // Contexto original A..F; en aleatorio sonaron D, U (usuario) y B.
-        let queue = vec![item("D", Context), item("U", User), item("B", Context), item("F", Context), item("A", Context), item("E", Context), item("R", Radio)];
+        let queue = vec![
+            item("D", Context),
+            item("U", User),
+            item("B", Context),
+            item("F", Context),
+            item("A", Context),
+            item("E", Context),
+            item("R", Radio),
+        ];
         let mut g = inner_with(queue, vec!["A", "B", "C", "D", "E", "F"], 2);
         // C ya no esta en la cola: sigue habiendo pendientes F, A, E.
         unshuffle_for_test(&mut g);
@@ -2169,11 +2266,17 @@ mod tests {
     fn unshuffle_for_test(g: &mut PlayerInner) {
         let (tx, _rx) = mpsc::channel();
         let player = AudioPlayer {
-            inner: Arc::new(Mutex::new(std::mem::replace(g, inner_with(vec![item("Z", QueueSource::Context)], vec![], 0)))),
+            inner: Arc::new(Mutex::new(std::mem::replace(
+                g,
+                inner_with(vec![item("Z", QueueSource::Context)], vec![], 0),
+            ))),
             backend: Arc::new(IpcMpvBackend::detached_for_test(tx)),
         };
         assert!(!player.toggle_shuffle());
-        *g = std::mem::replace(&mut *player.inner.lock_safe(), inner_with(vec![item("Z", QueueSource::Context)], vec![], 0));
+        *g = std::mem::replace(
+            &mut *player.inner.lock_safe(),
+            inner_with(vec![item("Z", QueueSource::Context)], vec![], 0),
+        );
     }
 
     #[test]
@@ -2189,7 +2292,9 @@ mod tests {
         let (tx, jobs) = mpsc::channel();
         let backend = IpcMpvBackend::detached_for_test(tx);
         let sent = || -> Vec<String> {
-            jobs.try_iter().map(|payload| payload[0].as_str().unwrap().to_string()).collect()
+            jobs.try_iter()
+                .map(|payload| payload[0].as_str().unwrap().to_string())
+                .collect()
         };
         backend.shared.lock_safe().file_loaded = true;
         backend.set_equalizer([1, 0, 0, 0, 0]);
@@ -2205,7 +2310,10 @@ mod tests {
 
     #[test]
     fn una_posicion_anterior_al_salto_se_ignora() {
-        let mut s = IpcShared { seeking: Some(TimeSample::now(60.0)), ..Default::default() };
+        let mut s = IpcShared {
+            seeking: Some(TimeSample::now(60.0)),
+            ..Default::default()
+        };
         s.snap.time_pos = s.seeking;
         s.time_changed(Some(12.0));
         s.time_changed(None);
@@ -2232,7 +2340,14 @@ mod tests {
     #[test]
     fn un_indice_fuera_de_la_cola_no_rompe_nada() {
         let (tx, _jobs) = mpsc::channel();
-        let mut g = inner_with(vec![item("A", QueueSource::Context), item("B", QueueSource::User)], vec!["A"], 0);
+        let mut g = inner_with(
+            vec![
+                item("A", QueueSource::Context),
+                item("B", QueueSource::User),
+            ],
+            vec!["A"],
+            0,
+        );
         g.current_index = Some(9);
         let player = AudioPlayer {
             inner: Arc::new(Mutex::new(g)),
@@ -2259,7 +2374,9 @@ mod tests {
         assert!(player.is_starting(3));
         assert!(!player.is_starting(2));
         // Sin noticias de mpv no se queda esperando.
-        player.wait_until_started(3, Duration::from_millis(60)).await;
+        player
+            .wait_until_started(3, Duration::from_millis(60))
+            .await;
         assert!(player.is_starting(3));
 
         player.inner.lock_safe().set_clock_playing(true);

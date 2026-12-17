@@ -17,8 +17,8 @@ use crate::core::clock::unix_now;
 use crate::core::database::{app_data_dir, Track};
 use crate::core::net;
 use crate::core::text::{
-    brackets_re, channel_suffix_re, label_word_re, normalize, normalize_title, variant_tags, video_noise_re,
-    TITLE_SEPARATORS,
+    brackets_re, channel_suffix_re, label_word_re, normalize, normalize_title, variant_tags,
+    video_noise_re, TITLE_SEPARATORS,
 };
 
 const MAX_STREAM_CACHE: usize = 64;
@@ -77,13 +77,19 @@ pub fn configure_tokio_cmd(cmd: &mut Command) {
 pub async fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(res) => Ok(res?),
-        Err(_) => bail!("El proceso excedio el tiempo maximo de {} s", timeout.as_secs()),
+        Err(_) => bail!(
+            "El proceso excedio el tiempo maximo de {} s",
+            timeout.as_secs()
+        ),
     }
 }
 
 /// ID de video de YouTube: 11 caracteres de `[A-Za-z0-9_-]`.
 pub fn is_valid_youtube_id(id: &str) -> bool {
-    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn playlist_id_re() -> &'static Regex {
@@ -148,7 +154,10 @@ pub fn youtube_playlist_param(raw_url: &str) -> Option<String> {
 
 /// Titulo reducido a la cancion, para detectar duplicados.
 pub fn limpiar_titulo(titulo: &str) -> String {
-    normalize_title(titulo, &[brackets_re(), video_noise_re(), version_noise_re()])
+    normalize_title(
+        titulo,
+        &[brackets_re(), video_noise_re(), version_noise_re()],
+    )
 }
 
 pub(crate) fn limpiar_canal(canal: &str) -> String {
@@ -410,14 +419,18 @@ pub fn canonical_video_url(video_id: &str) -> Result<String> {
 pub fn is_valid_channel_id(id: &str) -> bool {
     id.len() == 24
         && id.starts_with("UC")
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub fn canonical_playlist_url(playlist_id: &str) -> Result<String> {
     if !playlist_id_re().is_match(playlist_id) {
         bail!("ID de playlist de YouTube invalido: {playlist_id:?}");
     }
-    Ok(format!("https://www.youtube.com/playlist?list={playlist_id}"))
+    Ok(format!(
+        "https://www.youtube.com/playlist?list={playlist_id}"
+    ))
 }
 
 pub fn is_youtube_url(text: &str) -> bool {
@@ -446,7 +459,9 @@ pub fn normalize_youtube_url(raw_url: &str) -> Result<NormalizedTarget> {
     let host = parsed.host_str().unwrap_or("").to_lowercase();
 
     if host.contains("googlevideo.com") {
-        bail!("Las URLs temporales de stream (googlevideo.com) no se pueden guardar ni normalizar.");
+        bail!(
+            "Las URLs temporales de stream (googlevideo.com) no se pueden guardar ni normalizar."
+        );
     }
 
     const VALID_HOSTS: &[&str] = &[
@@ -596,7 +611,10 @@ impl StreamCache {
 
     /// Entradas de la menos a la mas reciente, como las espera `load`.
     fn entries(&self) -> Vec<ResolvedStream> {
-        self.order.iter().filter_map(|id| self.map.get(id).cloned()).collect()
+        self.order
+            .iter()
+            .filter_map(|id| self.map.get(id).cloned())
+            .collect()
     }
 }
 
@@ -844,9 +862,16 @@ impl YouTubeService {
             .get("channel_is_verified")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let views = entry.get("view_count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let views = entry
+            .get("view_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let verified = es_canal_oficial(&track.canal, verified_flag);
-        Some(SearchCandidate { track, verified, views })
+        Some(SearchCandidate {
+            track,
+            verified,
+            views,
+        })
     }
 
     pub async fn search_or_extract(
@@ -863,13 +888,16 @@ impl YouTubeService {
             let target = normalize_youtube_url(raw)?;
             if target.kind == TargetKind::Playlist {
                 let info = self
-                    .run_ytdlp_json(&[
-                        "--flat-playlist",
-                        "--dump-single-json",
-                        "--quiet",
-                        "--no-warnings",
-                        "--ignore-errors",
-                    ], &target.canonical_url)
+                    .run_ytdlp_json(
+                        &[
+                            "--flat-playlist",
+                            "--dump-single-json",
+                            "--quiet",
+                            "--no-warnings",
+                            "--ignore-errors",
+                        ],
+                        &target.canonical_url,
+                    )
                     .await?;
                 let pl_title = info
                     .get("title")
@@ -885,13 +913,16 @@ impl YouTubeService {
             }
 
             let mut info = self
-                .run_ytdlp_json(&[
-                    "--flat-playlist",
-                    "--no-playlist",
-                    "--dump-single-json",
-                    "--quiet",
-                    "--no-warnings",
-                ], &target.canonical_url)
+                .run_ytdlp_json(
+                    &[
+                        "--flat-playlist",
+                        "--no-playlist",
+                        "--dump-single-json",
+                        "--quiet",
+                        "--no-warnings",
+                    ],
+                    &target.canonical_url,
+                )
                 .await?;
             if let Some(obj) = info.as_object_mut() {
                 obj.insert("id".to_string(), Value::String(target.resource_id.clone()));
@@ -903,13 +934,16 @@ impl YouTubeService {
 
         let search_target = format!("ytsearch{max_results}:{raw}");
         let info = self
-            .run_ytdlp_json(&[
-                "--flat-playlist",
-                "--dump-single-json",
-                "--quiet",
-                "--no-warnings",
-                "--ignore-errors",
-            ], &search_target)
+            .run_ytdlp_json(
+                &[
+                    "--flat-playlist",
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    "--ignore-errors",
+                ],
+                &search_target,
+            )
             .await?;
         let tracks = info
             .get("entries")
@@ -955,13 +989,16 @@ impl YouTubeService {
 
         let search_target = format!("ytsearch{fetch_n}:{raw}");
         let info = self
-            .run_ytdlp_json(&[
-                "--flat-playlist",
-                "--dump-single-json",
-                "--quiet",
-                "--no-warnings",
-                "--ignore-errors",
-            ], &search_target)
+            .run_ytdlp_json(
+                &[
+                    "--flat-playlist",
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    "--ignore-errors",
+                ],
+                &search_target,
+            )
             .await?;
         let results: Vec<SearchCandidate> = info
             .get("entries")
@@ -988,7 +1025,12 @@ impl YouTubeService {
     }
 
     /// Igual que `search_candidates`, pero en el orden original de YouTube.
-    pub async fn search_block(&self, query: &str, offset: usize, count: usize) -> Result<Vec<Track>> {
+    pub async fn search_block(
+        &self,
+        query: &str,
+        offset: usize,
+        count: usize,
+    ) -> Result<Vec<Track>> {
         Ok(self
             .search_candidates(query, offset, count)
             .await?
@@ -999,7 +1041,12 @@ impl YouTubeService {
 
     /// Busca en YouTube la version que mejor coincide con una cancion de otra
     /// plataforma, usando la duracion para descartar en vivo, covers o remixes.
-    pub async fn find_best_match(&self, artist: &str, title: &str, duration_secs: u64) -> Option<Track> {
+    pub async fn find_best_match(
+        &self,
+        artist: &str,
+        title: &str,
+        duration_secs: u64,
+    ) -> Option<Track> {
         self.yield_to_playback().await;
         let query = if artist.trim().is_empty() {
             title.trim().to_string()
@@ -1036,19 +1083,29 @@ impl YouTubeService {
         }
         let target = format!("ytsearch10:{}", artist.trim());
         let info = self
-            .run_ytdlp_json(&[
-                "--flat-playlist",
-                "--dump-single-json",
-                "--quiet",
-                "--no-warnings",
-                "--ignore-errors",
-            ], &target)
+            .run_ytdlp_json(
+                &[
+                    "--flat-playlist",
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    "--ignore-errors",
+                ],
+                &target,
+            )
             .await
             .ok()?;
         let mut best: Option<(f64, String, String)> = None;
         for entry in info.get("entries")?.as_array()? {
-            let id = entry.get("channel_id").and_then(Value::as_str).unwrap_or("");
-            let name = entry.get("channel").and_then(Value::as_str).unwrap_or("").trim();
+            let id = entry
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let name = entry
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             if !is_valid_channel_id(id) || name.is_empty() {
                 continue;
             }
@@ -1056,7 +1113,10 @@ impl YouTubeService {
             if sim < 0.85 {
                 continue;
             }
-            let verified = entry.get("channel_is_verified").and_then(Value::as_bool).unwrap_or(false);
+            let verified = entry
+                .get("channel_is_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let score = sim + if verified { 1.0 } else { 0.0 };
             if best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, id.to_string(), name.to_string()));
@@ -1067,7 +1127,11 @@ impl YouTubeService {
 
     /// Albumes y sencillos de un canal, del mas reciente al mas antiguo:
     /// `(playlist_id, titulo)`.
-    pub async fn channel_releases(&self, channel_id: &str, max: usize) -> Result<Vec<(String, String)>> {
+    pub async fn channel_releases(
+        &self,
+        channel_id: &str,
+        max: usize,
+    ) -> Result<Vec<(String, String)>> {
         self.yield_to_playback().await;
         if !is_valid_channel_id(channel_id) {
             bail!("ID de canal de YouTube invalido: {channel_id:?}");
@@ -1075,15 +1139,18 @@ impl YouTubeService {
         let url = format!("https://www.youtube.com/channel/{channel_id}/releases");
         let max_str = max.to_string();
         let info = self
-            .run_ytdlp_json(&[
-                "--flat-playlist",
-                "--playlist-end",
-                &max_str,
-                "--dump-single-json",
-                "--quiet",
-                "--no-warnings",
-                "--ignore-errors",
-            ], &url)
+            .run_ytdlp_json(
+                &[
+                    "--flat-playlist",
+                    "--playlist-end",
+                    &max_str,
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    "--ignore-errors",
+                ],
+                &url,
+            )
             .await?;
         let releases = info
             .get("entries")
@@ -1107,13 +1174,16 @@ impl YouTubeService {
         self.yield_to_playback().await;
         let url = canonical_playlist_url(playlist_id)?;
         let info = self
-            .run_ytdlp_json(&[
-                "--flat-playlist",
-                "--dump-single-json",
-                "--quiet",
-                "--no-warnings",
-                "--ignore-errors",
-            ], &url)
+            .run_ytdlp_json(
+                &[
+                    "--flat-playlist",
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    "--ignore-errors",
+                ],
+                &url,
+            )
             .await?;
         Ok(info
             .get("entries")
@@ -1138,16 +1208,19 @@ impl YouTubeService {
         let mix_url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}");
         let max_str = max_extract.to_string();
         let mut raw_entries: Vec<Value> = self
-            .run_ytdlp_json(&[
-                "--flat-playlist",
-                "--yes-playlist",
-                "--playlist-end",
-                &max_str,
-                "--dump-single-json",
-                "--quiet",
-                "--no-warnings",
-                "--ignore-errors",
-            ], &mix_url)
+            .run_ytdlp_json(
+                &[
+                    "--flat-playlist",
+                    "--yes-playlist",
+                    "--playlist-end",
+                    &max_str,
+                    "--dump-single-json",
+                    "--quiet",
+                    "--no-warnings",
+                    "--ignore-errors",
+                ],
+                &mix_url,
+            )
             .await
             .ok()
             .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
@@ -1159,13 +1232,16 @@ impl YouTubeService {
                 if !seed_query.is_empty() {
                     let target = format!("ytsearch15:{seed_query}");
                     raw_entries = self
-                        .run_ytdlp_json(&[
-                            "--flat-playlist",
-                            "--dump-single-json",
-                            "--quiet",
-                            "--no-warnings",
-                            "--ignore-errors",
-                        ], &target)
+                        .run_ytdlp_json(
+                            &[
+                                "--flat-playlist",
+                                "--dump-single-json",
+                                "--quiet",
+                                "--no-warnings",
+                                "--ignore-errors",
+                            ],
+                            &target,
+                        )
                         .await
                         .ok()
                         .and_then(|v| v.get("entries").and_then(|e| e.as_array()).cloned())
@@ -1287,7 +1363,11 @@ impl YouTubeService {
         cmd.args(&args).arg("--").arg(url);
         configure_tokio_cmd(&mut cmd);
         net::ensure_online()?;
-        let mut partial = PartialDownload { dir: &self.offline_dir, id: &vid, finished: false };
+        let mut partial = PartialDownload {
+            dir: &self.offline_dir,
+            id: &vid,
+            finished: false,
+        };
         let output = net::run_online_cmd(&mut cmd, YTDLP_DOWNLOAD_TIMEOUT).await;
         partial.finished = true;
         drop(partial);
@@ -1311,7 +1391,12 @@ impl YouTubeService {
                 .or_else(|| svc.find_existing_offline_file(&vid))
         })
         .await?;
-        found.with_context(|| format!("No se pudo guardar el archivo offline para '{}'.", track.titulo))
+        found.with_context(|| {
+            format!(
+                "No se pudo guardar el archivo offline para '{}'.",
+                track.titulo
+            )
+        })
     }
 
     pub async fn resolve_audio_stream(
@@ -1348,15 +1433,18 @@ impl YouTubeService {
         }
 
         let info = self
-            .run_ytdlp_json(&[
-                "-f",
-                "bestaudio/best",
-                "--print",
-                RESOLVE_TEMPLATE,
-                "--no-playlist",
-                "--quiet",
-                "--no-warnings",
-            ], &norm.canonical_url)
+            .run_ytdlp_json(
+                &[
+                    "-f",
+                    "bestaudio/best",
+                    "--print",
+                    RESOLVE_TEMPLATE,
+                    "--no-playlist",
+                    "--quiet",
+                    "--no-warnings",
+                ],
+                &norm.canonical_url,
+            )
             .await?;
 
         let stream_url = info
@@ -1489,9 +1577,13 @@ mod tests {
         let v1 = normalize_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=10").unwrap();
         assert_eq!(v1.kind, TargetKind::Video);
         assert_eq!(v1.resource_id, "dQw4w9WgXcQ");
-        assert_eq!(v1.canonical_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            v1.canonical_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
 
-        let v2 = normalize_youtube_url("music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ").unwrap();
+        let v2 = normalize_youtube_url("music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ")
+            .unwrap();
         assert_eq!(v2.kind, TargetKind::Video);
         assert_eq!(v2.resource_id, "dQw4w9WgXcQ");
 
@@ -1502,29 +1594,48 @@ mod tests {
         assert!(normalize_youtube_url("https://rr1---sn.googlevideo.com/videoplayback").is_err());
 
         assert_eq!(
-            youtube_playlist_param("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345").as_deref(),
+            youtube_playlist_param("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345")
+                .as_deref(),
             Some("PL12345")
         );
         assert_eq!(youtube_playlist_param("https://youtu.be/dQw4w9WgXcQ"), None);
-        assert_eq!(youtube_playlist_param("https://evil.com/watch?list=PL12345"), None);
+        assert_eq!(
+            youtube_playlist_param("https://evil.com/watch?list=PL12345"),
+            None
+        );
     }
 
     #[test]
     fn test_limpieza_conserva_alfabetos_no_latinos() {
-        assert_eq!(limpiar_titulo("YOASOBI「アイドル」Official Music Video"), "yoasobi アイドル");
+        assert_eq!(
+            limpiar_titulo("YOASOBI「アイドル」Official Music Video"),
+            "yoasobi アイドル"
+        );
         assert!(!limpiar_titulo("Кино - Группа крови").is_empty());
         assert!(!limpiar_canal("아이유").is_empty());
-        let t = Track::new("aaaaaaaaaa1", "Кино - Группа крови", "Кино", 280, "https://www.youtube.com/watch?v=aaaaaaaaaa1");
+        let t = Track::new(
+            "aaaaaaaaaa1",
+            "Кино - Группа крови",
+            "Кино",
+            280,
+            "https://www.youtube.com/watch?v=aaaaaaaaaa1",
+        );
         assert!(relevancia_busqueda("Группа крови", &t) > 0.9);
         assert!(relevancia_busqueda("otra cosa", &t) < 0.5);
     }
 
     #[test]
     fn test_expiracion_stream() {
-        let past = format!("https://x.googlevideo.com/videoplayback?expire={}", unix_now() as u64 - 10);
+        let past = format!(
+            "https://x.googlevideo.com/videoplayback?expire={}",
+            unix_now() as u64 - 10
+        );
         assert!(parse_stream_expiry(&past) < unix_now());
         let future = unix_now() + 3600.0;
-        let url = format!("https://x.googlevideo.com/videoplayback?expire={}", future as u64);
+        let url = format!(
+            "https://x.googlevideo.com/videoplayback?expire={}",
+            future as u64
+        );
         assert!(parse_stream_expiry(&url) <= future);
     }
 
@@ -1547,7 +1658,9 @@ mod tests {
         svc.remember(stream("aaaaaaaaaa1", 3600.0)).await;
         svc.remember(stream("aaaaaaaaaa2", -1.0)).await;
         for _ in 0..200 {
-            if StreamCache::load(&file).map.contains_key("aaaaaaaaaa1") && svc.saving.try_lock().is_ok() {
+            if StreamCache::load(&file).map.contains_key("aaaaaaaaaa1")
+                && svc.saving.try_lock().is_ok()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1558,7 +1671,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1579,14 +1695,22 @@ mod tests {
     fn borrar_una_descarga_no_toca_las_demas() {
         let dir = std::env::temp_dir().join(format!("fp_offline_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["aaaaaaaaaa1.opus", "aaaaaaaaaa1.webm.part", "aaaaaaaaaa2.m4a"] {
+        for name in [
+            "aaaaaaaaaa1.opus",
+            "aaaaaaaaaa1.webm.part",
+            "aaaaaaaaaa2.m4a",
+        ] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
         let svc = YouTubeService::new(dir.clone());
         svc.delete_offline_file("aaaaaaaaaa1");
         svc.delete_offline_file("../../etc/x");
         assert!(!dir.join("aaaaaaaaaa1.opus").exists());
-        drop(PartialDownload { dir: &dir, id: "aaaaaaaaaa1", finished: false });
+        drop(PartialDownload {
+            dir: &dir,
+            id: "aaaaaaaaaa1",
+            finished: false,
+        });
         assert!(!dir.join("aaaaaaaaaa1.webm.part").exists());
         assert!(dir.join("aaaaaaaaaa2.m4a").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1653,18 +1777,51 @@ mod tests {
     #[test]
     fn test_ranking_por_niveles() {
         let results = vec![
-            cand("aaaaaaaaaa1", "Bad Bunny - DtMF (Cover)", "Fan Covers", false, 9_000_000),
-            cand("aaaaaaaaaa2", "Bad Bunny - DtMF (Letra)", "Lyrics Fan", false, 50_000),
+            cand(
+                "aaaaaaaaaa1",
+                "Bad Bunny - DtMF (Cover)",
+                "Fan Covers",
+                false,
+                9_000_000,
+            ),
+            cand(
+                "aaaaaaaaaa2",
+                "Bad Bunny - DtMF (Letra)",
+                "Lyrics Fan",
+                false,
+                50_000,
+            ),
             cand("aaaaaaaaaa3", "DtMF", "Bad Bunny - Topic", true, 1_000_000),
-            cand("aaaaaaaaaa4", "Bad Bunny - DtMF (Lyric Video)", "Bad Bunny", true, 500_000),
-            cand("aaaaaaaaaa5", "Gatitos graciosos compilacion", "Random", true, 99_000_000),
+            cand(
+                "aaaaaaaaaa4",
+                "Bad Bunny - DtMF (Lyric Video)",
+                "Bad Bunny",
+                true,
+                500_000,
+            ),
+            cand(
+                "aaaaaaaaaa5",
+                "Gatitos graciosos compilacion",
+                "Random",
+                true,
+                99_000_000,
+            ),
             cand("aaaaaaaaaa6", "DtMF", "Bad Bunny - Topic", true, 2_000_000),
         ];
-        let ranked = rank_search_results("bad bunny dtmf", results, |t| titulo_indica_letra(&t.titulo));
+        let ranked = rank_search_results("bad bunny dtmf", results, |t| {
+            titulo_indica_letra(&t.titulo)
+        });
         let ids: Vec<&str> = ranked.iter().map(|t| t.youtube_id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["aaaaaaaaaa4", "aaaaaaaaaa6", "aaaaaaaaaa3", "aaaaaaaaaa2", "aaaaaaaaaa1", "aaaaaaaaaa5"]
+            vec![
+                "aaaaaaaaaa4",
+                "aaaaaaaaaa6",
+                "aaaaaaaaaa3",
+                "aaaaaaaaaa2",
+                "aaaaaaaaaa1",
+                "aaaaaaaaaa5"
+            ]
         );
     }
 }

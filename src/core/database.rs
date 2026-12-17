@@ -149,7 +149,10 @@ impl PlaylistSort {
     }
 
     fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|s| s.key() == key).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|s| s.key() == key)
+            .unwrap_or_default()
     }
 
     /// Clausula `ORDER BY` sobre `playlist_canciones pc JOIN canciones c`.
@@ -430,10 +433,16 @@ impl MusicDatabase {
             }
         }
         if !song_cols.contains("ruta_local") {
-            conn.execute("ALTER TABLE canciones ADD COLUMN ruta_local TEXT DEFAULT NULL;", [])?;
+            conn.execute(
+                "ALTER TABLE canciones ADD COLUMN ruta_local TEXT DEFAULT NULL;",
+                [],
+            )?;
         }
         if !song_cols.contains("letra_lrc") {
-            conn.execute("ALTER TABLE canciones ADD COLUMN letra_lrc TEXT DEFAULT NULL;", [])?;
+            conn.execute(
+                "ALTER TABLE canciones ADD COLUMN letra_lrc TEXT DEFAULT NULL;",
+                [],
+            )?;
         }
         if !song_cols.contains("cover_path") {
             Self::add_column_if_missing(conn, "canciones", "cover_path TEXT DEFAULT NULL")?;
@@ -460,9 +469,17 @@ impl MusicDatabase {
             Self::add_column_if_missing(conn, "playlists", "pinned INTEGER NOT NULL DEFAULT 0")?;
         }
         if !pl_cols.contains("orden") {
-            Self::add_column_if_missing(conn, "playlists", "orden TEXT NOT NULL DEFAULT 'recientes'")?;
+            Self::add_column_if_missing(
+                conn,
+                "playlists",
+                "orden TEXT NOT NULL DEFAULT 'recientes'",
+            )?;
         }
-        Self::add_column_if_missing(conn, "playlist_canciones", "agregada_en DATETIME DEFAULT NULL")?;
+        Self::add_column_if_missing(
+            conn,
+            "playlist_canciones",
+            "agregada_en DATETIME DEFAULT NULL",
+        )?;
         Self::prune_history(conn)?;
         conn.execute(
             "DELETE FROM letras_cache WHERE youtube_id NOT IN (
@@ -535,11 +552,19 @@ impl MusicDatabase {
         Self::validate_permanent_url(&track.url_permanente)?;
         let titulo = {
             let t = track.titulo.trim();
-            if t.is_empty() { "Sin titulo" } else { t }
+            if t.is_empty() {
+                "Sin titulo"
+            } else {
+                t
+            }
         };
         let canal = {
             let c = track.canal.trim();
-            if c.is_empty() { "Desconocido" } else { c }
+            if c.is_empty() {
+                "Desconocido"
+            } else {
+                c
+            }
         };
 
         let cover_path = track.cover_path.as_deref().filter(|p| !p.is_empty());
@@ -634,7 +659,10 @@ impl MusicDatabase {
 
     /// De los `youtube_ids` dados, los que tienen letra guardada. Una consulta
     /// por lote, sin leer el texto de las letras.
-    pub fn ids_with_lyrics<'a>(&self, youtube_ids: impl IntoIterator<Item = &'a str>) -> Result<HashSet<String>> {
+    pub fn ids_with_lyrics<'a>(
+        &self,
+        youtube_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
         let ids: Vec<&str> = youtube_ids.into_iter().collect();
         let mut found = HashSet::new();
         if ids.is_empty() {
@@ -647,7 +675,9 @@ impl MusicDatabase {
                 "SELECT youtube_id FROM canciones WHERE youtube_id IN ({placeholders}) AND letra_lrc IS NOT NULL AND letra_lrc <> '';"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
             for row in rows {
                 found.insert(row?);
             }
@@ -666,7 +696,10 @@ impl MusicDatabase {
                 params![letra, youtube_id],
             )?;
             if updated > 0 {
-                conn.execute("DELETE FROM letras_cache WHERE youtube_id = ?1;", params![youtube_id])?;
+                conn.execute(
+                    "DELETE FROM letras_cache WHERE youtube_id = ?1;",
+                    params![youtube_id],
+                )?;
                 return Ok(());
             }
         }
@@ -684,7 +717,10 @@ impl MusicDatabase {
             "UPDATE canciones SET letra_lrc = NULL WHERE youtube_id = ?1;",
             params![youtube_id],
         )?;
-        conn.execute("DELETE FROM letras_cache WHERE youtube_id = ?1;", params![youtube_id])?;
+        conn.execute(
+            "DELETE FROM letras_cache WHERE youtube_id = ?1;",
+            params![youtube_id],
+        )?;
         Ok(())
     }
 
@@ -817,9 +853,8 @@ impl MusicDatabase {
         let (affected, cover_path) = {
             let conn = self.conn.lock_safe();
             let affected: Vec<i64> = {
-                let mut stmt = conn.prepare(
-                    "SELECT playlist_id FROM playlist_canciones WHERE cancion_id = ?1;",
-                )?;
+                let mut stmt = conn
+                    .prepare("SELECT playlist_id FROM playlist_canciones WHERE cancion_id = ?1;")?;
                 let rows = stmt
                     .query_map(params![song_id], |r| r.get(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -849,7 +884,10 @@ impl MusicDatabase {
             bail!("El nombre de la playlist no puede estar vacio.");
         }
         let conn = self.conn.lock_safe();
-        conn.execute("INSERT INTO playlists (nombre) VALUES (?1);", params![clean])?;
+        conn.execute(
+            "INSERT INTO playlists (nombre) VALUES (?1);",
+            params![clean],
+        )?;
         let id = conn.last_insert_rowid();
         let pl = conn.query_row(
             "SELECT id, nombre, offline, pinned, orden, creada_en, cover_path FROM playlists WHERE id = ?1;",
@@ -1062,7 +1100,8 @@ impl MusicDatabase {
         let mut conn = self.conn.lock_safe();
         let tx = conn.transaction()?;
         let current: Vec<i64> = {
-            let mut stmt = tx.prepare("SELECT cancion_id FROM playlist_canciones WHERE playlist_id = ?1;")?;
+            let mut stmt =
+                tx.prepare("SELECT cancion_id FROM playlist_canciones WHERE playlist_id = ?1;")?;
             let rows = stmt.query_map(params![playlist_id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -1087,9 +1126,11 @@ impl MusicDatabase {
         let query = search_query.trim();
         let conn = self.reader.lock_safe();
         let sort = conn
-            .query_row("SELECT orden FROM playlists WHERE id = ?1;", params![playlist_id], |r| {
-                r.get::<_, String>(0)
-            })
+            .query_row(
+                "SELECT orden FROM playlists WHERE id = ?1;",
+                params![playlist_id],
+                |r| r.get::<_, String>(0),
+            )
             .optional()?
             .map(|k| PlaylistSort::from_key(&k))
             .unwrap_or_default();
@@ -1132,7 +1173,9 @@ impl MusicDatabase {
             "#
         );
         let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>("playlist_id")?, Self::row_to_track(r)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>("playlist_id")?, Self::row_to_track(r)?))
+        })?;
         let mut out = HashMap::new();
         for row in rows {
             let (pl_id, track) = row?;
@@ -1345,31 +1388,43 @@ mod tests {
         assert_eq!(db.get_playlist_songs(pl.id, "").unwrap().len(), 1);
 
         assert!(db.ids_with_lyrics(["abc12345678"]).unwrap().is_empty());
-        db.save_song_lyrics("abc12345678", "[00:01.00] hola").unwrap();
+        db.save_song_lyrics("abc12345678", "[00:01.00] hola")
+            .unwrap();
         // Fuera de la biblioteca tambien se recuerda, incluso que no tiene letra.
         db.save_song_lyrics("radio123456", "").unwrap();
         assert!(db.lyrics_known_missing("radio123456").unwrap());
         assert_eq!(db.get_song_lyrics("radio123456").unwrap(), None);
-        db.save_song_lyrics("radio123456", "[00:01.00] radio").unwrap();
+        db.save_song_lyrics("radio123456", "[00:01.00] radio")
+            .unwrap();
         assert!(!db.lyrics_known_missing("radio123456").unwrap());
-        assert_eq!(db.get_song_lyrics("radio123456").unwrap().as_deref(), Some("[00:01.00] radio"));
+        assert_eq!(
+            db.get_song_lyrics("radio123456").unwrap().as_deref(),
+            Some("[00:01.00] radio")
+        );
         db.clear_song_lyrics("radio123456").unwrap();
         assert_eq!(db.get_song_lyrics("radio123456").unwrap(), None);
         let with = db.ids_with_lyrics(["abc12345678", "zzz99999999"]).unwrap();
         assert_eq!(with.len(), 1);
         assert!(with.contains("abc12345678"));
 
-        db.set_song_cover("abc12345678", Some("/tmp/cover.jpg")).unwrap();
+        db.set_song_cover("abc12345678", Some("/tmp/cover.jpg"))
+            .unwrap();
         db.set_playlist_cover(pl.id, Some("/tmp/pl.jpg")).unwrap();
         let covers = db.custom_song_covers().unwrap();
-        assert_eq!(covers.get("abc12345678").map(String::as_str), Some("/tmp/cover.jpg"));
+        assert_eq!(
+            covers.get("abc12345678").map(String::as_str),
+            Some("/tmp/cover.jpg")
+        );
         let pl2 = db.get_playlist(pl.id).unwrap().unwrap();
         assert_eq!(pl2.cover_path.as_deref(), Some("/tmp/pl.jpg"));
         assert!(!pl2.pinned);
 
         // Renombrar, fijar y ordenar playlists
         let pl_b = db.create_playlist("Zeta").unwrap();
-        assert_eq!(db.rename_playlist(pl.id, "  Mis Favoritas  ").unwrap(), "Mis Favoritas");
+        assert_eq!(
+            db.rename_playlist(pl.id, "  Mis Favoritas  ").unwrap(),
+            "Mis Favoritas"
+        );
         assert!(db.rename_playlist(pl.id, "   ").is_err());
         db.set_playlist_pinned(pl_b.id, true).unwrap();
         let listed = db.list_playlists().unwrap();
@@ -1381,7 +1436,13 @@ mod tests {
         let ids: Vec<i64> = ["aaa11111111", "bbb22222222", "ccc33333333"]
             .iter()
             .map(|vid| {
-                let t = Track::new(*vid, *vid, "Artista", 100, format!("https://www.youtube.com/watch?v={vid}"));
+                let t = Track::new(
+                    *vid,
+                    *vid,
+                    "Artista",
+                    100,
+                    format!("https://www.youtube.com/watch?v={vid}"),
+                );
                 let saved = db.upsert_song(&t).unwrap();
                 db.add_song_to_playlist(pl.id, &saved).unwrap();
                 saved.id.unwrap()
@@ -1397,7 +1458,10 @@ mod tests {
 
         // Por defecto, las agregadas mas recientemente van primero; las del
         // mismo instante conservan el orden en que se agregaron
-        assert_eq!(db.get_playlist(pl.id).unwrap().unwrap().orden, PlaylistSort::Recent);
+        assert_eq!(
+            db.get_playlist(pl.id).unwrap().unwrap().orden,
+            PlaylistSort::Recent
+        );
         {
             let conn = db.conn.lock_safe();
             conn.execute(
@@ -1411,21 +1475,43 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(order_of(&db), ["bbb22222222", "aaa11111111", "ccc33333333", "abc12345678"]);
+        assert_eq!(
+            order_of(&db),
+            ["bbb22222222", "aaa11111111", "ccc33333333", "abc12345678"]
+        );
         db.set_playlist_sort(pl.id, PlaylistSort::Oldest).unwrap();
-        assert_eq!(order_of(&db), ["abc12345678", "aaa11111111", "ccc33333333", "bbb22222222"]);
+        assert_eq!(
+            order_of(&db),
+            ["abc12345678", "aaa11111111", "ccc33333333", "bbb22222222"]
+        );
         db.set_playlist_sort(pl.id, PlaylistSort::Title).unwrap();
-        assert_eq!(order_of(&db), ["aaa11111111", "bbb22222222", "ccc33333333", "abc12345678"]);
+        assert_eq!(
+            order_of(&db),
+            ["aaa11111111", "bbb22222222", "ccc33333333", "abc12345678"]
+        );
         db.set_playlist_sort(pl.id, PlaylistSort::Artist).unwrap();
-        assert_eq!(order_of(&db), ["aaa11111111", "bbb22222222", "ccc33333333", "abc12345678"]);
+        assert_eq!(
+            order_of(&db),
+            ["aaa11111111", "bbb22222222", "ccc33333333", "abc12345678"]
+        );
 
         db.set_playlist_sort(pl.id, PlaylistSort::Custom).unwrap();
-        assert_eq!(db.get_playlist(pl.id).unwrap().unwrap().orden, PlaylistSort::Custom);
-        db.set_playlist_order(pl.id, &[ids[2], saved.id.unwrap(), ids[0]]).unwrap();
+        assert_eq!(
+            db.get_playlist(pl.id).unwrap().unwrap().orden,
+            PlaylistSort::Custom
+        );
+        db.set_playlist_order(pl.id, &[ids[2], saved.id.unwrap(), ids[0]])
+            .unwrap();
         assert_eq!(order_of(&db), ["ccc33333333", "abc12345678", "aaa11111111"]);
 
         // Busqueda insensible a tildes y con comodines literales
-        let acento = Track::new("ddd44444444", "Canción de Prueba", "Árbol", 100, "https://www.youtube.com/watch?v=ddd44444444");
+        let acento = Track::new(
+            "ddd44444444",
+            "Canción de Prueba",
+            "Árbol",
+            100,
+            "https://www.youtube.com/watch?v=ddd44444444",
+        );
         db.upsert_song(&acento).unwrap();
         assert_eq!(db.get_all_songs("cancion").unwrap().len(), 1);
         assert_eq!(db.get_all_songs("ARBOL").unwrap().len(), 1);
@@ -1433,25 +1519,47 @@ mod tests {
         assert_eq!(db.get_all_songs("_").unwrap().len(), 0);
 
         // Los marcadores no pisan metadatos reales
-        let placeholder = Track::new("ddd44444444", "Sin titulo", "Desconocido", 0, "https://www.youtube.com/watch?v=ddd44444444");
+        let placeholder = Track::new(
+            "ddd44444444",
+            "Sin titulo",
+            "Desconocido",
+            0,
+            "https://www.youtube.com/watch?v=ddd44444444",
+        );
         let kept = db.upsert_song(&placeholder).unwrap();
         assert_eq!(kept.titulo, "Canción de Prueba");
         assert_eq!(kept.canal, "Árbol");
 
         // Primera cancion de cada playlist
         let firsts = db.playlist_first_tracks().unwrap();
-        assert_eq!(firsts.get(&pl.id).map(|t| t.youtube_id.as_str()), Some("ccc33333333"));
+        assert_eq!(
+            firsts.get(&pl.id).map(|t| t.youtube_id.as_str()),
+            Some("ccc33333333")
+        );
         assert!(!firsts.contains_key(&pl_b.id));
 
         // Lote: omite repetidas e invalidas, y la lectura ve lo recien escrito.
-        let nueva = Track::new("lote1234567", "Lote", "Canal", 10, "https://www.youtube.com/watch?v=lote1234567");
+        let nueva = Track::new(
+            "lote1234567",
+            "Lote",
+            "Canal",
+            10,
+            "https://www.youtube.com/watch?v=lote1234567",
+        );
         db.set_playlist_offline(pl_b.id, true).unwrap();
-        assert_eq!(db.add_songs_to_playlist(pl_b.id, &[nueva.clone(), bad.clone(), nueva]).unwrap(), 1);
+        assert_eq!(
+            db.add_songs_to_playlist(pl_b.id, &[nueva.clone(), bad.clone(), nueva])
+                .unwrap(),
+            1
+        );
         assert_eq!(db.get_playlist_songs(pl_b.id, "").unwrap().len(), 1);
         assert!(!db.get_playlist(pl_b.id).unwrap().unwrap().offline);
         let all = db.get_all_songs("").unwrap();
         let recent = db.recent_songs(2).unwrap();
-        assert_eq!(recent.iter().map(|t| t.id).collect::<Vec<_>>(), all.iter().take(2).map(|t| t.id).collect::<Vec<_>>());
+        assert_eq!(
+            recent.iter().map(|t| t.id).collect::<Vec<_>>(),
+            all.iter().take(2).map(|t| t.id).collect::<Vec<_>>()
+        );
 
         db.delete_playlist(pl_b.id).unwrap();
         assert!(db.get_playlist(pl_b.id).unwrap().is_none());
@@ -1460,7 +1568,11 @@ mod tests {
         // Reabrir no debe fallar: la migracion es idempotente.
         let db = MusicDatabase::new(tmp.clone()).unwrap();
         assert_eq!(
-            db.get_song_by_youtube_id("abc12345678").unwrap().unwrap().cover_path.as_deref(),
+            db.get_song_by_youtube_id("abc12345678")
+                .unwrap()
+                .unwrap()
+                .cover_path
+                .as_deref(),
             Some("/tmp/cover.jpg")
         );
 

@@ -7,7 +7,9 @@ impl FreePlayGui {
                 GuiEvent::MediaControl(cmd) => self.handle_media_control(cmd),
                 GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
                 GuiEvent::MemoryCleaned { before, after } => self.memory_cleaned(before, after),
-                GuiEvent::PaletteSongs { token, tracks } => self.palette_songs_loaded(token, tracks),
+                GuiEvent::PaletteSongs { token, tracks } => {
+                    self.palette_songs_loaded(token, tracks)
+                }
                 GuiEvent::TracksLoaded { token, tracks } => {
                     // La vista cambio mientras se leia: ese resultado ya no aplica.
                     if token == self.tracks_token {
@@ -15,7 +17,11 @@ impl FreePlayGui {
                         self.displayed_tracks = tracks;
                     }
                 }
-                GuiEvent::QueueLoaded { token, tracks, index } => {
+                GuiEvent::QueueLoaded {
+                    token,
+                    tracks,
+                    index,
+                } => {
                     if token == self.queue_token {
                         self.begin_radio_session(false);
                         if let Some(chosen) = self.player.set_queue_and_select(tracks, index) {
@@ -41,10 +47,16 @@ impl FreePlayGui {
                 }
                 GuiEvent::EngineLost { resume } => {
                     if resume && self.player.has_pending_resume() {
-                        self.notify("El motor de audio se cerró: reanudando la canción", ACCENT_CYAN);
+                        self.notify(
+                            "El motor de audio se cerró: reanudando la canción",
+                            ACCENT_CYAN,
+                        );
                         self.toggle_pause_or_resume();
                     } else {
-                        self.notify("El motor de audio se cerró: pulsa reproducir para continuar", ACCENT_RED);
+                        self.notify(
+                            "El motor de audio se cerró: pulsa reproducir para continuar",
+                            ACCENT_RED,
+                        );
                     }
                 }
                 GuiEvent::TrackFinished => {
@@ -92,10 +104,15 @@ impl FreePlayGui {
                     if token == self.search_token {
                         self.search_loading_more = false;
                         self.search_has_more = tracks.len() >= SEARCH_BLOCK;
-                        let seen: HashSet<String> =
-                            self.last_search_tracks.iter().map(|t| t.youtube_id.clone()).collect();
-                        let fresh: Vec<Track> =
-                            tracks.into_iter().filter(|t| !seen.contains(&t.youtube_id)).collect();
+                        let seen: HashSet<String> = self
+                            .last_search_tracks
+                            .iter()
+                            .map(|t| t.youtube_id.clone())
+                            .collect();
+                        let fresh: Vec<Track> = tracks
+                            .into_iter()
+                            .filter(|t| !seen.contains(&t.youtube_id))
+                            .collect();
                         if fresh.is_empty() {
                             self.search_has_more = false;
                         }
@@ -109,11 +126,17 @@ impl FreePlayGui {
                     if token == self.search_token {
                         self.search_loading_more = false;
                         self.search_has_more = false;
-                        self.notify(&format!("No se pudieron cargar mas resultados: {err}"), ACCENT_RED);
+                        self.notify(
+                            &format!("No se pudieron cargar mas resultados: {err}"),
+                            ACCENT_RED,
+                        );
                     }
                 }
                 GuiEvent::ImportProgress { done, total } => {
-                    self.notify(&format!("Buscando canciones en YouTube: {done}/{total}"), ACCENT_CYAN);
+                    self.notify(
+                        &format!("Buscando canciones en YouTube: {done}/{total}"),
+                        ACCENT_CYAN,
+                    );
                 }
                 GuiEvent::ImportDone {
                     playlist_id,
@@ -123,7 +146,8 @@ impl FreePlayGui {
                 } => {
                     self.import_busy = false;
                     self.refresh_playlists();
-                    let immersive = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+                    let immersive =
+                        matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
                     if !immersive {
                         if let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() {
                             self.load_playlist(&pl, "");

@@ -24,7 +24,14 @@ impl FreePlayGui {
         // Fondo ambiental
         {
             let p = ui.painter();
-            paint_gradient(p, full, darken(a0, 0.78), darken(a1, 0.55), darken(a1, 0.38), darken(a0, 0.28));
+            paint_gradient(
+                p,
+                full,
+                darken(a0, 0.78),
+                darken(a1, 0.55),
+                darken(a1, 0.38),
+                darken(a0, 0.28),
+            );
             paint_vertical_gradient(
                 p,
                 Rect::from_min_max(pos2(full.left(), full.center().y), full.max),
@@ -38,15 +45,27 @@ impl FreePlayGui {
         let mut close = false;
         let mut resync = false;
         ui.scope_builder(
-            UiBuilder::new().max_rect(top).layout(Layout::left_to_right(Align::Center)),
+            UiBuilder::new()
+                .max_rect(top)
+                .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                if icon_button(ui, Icon::Back, 32.0, Color32::from_white_alpha(200), Color32::WHITE)
-                    .on_hover_text("Volver")
-                    .clicked()
+                if icon_button(
+                    ui,
+                    Icon::Back,
+                    32.0,
+                    Color32::from_white_alpha(200),
+                    Color32::WHITE,
+                )
+                .on_hover_text("Volver")
+                .clicked()
                 {
                     close = true;
                 }
-                ui.label(RichText::new("Ahora suena").color(Color32::from_white_alpha(200)).size(13.5));
+                ui.label(
+                    RichText::new("Ahora suena")
+                        .color(Color32::from_white_alpha(200))
+                        .size(13.5),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if soft_button(ui, "Re-sincronizar", false, Color32::WHITE).clicked() {
                         resync = true;
@@ -97,23 +116,37 @@ impl FreePlayGui {
             pos2(full.right() - 36.0, full.bottom() - 20.0),
         );
         let gap = 40.0;
-        let body = if body.is_positive() { body } else { Rect::from_min_size(body.min, Vec2::ZERO) };
+        let body = if body.is_positive() {
+            body
+        } else {
+            Rect::from_min_size(body.min, Vec2::ZERO)
+        };
         // Si no caben dos columnas, la letra va debajo de la portada.
         let (left, right) = if body.width() >= 300.0 * 2.0 + gap {
             let left_w = (body.width() - gap) * 0.5;
             let left = Rect::from_min_size(body.min, vec2(left_w, body.height()));
-            (left, Rect::from_min_max(pos2(left.right() + gap, body.top()), body.max))
+            (
+                left,
+                Rect::from_min_max(pos2(left.right() + gap, body.top()), body.max),
+            )
         } else {
             let left_h = (body.height() * 0.55).max(0.0);
             let left = Rect::from_min_size(body.min, vec2(body.width(), left_h));
             let right_top = (left.bottom() + 12.0).min(body.bottom());
-            (left, Rect::from_min_max(pos2(body.left(), right_top), body.max))
+            (
+                left,
+                Rect::from_min_max(pos2(body.left(), right_top), body.max),
+            )
         };
 
-        let side = 280.0_f32.min(left.width() - 20.0).min(left.height() - 230.0).max(80.0);
+        let side = 280.0_f32
+            .min(left.width() - 20.0)
+            .min(left.height() - 230.0)
+            .max(80.0);
         let block_h = side + 220.0;
         let y0 = (left.center().y - block_h / 2.0).max(left.top());
-        let cover_rect = Rect::from_center_size(pos2(left.center().x, y0 + side / 2.0), Vec2::splat(side));
+        let cover_rect =
+            Rect::from_center_size(pos2(left.center().x, y0 + side / 2.0), Vec2::splat(side));
         {
             let p = ui.painter();
             // Halo suave que "respira" detras de la portada.
@@ -124,7 +157,10 @@ impl FreePlayGui {
             }
             soft_shadow(p, cover_rect, 14, 56, 180);
         }
-        let seed = cur.as_ref().map(|t| t.titulo.clone()).unwrap_or_else(|| "FreePlay".into());
+        let seed = cur
+            .as_ref()
+            .map(|t| t.titulo.clone())
+            .unwrap_or_else(|| "FreePlay".into());
         paint_cover(ui, cover_rect, art.as_ref(), 14, &seed);
 
         let ctrl_w = side.max(320.0).min(left.width()).max(1.0);
@@ -133,24 +169,55 @@ impl FreePlayGui {
             vec2(ctrl_w, 210.0),
         );
         ui.scope_builder(
-            UiBuilder::new().max_rect(ctrl).layout(Layout::top_down(Align::Center)),
+            UiBuilder::new()
+                .max_rect(ctrl)
+                .layout(Layout::top_down(Align::Center)),
             |ui| {
                 let (title, artist) = match &cur {
                     Some(t) => (t.titulo.clone(), t.canal.clone()),
-                    None => ("Nada reproduciéndose".to_string(), "Elige una canción para empezar".to_string()),
+                    None => (
+                        "Nada reproduciéndose".to_string(),
+                        "Elige una canción para empezar".to_string(),
+                    ),
                 };
-                ui.add(egui::Label::new(RichText::new(title).size(22.0).color(Color32::WHITE).strong()).truncate());
-                ui.add(egui::Label::new(RichText::new(artist).size(15.0).color(Color32::from_white_alpha(170))).truncate());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(22.0)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(artist)
+                            .size(15.0)
+                            .color(Color32::from_white_alpha(170)),
+                    )
+                    .truncate(),
+                );
                 ui.add_space(14.0);
                 self.progress_row(ui, ctrl_w, true);
                 ui.add_space(10.0);
-                ui.allocate_ui_with_layout(vec2(ctrl_w, 56.0), Layout::left_to_right(Align::Center), |ui| {
-                    let gap = 18.0;
-                    let total = 34.0 * 4.0 + 56.0 + gap * 4.0;
-                    ui.add_space(((ctrl_w - total) / 2.0).max(0.0));
-                    ui.spacing_mut().item_spacing.x = gap;
-                    self.transport_buttons(ui, 34.0, 56.0, Color32::WHITE, Color32::from_rgb(0x10, 0x10, 0x14), Color32::from_white_alpha(150));
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(ctrl_w, 56.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let gap = 18.0;
+                        let total = 34.0 * 4.0 + 56.0 + gap * 4.0;
+                        ui.add_space(((ctrl_w - total) / 2.0).max(0.0));
+                        ui.spacing_mut().item_spacing.x = gap;
+                        self.transport_buttons(
+                            ui,
+                            34.0,
+                            56.0,
+                            Color32::WHITE,
+                            Color32::from_rgb(0x10, 0x10, 0x14),
+                            Color32::from_white_alpha(150),
+                        );
+                    },
+                );
                 if let Some(tr) = cur.clone() {
                     ui.add_space(8.0);
                     if soft_button(ui, "+  Guardar en playlist", false, Color32::WHITE)
@@ -168,7 +235,8 @@ impl FreePlayGui {
             return;
         }
         if let Some(seek_to) = self.paint_immersive_lyrics(ui, right, smooth_track, lyrics_time) {
-            self.player.seek_to_seconds((seek_to - self.lyrics_offset_sec).max(0.0));
+            self.player
+                .seek_to_seconds((seek_to - self.lyrics_offset_sec).max(0.0));
         }
     }
 
@@ -258,10 +326,18 @@ impl FreePlayGui {
                         2 => 80,
                         _ => 58,
                     };
-                    let text = if line.text.trim().is_empty() { "• • •" } else { line.text.as_str() };
+                    let text = if line.text.trim().is_empty() {
+                        "• • •"
+                    } else {
+                        line.text.as_str()
+                    };
                     let mut job = egui::text::LayoutJob::default();
                     job.wrap.max_width = wrap_w;
-                    job.append(text, 0.0, egui::TextFormat::simple(font.clone(), Color32::from_white_alpha(alpha)));
+                    job.append(
+                        text,
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), Color32::from_white_alpha(alpha)),
+                    );
                     ui.fonts_mut(|f| f.layout_job(job))
                 })
                 .collect();
@@ -288,8 +364,16 @@ impl FreePlayGui {
                 job.wrap.max_width = wrap_w;
                 for (wi, w) in line.words.iter().enumerate() {
                     let sung = t >= w.start_sec;
-                    let col = if sung { Color32::WHITE } else { Color32::from_white_alpha(140) };
-                    let txt = if wi + 1 < line.words.len() { format!("{} ", w.text.trim()) } else { w.text.trim().to_string() };
+                    let col = if sung {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_white_alpha(140)
+                    };
+                    let txt = if wi + 1 < line.words.len() {
+                        format!("{} ", w.text.trim())
+                    } else {
+                        w.text.trim().to_string()
+                    };
                     job.append(&txt, 0.0, egui::TextFormat::simple(font.clone(), col));
                 }
                 active_galley = Some(ui.fonts_mut(|f| f.layout_job(job)));
@@ -314,9 +398,11 @@ impl FreePlayGui {
         } else {
             0.0
         };
-        let anim = ui
-            .ctx()
-            .animate_value_with_time(egui::Id::new("immersive_lyrics_scroll"), target, 0.45);
+        let anim = ui.ctx().animate_value_with_time(
+            egui::Id::new("immersive_lyrics_scroll"),
+            target,
+            0.45,
+        );
         let anchor = rect.top() + rect.height() * 0.40;
 
         let mut seek = None;
@@ -337,14 +423,22 @@ impl FreePlayGui {
             if hit.is_positive() {
                 let resp = ui.interact(hit, egui::Id::new(("lyric_line", i)), Sense::click());
                 if resp.hovered() {
-                    painter.rect_filled(line_rect, CornerRadius::same(8), Color32::from_white_alpha(10));
+                    painter.rect_filled(
+                        line_rect,
+                        CornerRadius::same(8),
+                        Color32::from_white_alpha(10),
+                    );
                 }
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     seek = Some(doc.lines[i].start_sec);
                 }
             }
             painter.add(
-                egui::epaint::TextShape::new(pos, galley.clone(), Color32::WHITE).with_opacity_factor(edge),
+                egui::epaint::TextShape::new(pos, galley.clone(), Color32::WHITE)
+                    .with_opacity_factor(edge),
             );
         }
         seek
@@ -362,17 +456,36 @@ impl FreePlayGui {
         smooth_pos: f64,
     ) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Visualizador").size(30.0).color(TEXT_PRIMARY).strong());
+            ui.label(
+                RichText::new("Visualizador")
+                    .size(30.0)
+                    .color(TEXT_PRIMARY)
+                    .strong(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.viz_state.color_mode == ColorMode::Solido
-                    && outline_button(ui, &format!("Tono: {}", self.viz_state.solid_preset.as_str())).clicked()
+                    && outline_button(
+                        ui,
+                        &format!("Tono: {}", self.viz_state.solid_preset.as_str()),
+                    )
+                    .clicked()
                 {
                     self.viz_state.solid_preset = self.viz_state.solid_preset.cycle();
                 }
-                if outline_button(ui, &format!("Color: {}", self.viz_state.color_mode.as_str())).clicked() {
+                if outline_button(
+                    ui,
+                    &format!("Color: {}", self.viz_state.color_mode.as_str()),
+                )
+                .clicked()
+                {
                     self.viz_state.color_mode = self.viz_state.color_mode.cycle();
                 }
-                if outline_button(ui, &format!("Forma: {}", self.viz_state.shape_mode.as_str())).clicked() {
+                if outline_button(
+                    ui,
+                    &format!("Forma: {}", self.viz_state.shape_mode.as_str()),
+                )
+                .clicked()
+                {
                     self.viz_state.shape_mode = self.viz_state.shape_mode.cycle();
                 }
             });

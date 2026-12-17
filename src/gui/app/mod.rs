@@ -10,42 +10,40 @@ use eframe::egui::{
 };
 use tokio::sync::mpsc;
 
-use crate::core::clock::unix_now;
+use crate::core::audio_fft::ColorMode;
 use crate::core::audio_fft::{AudioCaptureEngine, ShapeMode};
-use crate::core::memory::{format_bytes, release_free_memory, MemoryUsage};
-use crate::core::preferences::DesktopPreferences;
+use crate::core::clock::unix_now;
 use crate::core::covers::{
     fetch_youtube_cover, import_custom_cover, remove_custom_cover_file, upgrade_youtube_cover,
 };
-use crate::core::database::{
-    format_seconds, MusicDatabase, Playlist, PlaylistSort, Track,
-};
+use crate::core::database::{format_seconds, MusicDatabase, Playlist, PlaylistSort, Track};
+use crate::core::home::{self, HomeAlbum, HomeFeed};
+use crate::core::importer::{self, ImportSource, ImportedTracks};
 use crate::core::lyrics::{
     find_active_line_index, is_verified_lyrics_payload, parse_lyrics_payload, tag_verified_lyrics,
     LyricsDocument, LyricsService,
 };
+use crate::core::memory::{format_bytes, release_free_memory, MemoryUsage};
 use crate::core::player::{
     AudioPlayer, LoopMode, PlayerEvent, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS,
     EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
 };
-use crate::core::importer::{self, ImportSource, ImportedTracks};
-use crate::core::home::{self, HomeAlbum, HomeFeed};
-use crate::core::sync::LockExt;
-use crate::core::{net, share};
+use crate::core::preferences::DesktopPreferences;
 use crate::core::recommender::{
-    artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext, RecommenderSettings,
-    WeightMode, DIM_DESCRIPTIONS, DIM_NAMES, NUM_DIMS,
+    artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext,
+    RecommenderSettings, WeightMode, DIM_DESCRIPTIONS, DIM_NAMES, NUM_DIMS,
 };
-use crate::core::audio_fft::ColorMode;
+use crate::core::sync::LockExt;
 use crate::core::youtube::{
     is_youtube_url, rank_search_results, titulo_indica_letra, SearchCandidate, YouTubeService,
 };
+use crate::core::{net, share};
 use crate::gui::covers::{CoverArt, CoverCache};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
 use crate::gui::widgets::{
-    approach_color, darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon, paint_playing_bars,
-    paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button, soft_shadow,
-    thin_slider, trunc_galley, Icon,
+    approach_color, darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon,
+    paint_playing_bars, paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button,
+    soft_shadow, thin_slider, trunc_galley, Icon,
 };
 
 mod accent;
@@ -58,13 +56,13 @@ mod library;
 mod media_controls;
 mod memory;
 mod mini;
-mod notifications;
 mod modals;
 mod navigation;
+mod notifications;
 mod now_playing;
 mod palette;
-mod player_bar;
 mod playback;
+mod player_bar;
 mod search;
 mod settings;
 mod shortcuts;
@@ -76,11 +74,11 @@ use components::*;
 use media_controls::OsMediaControls;
 use memory::MemoryMonitor;
 use mini::{MiniPlayer, FULL_MIN_SIZE};
+use notifications::TrackNotifier;
 use palette::CommandPalette;
 use shortcuts::{ShortcutAction, SEARCH_FIELD_ID};
-use notifications::TrackNotifier;
-use tray::{SystemTray, TrayCommand};
 use theme::*;
+use tray::{SystemTray, TrayCommand};
 
 const ROW_H: f32 = 58.0;
 /// Lado de la portada en la barra del reproductor.
@@ -195,7 +193,9 @@ enum PlaylistAction {
 enum GuiEvent {
     TrackFinished,
     /// mpv se cerro y ya se relanzo (o se esta intentando).
-    EngineLost { resume: bool },
+    EngineLost {
+        resume: bool,
+    },
     /// mpv no pudo reproducir la pista (archivo danado, URL caducada...).
     PlaybackFailed {
         track: Track,
@@ -483,17 +483,17 @@ impl FreePlayGui {
         let player = Arc::new(AudioPlayer::new(Arc::new(move |ev| {
             let _ = ev_tx.send(match ev {
                 PlayerEvent::TrackFinished => GuiEvent::TrackFinished,
-                PlayerEvent::PlaybackError { track, message } => {
-                    GuiEvent::PlaybackFailed { track: *track, message }
-                }
+                PlayerEvent::PlaybackError { track, message } => GuiEvent::PlaybackFailed {
+                    track: *track,
+                    message,
+                },
                 PlayerEvent::EngineLost { resume } => GuiEvent::EngineLost { resume },
             });
         }))?);
 
         let act_player = player.clone();
-        let audio_engine = AudioCaptureEngine::new(Arc::new(move || {
-            act_player.get_audio_activity()
-        }));
+        let audio_engine =
+            AudioCaptureEngine::new(Arc::new(move || act_player.get_audio_activity()));
 
         let cached_status = player.get_status();
         let covers = CoverCache::new(rt.clone());
@@ -628,7 +628,8 @@ impl FreePlayGui {
     /// El visualizador muestra el espectro (el karaoke no usa la captura).
     fn spectrum_view(&self) -> bool {
         self.mini.is_none()
-            && self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke
+            && self.active_view == ViewKind::Visualizer
+            && self.viz_state.shape_mode != ShapeMode::Karaoke
     }
 
     /// Captura audio solo mientras el espectro esta a la vista y hay musica en
@@ -640,7 +641,9 @@ impl FreePlayGui {
         // Entre canciones (cargando) se mantiene un poco, para no reiniciar
         // `parec`; al acabar la cola se detiene.
         let active = !self.cached_status.is_paused
-            && self.last_playing.is_some_and(|at| at.elapsed() < CAPTURE_GRACE);
+            && self
+                .last_playing
+                .is_some_and(|at| at.elapsed() < CAPTURE_GRACE);
         if self.spectrum_view() && active && !self.window_invisible(ctx) {
             self.audio_engine.start();
         } else {
@@ -659,12 +662,17 @@ impl FreePlayGui {
     /// indicada (tras guardar o borrar canciones).
     fn refresh_visible_collection(&mut self, changed_playlist: Option<i64>) {
         match self.active_view {
-            ViewKind::Library => self.load_tracks(true, |db| db.get_all_songs("").unwrap_or_default()),
+            ViewKind::Library => {
+                self.load_tracks(true, |db| db.get_all_songs("").unwrap_or_default())
+            }
             ViewKind::Explore => self.load_home(),
             ViewKind::Playlist => {
-                let same = changed_playlist.is_none() || self.active_playlist_id == changed_playlist;
+                let same =
+                    changed_playlist.is_none() || self.active_playlist_id == changed_playlist;
                 if let (true, Some(id)) = (same, self.active_playlist_id) {
-                    self.load_tracks(true, move |db| db.get_playlist_songs(id, "").unwrap_or_default());
+                    self.load_tracks(true, move |db| {
+                        db.get_playlist_songs(id, "").unwrap_or_default()
+                    });
                 }
             }
             _ => {}
@@ -713,7 +721,9 @@ impl FreePlayGui {
         self.active_playlist_id = None;
         self.active_playlist_name.clear();
         let filter = filter.to_string();
-        self.load_tracks(same, move |db| db.get_all_songs(&filter).unwrap_or_default());
+        self.load_tracks(same, move |db| {
+            db.get_all_songs(&filter).unwrap_or_default()
+        });
     }
 
     fn load_playlist(&mut self, pl: &Playlist, filter: &str) {
@@ -722,7 +732,9 @@ impl FreePlayGui {
         self.active_playlist_id = Some(pl.id);
         self.active_playlist_name = pl.nombre.clone();
         let (id, filter) = (pl.id, filter.to_string());
-        self.load_tracks(same, move |db| db.get_playlist_songs(id, &filter).unwrap_or_default());
+        self.load_tracks(same, move |db| {
+            db.get_playlist_songs(id, &filter).unwrap_or_default()
+        });
     }
 
     fn load_queue(&mut self) {
@@ -743,7 +755,9 @@ impl FreePlayGui {
 
     /// Guarda la sesion en segundo plano para no bloquear la interfaz.
     fn save_session(&mut self) {
-        let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
+        let state = self
+            .player
+            .session_state(self.auto_radio_enabled, net::is_offline());
         self.rt.spawn_blocking(self.db.session_writer(state));
         self.last_session_save = Instant::now();
         self.eq_save_pending = false;
@@ -755,10 +769,8 @@ impl FreePlayGui {
         };
         net::set_offline(data.offline_mode);
         self.player.set_volume_and_mute(data.volume, data.muted);
-        self.player.set_shuffle_and_loop(
-            data.shuffle,
-            LoopMode::from_str_lossy(&data.loop_mode),
-        );
+        self.player
+            .set_shuffle_and_loop(data.shuffle, LoopMode::from_str_lossy(&data.loop_mode));
         if data.eq_gains.len() == 5 {
             let gains = [
                 data.eq_gains[0],
@@ -832,8 +844,8 @@ impl FreePlayGui {
             }
             return;
         }
-        let animated_view =
-            self.mini.is_none() && matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+        let animated_view = self.mini.is_none()
+            && matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
         // Al pausar, las barras terminan de caer antes de dejar de repintar.
         let settling = self.spectrum_view() && !self.viz_state.physics.is_settled();
         if (playing && animated_view) || settling {
@@ -888,7 +900,9 @@ impl eframe::App for FreePlayGui {
         }
         playback::save_pending_settings(&self.rec_to_save, &self.db.recommender_settings_path());
         // Al salir se escribe en este hilo: el runtime puede cerrarse antes.
-        let state = self.player.session_state(self.auto_radio_enabled, net::is_offline());
+        let state = self
+            .player
+            .session_state(self.auto_radio_enabled, net::is_offline());
         (self.db.session_writer(state))();
         self.audio_engine.stop();
         self.player.shutdown();
@@ -898,7 +912,9 @@ impl eframe::App for FreePlayGui {
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
 
 fn decode_logo() -> Option<image::RgbaImage> {
-    image::load_from_memory(LOGO_PNG).ok().map(|img| img.to_rgba8())
+    image::load_from_memory(LOGO_PNG)
+        .ok()
+        .map(|img| img.to_rgba8())
 }
 
 pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<()> {
@@ -935,7 +951,11 @@ pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Res
             if let Some(img) = logo {
                 let size = [img.width() as usize, img.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                app.logo = Some(cc.egui_ctx.load_texture("app_logo", color, egui::TextureOptions::LINEAR));
+                app.logo = Some(cc.egui_ctx.load_texture(
+                    "app_logo",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
             }
             Ok(Box::new(app))
         }),

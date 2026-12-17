@@ -147,7 +147,11 @@ pub fn rgb_to_hsv((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
     } else {
         ((r - g) / delta + 4.0) / 6.0
     };
-    let s = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    let s = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
     (h, s, max)
 }
 
@@ -183,13 +187,21 @@ pub fn resolve_spectrum_rgb(
     now_t: f32,
     snap: &SpectrumSnapshot,
 ) -> (u8, u8, u8) {
-    let SpectrumColors { mode: color_mode, solid: solid_preset, cover } = colors;
+    let SpectrumColors {
+        mode: color_mode,
+        solid: solid_preset,
+        cover,
+    } = colors;
     match color_mode {
         ColorMode::Portada => {
             // Graves con el color principal, agudos con el secundario; la
             // energia de cada banda la acerca al blanco.
             let base = mix_rgb(vivid_rgb(cover[0]), vivid_rgb(cover[1]), freq_ratio);
-            mix_rgb(base, (255, 255, 255), energy.clamp(0.0, 1.0).powf(1.6) * 0.45)
+            mix_rgb(
+                base,
+                (255, 255, 255),
+                energy.clamp(0.0, 1.0).powf(1.6) * 0.45,
+            )
         }
         ColorMode::Solido => solid_preset.rgb(),
         ColorMode::Rgb => {
@@ -200,10 +212,18 @@ pub fn resolve_spectrum_rgb(
         ColorMode::Frecuencias => {
             if freq_ratio < 0.30 {
                 let boost = energy.max(snap.bass).min(1.0);
-                (255, (20.0 + 45.0 * (1.0 - boost)) as u8, (95.0 + 125.0 * boost) as u8)
+                (
+                    255,
+                    (20.0 + 45.0 * (1.0 - boost)) as u8,
+                    (95.0 + 125.0 * boost) as u8,
+                )
             } else if freq_ratio < 0.68 {
                 let boost = energy.max(snap.mids).min(1.0);
-                (255, (125.0 + 115.0 * boost) as u8, (15.0 + 45.0 * boost) as u8)
+                (
+                    255,
+                    (125.0 + 115.0 * boost) as u8,
+                    (15.0 + 45.0 * boost) as u8,
+                )
             } else {
                 let boost = energy.max(snap.highs).min(1.0);
                 (
@@ -441,7 +461,10 @@ fn discover_monitor_sources() -> Vec<String> {
     if let Some(def) = default_monitor_source() {
         candidates.push(def);
     }
-    if let Ok(out) = Command::new("pactl").args(["list", "short", "sources"]).output() {
+    if let Ok(out) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+    {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             for line in txt.lines() {
@@ -784,8 +807,14 @@ mod tests {
         assert!(base.smooth_bands[0] > 0.2 && base.smooth_bands[0] < 0.9);
         for fps in [30, 120, 240, 1000] {
             let p = after_fall(fps, 0.2);
-            assert!((p.smooth_bands[0] - base.smooth_bands[0]).abs() < 0.04, "{fps} FPS");
-            assert!((p.peak_caps[0] - base.peak_caps[0]).abs() < 0.01, "{fps} FPS");
+            assert!(
+                (p.smooth_bands[0] - base.smooth_bands[0]).abs() < 0.04,
+                "{fps} FPS"
+            );
+            assert!(
+                (p.peak_caps[0] - base.peak_caps[0]).abs() < 0.01,
+                "{fps} FPS"
+            );
             assert!((p.smooth_bass - base.smooth_bass).abs() < 0.01, "{fps} FPS");
         }
     }
@@ -829,7 +858,11 @@ mod tests {
     fn modo_portada_va_del_color_principal_al_secundario() {
         let snap = SpectrumSnapshot::default();
         let cover = [(200, 20, 20), (20, 20, 200)];
-        let colors = SpectrumColors { mode: ColorMode::Portada, solid: SolidColorPreset::Lavanda, cover };
+        let colors = SpectrumColors {
+            mode: ColorMode::Portada,
+            solid: SolidColorPreset::Lavanda,
+            cover,
+        };
         let lo = resolve_spectrum_rgb(colors, 0.0, 0.0, 0.0, 0.0, &snap);
         let hi = resolve_spectrum_rgb(colors, 1.0, 0.0, 1.0, 0.0, &snap);
         assert!(lo.0 > lo.2, "graves rojos: {lo:?}");

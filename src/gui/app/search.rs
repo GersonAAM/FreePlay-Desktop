@@ -24,7 +24,9 @@ impl FreePlayGui {
         let tx = self.tx.clone();
         let task = self.rt.spawn(async move {
             let result = if is_youtube_url(&q) {
-                yt.search_or_extract(&q, SEARCH_BLOCK).await.map(|(label, tracks)| (label, tracks, None))
+                yt.search_or_extract(&q, SEARCH_BLOCK)
+                    .await
+                    .map(|(label, tracks)| (label, tracks, None))
             } else {
                 match yt.search_candidates(&q, 0, SEARCH_BLOCK).await {
                     Ok(cands) => {
@@ -47,7 +49,10 @@ impl FreePlayGui {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::SearchError { token, err: e.to_string() });
+                    let _ = tx.send(GuiEvent::SearchError {
+                        token,
+                        err: e.to_string(),
+                    });
                 }
             }
         });
@@ -80,7 +85,10 @@ impl FreePlayGui {
                     let _ = tx.send(GuiEvent::SearchMore { token, tracks });
                 }
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::SearchMoreError { token, err: e.to_string() });
+                    let _ = tx.send(GuiEvent::SearchMoreError {
+                        token,
+                        err: e.to_string(),
+                    });
                 }
             }
         });
@@ -98,7 +106,10 @@ impl FreePlayGui {
         };
         // Un codigo de FreePlay se lee sin conexion; los enlaces necesitan red.
         if net::is_offline() && source != ImportSource::FreePlay {
-            self.notify("Desactiva el modo sin conexión para importar enlaces", ACCENT_CYAN);
+            self.notify(
+                "Desactiva el modo sin conexión para importar enlaces",
+                ACCENT_CYAN,
+            );
             return;
         }
         self.import_busy = true;
@@ -128,7 +139,11 @@ impl FreePlayGui {
                         let sem = sem.clone();
                         set.spawn(async move {
                             let _permit = sem.acquire_owned().await.ok();
-                            (idx, yt.find_best_match(&ext.artist, &ext.title, ext.duration_secs).await)
+                            (
+                                idx,
+                                yt.find_best_match(&ext.artist, &ext.title, ext.duration_secs)
+                                    .await,
+                            )
                         });
                     }
                     let mut out = vec![None; total];
@@ -172,7 +187,9 @@ impl FreePlayGui {
             let (pl, added) = match saved {
                 Ok(saved) => saved,
                 Err(e) => {
-                    let _ = tx.send(GuiEvent::ImportError(format!("No se pudo crear la playlist: {e}")));
+                    let _ = tx.send(GuiEvent::ImportError(format!(
+                        "No se pudo crear la playlist: {e}"
+                    )));
                     return;
                 }
             };
@@ -187,7 +204,11 @@ impl FreePlayGui {
 }
 
 /// Crea la playlist importada con sus canciones y devuelve cuantas se agregaron.
-fn save_imported_playlist(db: &MusicDatabase, base: &str, tracks: &[Track]) -> Result<(Playlist, usize)> {
+fn save_imported_playlist(
+    db: &MusicDatabase,
+    base: &str,
+    tracks: &[Track],
+) -> Result<(Playlist, usize)> {
     // El nombre de playlist es unico: si ya existe, se numera.
     let existing: HashSet<String> = db
         .list_playlists()

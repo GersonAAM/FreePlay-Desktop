@@ -3,11 +3,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::epaint::{PathShape, PathStroke};
-use eframe::egui::{Align2, Color32, CornerRadius, FontId, Galley, Painter, Pos2, Rect, Stroke, Ui, Vec2};
+use eframe::egui::{
+    Align2, Color32, CornerRadius, FontId, Galley, Painter, Pos2, Rect, Stroke, Ui, Vec2,
+};
 
 use crate::core::audio_fft::{
-    hsv_to_rgb, resolve_spectrum_rgb, vivid_rgb, ColorMode, SpectrumColors, ShapeMode, SolidColorPreset, SpectrumPhysics,
-    SpectrumSnapshot, NUM_BANDS,
+    hsv_to_rgb, resolve_spectrum_rgb, vivid_rgb, ColorMode, ShapeMode, SolidColorPreset,
+    SpectrumColors, SpectrumPhysics, SpectrumSnapshot, NUM_BANDS,
 };
 use crate::core::database::Track;
 use crate::core::lyrics::{find_active_line_index, LyricWord, LyricsDocument};
@@ -29,7 +31,10 @@ impl Default for GuiVisualizerState {
             color_mode: ColorMode::Portada,
             solid_preset: SolidColorPreset::Lavanda,
             physics: SpectrumPhysics::default(),
-            cover: [Color32::from_rgb(0x4a, 0x14, 0x60), Color32::from_rgb(0x20, 0x06, 0x2d)],
+            cover: [
+                Color32::from_rgb(0x4a, 0x14, 0x60),
+                Color32::from_rgb(0x20, 0x06, 0x2d),
+            ],
             last_step: None,
         }
     }
@@ -40,7 +45,9 @@ impl GuiVisualizerState {
     /// para que no salte al volver a la vista.
     pub fn advance(&mut self, snap: &SpectrumSnapshot) {
         let now = Instant::now();
-        let dt = self.last_step.map_or(1.0 / 60.0, |at| (now - at).as_secs_f32().min(0.1));
+        let dt = self
+            .last_step
+            .map_or(1.0 / 60.0, |at| (now - at).as_secs_f32().min(0.1));
         self.last_step = Some(now);
         self.physics.step(snap, dt);
     }
@@ -152,23 +159,14 @@ fn paint_symmetric_bars(
         let peak = lerp_band(&state.physics.peak_caps, u);
         let pos_ratio = (b_idx as f32) / ((total_bars - 1) as f32);
 
-        let (r, g, b) = resolve_spectrum_rgb(
-            state.colors(),
-            u,
-            val,
-            pos_ratio,
-            now_t,
-            snap,
-        );
+        let (r, g, b) = resolve_spectrum_rgb(state.colors(), u, val, pos_ratio, now_t, snap);
         let color = Color32::from_rgb(r, g, b);
         let dim_color = Color32::from_rgba_unmultiplied(r, g, b, 130);
 
         let x = start_x + (b_idx as f32) * step;
         let bar_h = (val * avail_h).max(2.0);
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(x, base_y - bar_h),
-            Pos2::new(x + bar_w, base_y),
-        );
+        let bar_rect =
+            Rect::from_min_max(Pos2::new(x, base_y - bar_h), Pos2::new(x + bar_w, base_y));
         painter.rect_filled(bar_rect, CornerRadius::same(2), color);
 
         let peak_y = base_y - (peak * avail_h).max(2.0) - 3.0;
@@ -218,14 +216,8 @@ fn paint_circle_wave(
         let p_out = center + Vec2::new(r_outer * cos_t, r_outer * sin_t);
         let p_in = center + Vec2::new(r_inner * cos_t, r_inner * sin_t);
 
-        let (r, g, b) = resolve_spectrum_rgb(
-            state.colors(),
-            u_sym,
-            radial_e,
-            angle_norm,
-            now_t,
-            snap,
-        );
+        let (r, g, b) =
+            resolve_spectrum_rgb(state.colors(), u_sym, radial_e, angle_norm, now_t, snap);
         let col = Color32::from_rgb(r, g, b);
 
         outer_pts.push(p_out);
@@ -261,7 +253,11 @@ const KARAOKE_ROW_H: f32 = 28.0;
 /// Texto sin color propio: se elige al pintar, asi que cambiar de color no
 /// obliga a maquetarlo de nuevo.
 fn plain_galley(painter: &Painter, text: &str, size: f32) -> Arc<Galley> {
-    painter.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::PLACEHOLDER)
+    painter.layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    )
 }
 
 /// Reparte las palabras en renglones que quepan en `max_w`.
@@ -291,7 +287,11 @@ pub fn paint_karaoke_lyrics(
     colors: SpectrumColors,
     now_t: f32,
 ) {
-    let SpectrumColors { mode: color_mode, solid: solid_preset, cover } = colors;
+    let SpectrumColors {
+        mode: color_mode,
+        solid: solid_preset,
+        cover,
+    } = colors;
     let center = rect.center();
     let Some(track) = track else {
         painter.text(

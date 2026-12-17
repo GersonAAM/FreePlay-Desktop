@@ -8,14 +8,19 @@ impl FreePlayGui {
     pub(super) fn reload_settings_lists(&mut self) {
         let (db, tx) = (self.db.clone(), self.tx.clone());
         self.rt.spawn_blocking(move || {
-            let _ = tx.send(GuiEvent::OfflineSongsLoaded(db.offline_songs().unwrap_or_default()));
+            let _ = tx.send(GuiEvent::OfflineSongsLoaded(
+                db.offline_songs().unwrap_or_default(),
+            ));
         });
         self.refresh_playlists();
     }
 
     /// Portada de una cancion para pintarla a `side` puntos por lado.
     pub(super) fn cover_for(&mut self, track: &Track, side: f32) -> Option<CoverArt> {
-        let custom = self.custom_song_covers.get(&track.youtube_id).map(String::as_str);
+        let custom = self
+            .custom_song_covers
+            .get(&track.youtube_id)
+            .map(String::as_str);
         self.covers.for_track(track, custom, side)
     }
 
@@ -29,7 +34,10 @@ impl FreePlayGui {
             return Some(art);
         }
         let first = self.playlist_first_track.get(&playlist_id)?;
-        let custom = self.custom_song_covers.get(&first.youtube_id).map(String::as_str);
+        let custom = self
+            .custom_song_covers
+            .get(&first.youtube_id)
+            .map(String::as_str);
         self.covers.for_track(first, custom, side)
     }
 
@@ -118,7 +126,9 @@ impl FreePlayGui {
         };
         match self.db.delete_song(song_id) {
             Ok(cover) => {
-                if let Some(path) = cover.or_else(|| self.custom_song_covers.get(&track.youtube_id).cloned()) {
+                if let Some(path) =
+                    cover.or_else(|| self.custom_song_covers.get(&track.youtube_id).cloned())
+                {
                     self.covers.invalidate(&path);
                     remove_custom_cover_file(&path);
                 }
@@ -127,7 +137,10 @@ impl FreePlayGui {
                 self.reload_custom_covers();
                 self.refresh_playlists();
                 self.refresh_visible_collection(None);
-                self.notify(&format!("'{}' eliminada de la biblioteca", track.titulo), ACCENT_CYAN);
+                self.notify(
+                    &format!("'{}' eliminada de la biblioteca", track.titulo),
+                    ACCENT_CYAN,
+                );
             }
             Err(e) => self.notify(&format!("No se pudo eliminar: {e}"), ACCENT_RED),
         }

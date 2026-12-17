@@ -50,7 +50,6 @@ const TASA_APRENDIZAJE: f64 = 0.05;
 const PESO_MIN: f64 = 0.05;
 const PESO_MAX: f64 = 0.90;
 
-
 // ---------------------------------------------------------------------------
 // Configuracion
 // ---------------------------------------------------------------------------
@@ -94,7 +93,12 @@ pub struct RecommenderSettings {
 
 impl Default for RecommenderSettings {
     fn default() -> Self {
-        let d = |w: f64| DimSetting { active: true, locked: false, weight: w, configured: w };
+        let d = |w: f64| DimSetting {
+            active: true,
+            locked: false,
+            weight: w,
+            configured: w,
+        };
         Self {
             mode: WeightMode::Automatico,
             dims: [d(30.0), d(20.0), d(20.0), d(15.0), d(15.0)],
@@ -123,7 +127,11 @@ impl RecommenderSettings {
     }
 
     fn active_sum(&self) -> f64 {
-        self.dims.iter().filter(|d| d.active).map(|d| d.weight.max(0.0)).sum()
+        self.dims
+            .iter()
+            .filter(|d| d.active)
+            .map(|d| d.weight.max(0.0))
+            .sum()
     }
 
     /// Porcentaje real (0..1) con que pesa cada dimension: `w_i / Σ w_activos`.
@@ -137,7 +145,12 @@ impl RecommenderSettings {
 
     /// Porcentaje que tendria la dimension con los valores que fijo el usuario.
     pub fn configured_share(&self, i: usize) -> f64 {
-        let sum: f64 = self.dims.iter().filter(|d| d.active).map(|d| d.configured.max(0.0)).sum();
+        let sum: f64 = self
+            .dims
+            .iter()
+            .filter(|d| d.active)
+            .map(|d| d.configured.max(0.0))
+            .sum();
         if !self.dims[i].active || sum <= 0.0 {
             return 0.0;
         }
@@ -179,10 +192,15 @@ impl RecommenderSettings {
         }
         let mean = active.iter().map(|&i| scores[i]).sum::<f64>() / active.len() as f64;
         for &i in &learnable {
-            share[i] = (share[i] + TASA_APRENDIZAJE * reward * (scores[i] - mean)).clamp(PESO_MIN, PESO_MAX);
+            share[i] = (share[i] + TASA_APRENDIZAJE * reward * (scores[i] - mean))
+                .clamp(PESO_MIN, PESO_MAX);
         }
 
-        let fixed: f64 = active.iter().filter(|i| !learnable.contains(i)).map(|&i| share[i]).sum();
+        let fixed: f64 = active
+            .iter()
+            .filter(|i| !learnable.contains(i))
+            .map(|&i| share[i])
+            .sum();
         redistribute(&mut share, &learnable, (1.0 - fixed).max(0.0));
         for &i in &active {
             self.dims[i].weight = share[i] * 100.0;
@@ -216,14 +234,22 @@ fn redistribute(share: &mut [f64; NUM_DIMS], idx: &[usize], budget: f64) {
             return;
         }
         let scale = budget / total;
-        let low: Vec<usize> = free.iter().copied().filter(|&i| share[i].max(0.0) * scale < floor).collect();
+        let low: Vec<usize> = free
+            .iter()
+            .copied()
+            .filter(|&i| share[i].max(0.0) * scale < floor)
+            .collect();
         let fixed = if !low.is_empty() {
             for &i in &low {
                 share[i] = floor;
             }
             low
         } else {
-            let high: Vec<usize> = free.iter().copied().filter(|&i| share[i] * scale > ceil).collect();
+            let high: Vec<usize> = free
+                .iter()
+                .copied()
+                .filter(|&i| share[i] * scale > ceil)
+                .collect();
             if high.is_empty() {
                 for &i in &free {
                     share[i] *= scale;
@@ -305,7 +331,14 @@ pub struct ListeningStats {
 }
 
 impl ListeningStats {
-    pub fn add(&mut self, youtube_id: &str, artist: &str, played_at: f64, fraction: f64, seconds: f64) {
+    pub fn add(
+        &mut self,
+        youtube_id: &str,
+        artist: &str,
+        played_at: f64,
+        fraction: f64,
+        seconds: f64,
+    ) {
         let s = self.songs.entry(youtube_id.to_string()).or_default();
         s.plays += 1;
         s.last_played = s.last_played.max(played_at);
@@ -366,7 +399,11 @@ fn similitud(cand_artist: &str, seed_artist: &str, mix_pos: usize, mix_len: usiz
     } else {
         1.0 - mix_pos as f64 / (mix_len - 1) as f64
     };
-    let artist = if same_artist(cand_artist, seed_artist) { 1.0 } else { 0.0 };
+    let artist = if same_artist(cand_artist, seed_artist) {
+        1.0
+    } else {
+        0.0
+    };
     0.6 * pos_score + 0.4 * artist
 }
 
@@ -374,9 +411,16 @@ fn contexto(cand: &Track, cand_artist: &str, session: &[(String, u64)]) -> f64 {
     if session.is_empty() {
         return 0.5;
     }
-    let shared = session.iter().filter(|(a, _)| same_artist(a, cand_artist)).count();
+    let shared = session
+        .iter()
+        .filter(|(a, _)| same_artist(a, cand_artist))
+        .count();
     let artist_fit = (shared as f64 / 3.0).min(1.0);
-    let durations: Vec<f64> = session.iter().map(|(_, d)| *d as f64).filter(|d| *d > 0.0).collect();
+    let durations: Vec<f64> = session
+        .iter()
+        .map(|(_, d)| *d as f64)
+        .filter(|d| *d > 0.0)
+        .collect();
     let dur_fit = if durations.is_empty() || cand.duracion == 0 {
         0.5
     } else {
@@ -505,12 +549,24 @@ pub fn rank_recommendations(candidates: Vec<Track>, ctx: &RankContext<'_>) -> Ve
         .enumerate()
         .map(|(pos, track)| {
             let scores = score_dimensions(&track, pos, mix_len, &seed_artist, &session, ctx);
-            let last = ctx.stats.songs.get(&track.youtube_id).map(|s| s.last_played);
+            let last = ctx
+                .stats
+                .songs
+                .get(&track.youtube_id)
+                .map(|s| s.last_played);
             let score = combine(&scores, ctx.settings) * fatiga(last, ctx.now);
-            ScoredTrack { track, scores, score }
+            ScoredTrack {
+                track,
+                scores,
+                score,
+            }
         })
         .collect();
-    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     scored.truncate(TOP_DIVERSIDAD);
     diversify(scored, ctx.session)
 }
@@ -554,7 +610,13 @@ mod tests {
     use super::*;
 
     fn tr(id: &str, title: &str, channel: &str, dur: u64) -> Track {
-        Track::new(id, title, channel, dur, format!("https://www.youtube.com/watch?v={id}"))
+        Track::new(
+            id,
+            title,
+            channel,
+            dur,
+            format!("https://www.youtube.com/watch?v={id}"),
+        )
     }
 
     #[test]
@@ -577,16 +639,37 @@ mod tests {
 
     #[test]
     fn recompensas_por_evento() {
-        assert_eq!(reward_for(ListenEvent::Listened { fraction: 0.9, seconds: 200.0 }), 0.6);
-        assert_eq!(reward_for(ListenEvent::Listened { fraction: 0.5, seconds: 100.0 }), 0.1);
-        assert_eq!(reward_for(ListenEvent::Listened { fraction: 0.02, seconds: 5.0 }), -0.8);
+        assert_eq!(
+            reward_for(ListenEvent::Listened {
+                fraction: 0.9,
+                seconds: 200.0
+            }),
+            0.6
+        );
+        assert_eq!(
+            reward_for(ListenEvent::Listened {
+                fraction: 0.5,
+                seconds: 100.0
+            }),
+            0.1
+        );
+        assert_eq!(
+            reward_for(ListenEvent::Listened {
+                fraction: 0.02,
+                seconds: 5.0
+            }),
+            -0.8
+        );
         assert_eq!(reward_for(ListenEvent::LikeOrReplay), 1.0);
         assert_eq!(reward_for(ListenEvent::Dislike), -1.0);
     }
 
     #[test]
     fn aprendizaje_respeta_candados_y_suma_100() {
-        let mut s = RecommenderSettings { mode: WeightMode::Hibrido, ..Default::default() };
+        let mut s = RecommenderSettings {
+            mode: WeightMode::Hibrido,
+            ..Default::default()
+        };
         s.dims[DIM_NOVEDAD].locked = true;
         let locked_before = s.effective_share(DIM_NOVEDAD);
         let scores = [1.0, 0.2, 0.2, 0.2, 0.2];
@@ -604,13 +687,41 @@ mod tests {
 
     #[test]
     fn candados_altos_no_superan_100() {
-        let mut s = RecommenderSettings { mode: WeightMode::Hibrido, ..Default::default() };
+        let mut s = RecommenderSettings {
+            mode: WeightMode::Hibrido,
+            ..Default::default()
+        };
         s.dims = [
-            DimSetting { active: true, locked: true, weight: 95.0, configured: 95.0 },
-            DimSetting { active: true, locked: false, weight: 2.0, configured: 2.0 },
-            DimSetting { active: true, locked: false, weight: 1.0, configured: 1.0 },
-            DimSetting { active: true, locked: false, weight: 1.0, configured: 1.0 },
-            DimSetting { active: true, locked: false, weight: 1.0, configured: 1.0 },
+            DimSetting {
+                active: true,
+                locked: true,
+                weight: 95.0,
+                configured: 95.0,
+            },
+            DimSetting {
+                active: true,
+                locked: false,
+                weight: 2.0,
+                configured: 2.0,
+            },
+            DimSetting {
+                active: true,
+                locked: false,
+                weight: 1.0,
+                configured: 1.0,
+            },
+            DimSetting {
+                active: true,
+                locked: false,
+                weight: 1.0,
+                configured: 1.0,
+            },
+            DimSetting {
+                active: true,
+                locked: false,
+                weight: 1.0,
+                configured: 1.0,
+            },
         ];
         for _ in 0..10 {
             s.learn(&[0.1, 0.9, 0.5, 0.2, 0.4], 1.0);
@@ -640,7 +751,10 @@ mod tests {
 
     #[test]
     fn manual_no_aprende() {
-        let mut s = RecommenderSettings { mode: WeightMode::Manual, ..Default::default() };
+        let mut s = RecommenderSettings {
+            mode: WeightMode::Manual,
+            ..Default::default()
+        };
         let before = s.clone();
         assert!(!s.learn(&[1.0, 0.0, 0.0, 0.0, 0.0], 1.0));
         assert_eq!(s, before);
@@ -658,7 +772,10 @@ mod tests {
             st("aaaaaaaaaa2", "Artista A - Dos", "Artista A", 0.9),
             st("bbbbbbbbbb1", "Artista B - Uno", "Artista B", 0.6),
         ];
-        let ids: Vec<String> = diversify(pool, &[]).into_iter().map(|s| s.track.youtube_id).collect();
+        let ids: Vec<String> = diversify(pool, &[])
+            .into_iter()
+            .map(|s| s.track.youtube_id)
+            .collect();
         assert_eq!(ids, vec!["aaaaaaaaaa1", "bbbbbbbbbb1", "aaaaaaaaaa2"]);
     }
 
@@ -672,7 +789,13 @@ mod tests {
         let mut stats = ListeningStats::default();
         stats.add("aaaaaaaaaa1", "artista a", 10_000.0, 1.0, 200.0);
         let settings = RecommenderSettings::default();
-        let ctx = RankContext { seed: &seed, session: &[], stats: &stats, settings: &settings, now: 10_060.0 };
+        let ctx = RankContext {
+            seed: &seed,
+            session: &[],
+            stats: &stats,
+            settings: &settings,
+            now: 10_060.0,
+        };
         let ranked = rank_recommendations(cands, &ctx);
         assert_eq!(ranked[0].track.youtube_id, "aaaaaaaaaa2");
     }

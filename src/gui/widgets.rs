@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    self, epaint, Galley, pos2, vec2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Response,
-    Sense, Shape, Stroke, Ui, Vec2,
+    self, epaint, pos2, vec2, Color32, CornerRadius, FontId, Galley, Mesh, Painter, Pos2, Rect,
+    Response, Sense, Shape, Stroke, Ui, Vec2,
 };
 
 use crate::gui::covers::CoverArt;
@@ -43,7 +43,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let w = h * 0.88;
             let x0 = c.x - w * 0.42;
             painter.add(Shape::convex_polygon(
-                vec![pos2(x0, c.y - h / 2.0), pos2(x0 + w, c.y), pos2(x0, c.y + h / 2.0)],
+                vec![
+                    pos2(x0, c.y - h / 2.0),
+                    pos2(x0 + w, c.y),
+                    pos2(x0, c.y + h / 2.0),
+                ],
                 color,
                 Stroke::NONE,
             ));
@@ -67,7 +71,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let tip = c.x + dir * w * 0.45;
             let base = c.x - dir * w * 0.55;
             painter.add(Shape::convex_polygon(
-                vec![pos2(base, c.y - h / 2.0), pos2(tip, c.y), pos2(base, c.y + h / 2.0)],
+                vec![
+                    pos2(base, c.y - h / 2.0),
+                    pos2(tip, c.y),
+                    pos2(base, c.y + h / 2.0),
+                ],
                 color,
                 Stroke::NONE,
             ));
@@ -100,7 +108,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            arrow_head(painter, pos2(r.center().x + s * 0.06, r.top()), vec2(1.0, 0.0), s * 0.14, stroke);
+            arrow_head(
+                painter,
+                pos2(r.center().x + s * 0.06, r.top()),
+                vec2(1.0, 0.0),
+                s * 0.14,
+                stroke,
+            );
             if icon == Icon::RepeatOne {
                 painter.text(
                     c,
@@ -145,8 +159,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Back => {
             let d = s * 0.20;
-            painter.line_segment([pos2(c.x + d * 0.5, c.y - d), pos2(c.x - d * 0.5, c.y)], stroke);
-            painter.line_segment([pos2(c.x - d * 0.5, c.y), pos2(c.x + d * 0.5, c.y + d)], stroke);
+            painter.line_segment(
+                [pos2(c.x + d * 0.5, c.y - d), pos2(c.x - d * 0.5, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - d * 0.5, c.y), pos2(c.x + d * 0.5, c.y + d)],
+                stroke,
+            );
         }
         Icon::Pin => {
             let top_y = c.y - s * 0.28;
@@ -154,7 +174,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let tip_y = c.y + s * 0.34;
             let hw_top = s * 0.16;
             let hw_mid = s * 0.24;
-            painter.line_segment([pos2(c.x - hw_top, top_y), pos2(c.x + hw_top, top_y)], stroke);
+            painter.line_segment(
+                [pos2(c.x - hw_top, top_y), pos2(c.x + hw_top, top_y)],
+                stroke,
+            );
             painter.add(Shape::convex_polygon(
                 vec![
                     pos2(c.x - hw_top * 0.72, top_y),
@@ -176,7 +199,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Mini => {
             let outer = Rect::from_center_size(c, vec2(s * 0.82, s * 0.64));
-            painter.rect_stroke(outer, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                outer,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
             let inner = Rect::from_min_max(
                 pos2(c.x + s * 0.02, c.y + s * 0.02),
                 outer.max - vec2(s * 0.10, s * 0.09),
@@ -211,7 +239,13 @@ fn arrow_head(painter: &Painter, tip: Pos2, dir: Vec2, size: f32, stroke: Stroke
 }
 
 /// Boton de icono circular con fondo sutil al pasar el raton.
-pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, hover_color: Color32) -> Response {
+pub fn icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover_color: Color32,
+) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = resp.hovered();
     if hovered {
@@ -224,7 +258,13 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, hover_col
 }
 
 /// Boton circular relleno (Play/Pause principal).
-pub fn round_fill_button(ui: &mut Ui, icon: Icon, size: f32, fill: Color32, fg: Color32) -> Response {
+pub fn round_fill_button(
+    ui: &mut Ui,
+    icon: Icon,
+    size: f32,
+    fill: Color32,
+    fg: Color32,
+) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let scale = if resp.is_pointer_button_down_on() {
         0.94
@@ -280,7 +320,15 @@ pub fn thin_slider(
     let radius = CornerRadius::same((bar_h / 2.0) as u8);
     painter.rect_filled(bar, radius, track);
     let filled = Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * v, bar.bottom()));
-    painter.rect_filled(filled, radius, if active { fill } else { fill.gamma_multiply(0.85) });
+    painter.rect_filled(
+        filled,
+        radius,
+        if active {
+            fill
+        } else {
+            fill.gamma_multiply(0.85)
+        },
+    );
     if active {
         painter.circle_filled(pos2(filled.right(), bar.center().y), 6.5, Color32::WHITE);
     }
@@ -288,7 +336,14 @@ pub fn thin_slider(
 }
 
 /// Rellena `rect` con un degradado de cuatro esquinas.
-pub fn paint_gradient(painter: &Painter, rect: Rect, tl: Color32, tr: Color32, bl: Color32, br: Color32) {
+pub fn paint_gradient(
+    painter: &Painter,
+    rect: Rect,
+    tl: Color32,
+    tr: Color32,
+    bl: Color32,
+    br: Color32,
+) {
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), tl);
     mesh.colored_vertex(rect.right_top(), tr);
@@ -374,7 +429,12 @@ pub fn paint_cover(ui: &Ui, rect: Rect, art: Option<&CoverArt>, radius: u8, seed
     let glow = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.center().y));
     painter.rect_filled(
         glow,
-        CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
+        CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        },
         base.gamma_multiply(0.35),
     );
     let initial: String = seed
@@ -397,7 +457,11 @@ pub fn paint_playing_bars(painter: &Painter, rect: Rect, t: f32, playing: bool, 
     let bw = rect.width() / 5.0;
     for i in 0..3 {
         let phase = t * 3.5 + i as f32 * 1.7;
-        let amp = if playing { 0.35 + 0.65 * (0.5 + 0.5 * phase.sin()).powf(1.4) } else { 0.35 };
+        let amp = if playing {
+            0.35 + 0.65 * (0.5 + 0.5 * phase.sin()).powf(1.4)
+        } else {
+            0.35
+        };
         let h = rect.height() * amp;
         let x = rect.left() + bw * (i as f32 * 2.0);
         painter.rect_filled(
@@ -412,7 +476,10 @@ pub fn paint_playing_bars(painter: &Painter, rect: Rect, t: f32, playing: bool, 
 pub fn pill(painter: &Painter, center_right: Pos2, text: &str, fg: Color32, bg: Color32) -> Rect {
     let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), fg);
     let size = galley.size() + vec2(14.0, 6.0);
-    let rect = Rect::from_min_size(pos2(center_right.x - size.x, center_right.y - size.y / 2.0), size);
+    let rect = Rect::from_min_size(
+        pos2(center_right.x - size.x, center_right.y - size.y / 2.0),
+        size,
+    );
     painter.rect_filled(rect, CornerRadius::same((size.y / 2.0) as u8), bg);
     painter.galley(rect.min + vec2(7.0, 3.0), galley, fg);
     rect
@@ -420,9 +487,17 @@ pub fn pill(painter: &Painter, center_right: Pos2, text: &str, fg: Color32, bg: 
 
 /// Boton de texto plano con pildora al pasar el raton.
 pub fn soft_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Response {
-    let fg = if active { accent } else { Color32::from_rgb(0xd6, 0xd3, 0xcb) };
+    let fg = if active {
+        accent
+    } else {
+        Color32::from_rgb(0xd6, 0xd3, 0xcb)
+    };
     let btn = egui::Button::new(egui::RichText::new(text).color(fg).size(12.5))
-        .fill(if active { accent.gamma_multiply(0.16) } else { Color32::TRANSPARENT })
+        .fill(if active {
+            accent.gamma_multiply(0.16)
+        } else {
+            Color32::TRANSPARENT
+        })
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(14))
         .min_size(vec2(0.0, 28.0));
@@ -443,9 +518,15 @@ mod tests {
     #[test]
     fn la_transicion_de_color_siempre_termina() {
         let pairs = [
-            (Color32::from_rgb(80, 17, 40), Color32::from_rgb(123, 25, 87)),
+            (
+                Color32::from_rgb(80, 17, 40),
+                Color32::from_rgb(123, 25, 87),
+            ),
             (Color32::from_rgb(0, 255, 8), Color32::from_rgb(255, 0, 0)),
-            (Color32::from_rgb(119, 21, 83), Color32::from_rgb(123, 25, 87)),
+            (
+                Color32::from_rgb(119, 21, 83),
+                Color32::from_rgb(123, 25, 87),
+            ),
         ];
         for t in [0.06, 0.10] {
             for (from, to) in pairs {

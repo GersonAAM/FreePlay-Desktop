@@ -218,7 +218,11 @@ impl FreePlayGui {
             SeekDirection::Forward => status.time_pos + delta,
             SeekDirection::Backward => status.time_pos - delta,
         };
-        let max = if status.duration > 0.0 { status.duration } else { f64::MAX };
+        let max = if status.duration > 0.0 {
+            status.duration
+        } else {
+            f64::MAX
+        };
         self.player.seek_to_seconds(target.clamp(0.0, max));
     }
 }

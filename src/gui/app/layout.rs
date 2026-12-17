@@ -3,11 +3,20 @@ use super::*;
 impl FreePlayGui {
     pub(super) fn view_tint(&mut self) -> Color32 {
         // Mismo tamano que pinta la cabecera, para compartir su textura.
-        let side = if self.active_view == ViewKind::Library { HEADER_COVER / 2.0 } else { HEADER_COVER };
+        let side = if self.active_view == ViewKind::Library {
+            HEADER_COVER / 2.0
+        } else {
+            HEADER_COVER
+        };
         let art = match self.active_view {
-            ViewKind::Playlist => self.active_playlist_id.and_then(|id| self.playlist_art(id, side)),
+            ViewKind::Playlist => self
+                .active_playlist_id
+                .and_then(|id| self.playlist_art(id, side)),
             ViewKind::Library | ViewKind::Album => self.displayed_tracks.first().and_then(|t| {
-                let custom = self.custom_song_covers.get(&t.youtube_id).map(String::as_str);
+                let custom = self
+                    .custom_song_covers
+                    .get(&t.youtube_id)
+                    .map(String::as_str);
                 self.covers.for_track(t, custom, side)
             }),
             _ => None,
@@ -63,7 +72,9 @@ impl FreePlayGui {
 
                 // Salir de la playlist descarta la edicion sin guardar.
                 if let Some(edit) = &self.playlist_edit {
-                    if self.active_view != ViewKind::Playlist || self.active_playlist_id != Some(edit.playlist_id) {
+                    if self.active_view != ViewKind::Playlist
+                        || self.active_playlist_id != Some(edit.playlist_id)
+                    {
                         self.playlist_edit = None;
                     }
                 }
@@ -108,7 +119,10 @@ impl FreePlayGui {
                     }
                     ViewKind::Queue => {
                         let sub = if self.auto_radio_enabled {
-                            format!("{} pistas · Radio Anti-Clones activa", self.displayed_tracks.len())
+                            format!(
+                                "{} pistas · Radio Anti-Clones activa",
+                                self.displayed_tracks.len()
+                            )
                         } else {
                             format!("{} pistas", self.displayed_tracks.len())
                         };

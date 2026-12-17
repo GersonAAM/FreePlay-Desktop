@@ -122,12 +122,17 @@ pub fn http() -> Result<&'static reqwest::Client> {
             .build()
     });
     // Sin plazo ni control de redirecciones no se usa ningun otro cliente.
-    client.as_ref().map_err(|e| anyhow!("No se pudo preparar la conexion HTTP: {e}"))
+    client
+        .as_ref()
+        .map_err(|e| anyhow!("No se pudo preparar la conexion HTTP: {e}"))
 }
 
 /// Lee el cuerpo de la respuesta sin superar `max_bytes`.
 pub async fn read_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
         bail!("Respuesta demasiado grande");
     }
     let mut buf = Vec::new();

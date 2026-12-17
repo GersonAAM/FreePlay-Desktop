@@ -110,14 +110,21 @@ impl FreePlayGui {
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Crear").clicked() || enter) && !modal.name.trim().is_empty() {
+                        if (ui.button("Crear").clicked() || enter) && !modal.name.trim().is_empty()
+                        {
                             match self.db.create_playlist(&modal.name) {
                                 Ok(pl) => {
                                     self.refresh_playlists();
-                                    self.notify(&format!("Playlist '{}' creada", pl.nombre), ACCENT_GREEN);
+                                    self.notify(
+                                        &format!("Playlist '{}' creada", pl.nombre),
+                                        ACCENT_GREEN,
+                                    );
                                     keep = false;
                                 }
-                                Err(e) => self.notify(&playlist_name_error(&e, modal.name.trim()), ACCENT_RED),
+                                Err(e) => self.notify(
+                                    &playlist_name_error(&e, modal.name.trim()),
+                                    ACCENT_RED,
+                                ),
                             }
                         }
                         if ui.button("Cancelar").clicked() {
@@ -150,17 +157,25 @@ impl FreePlayGui {
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if (ui.button("Guardar").clicked() || enter) && !modal.name.trim().is_empty() {
+                        if (ui.button("Guardar").clicked() || enter)
+                            && !modal.name.trim().is_empty()
+                        {
                             match self.db.rename_playlist(pl_id, &modal.name) {
                                 Ok(new_name) => {
                                     if self.active_playlist_id == Some(pl_id) {
                                         self.active_playlist_name = new_name.clone();
                                     }
                                     self.refresh_playlists();
-                                    self.notify(&format!("Playlist renombrada a '{new_name}'"), ACCENT_GREEN);
+                                    self.notify(
+                                        &format!("Playlist renombrada a '{new_name}'"),
+                                        ACCENT_GREEN,
+                                    );
                                     keep = false;
                                 }
-                                Err(e) => self.notify(&playlist_name_error(&e, modal.name.trim()), ACCENT_RED),
+                                Err(e) => self.notify(
+                                    &playlist_name_error(&e, modal.name.trim()),
+                                    ACCENT_RED,
+                                ),
                             }
                         }
                         if ui.button("Cancelar").clicked() {
@@ -180,15 +195,23 @@ impl FreePlayGui {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(format!("¿Eliminar «{}» de tu biblioteca?", track.titulo)).strong());
                     ui.label(
-                        RichText::new("También se quitará de todas tus playlists y se borrará su descarga.")
-                            .size(12.0)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!("¿Eliminar «{}» de tu biblioteca?", track.titulo))
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "También se quitará de todas tus playlists y se borrará su descarga.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Eliminar").color(ACCENT_RED)).clicked() {
+                        if ui
+                            .button(RichText::new("Eliminar").color(ACCENT_RED))
+                            .clicked()
+                        {
                             self.delete_song_from_library(&track);
                             keep = false;
                         }
@@ -209,7 +232,9 @@ impl FreePlayGui {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(format!("¿Eliminar la playlist «{}»?", pl.nombre)).strong());
+                    ui.label(
+                        RichText::new(format!("¿Eliminar la playlist «{}»?", pl.nombre)).strong(),
+                    );
                     ui.label(
                         RichText::new("Las canciones seguirán disponibles en tu Biblioteca.")
                             .size(12.0)
@@ -217,7 +242,10 @@ impl FreePlayGui {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Eliminar").color(ACCENT_RED)).clicked() {
+                        if ui
+                            .button(RichText::new("Eliminar").color(ACCENT_RED))
+                            .clicked()
+                        {
                             self.forget_custom_cover(&CoverTarget::Playlist(pl.id));
                             match self.db.delete_playlist(pl.id) {
                                 Ok(()) => {
@@ -231,9 +259,14 @@ impl FreePlayGui {
                                         self.load_home();
                                     }
                                     self.refresh_playlists();
-                                    self.notify(&format!("Playlist '{}' eliminada", pl.nombre), ACCENT_CYAN);
+                                    self.notify(
+                                        &format!("Playlist '{}' eliminada", pl.nombre),
+                                        ACCENT_CYAN,
+                                    );
                                 }
-                                Err(e) => self.notify(&format!("No se pudo eliminar: {e}"), ACCENT_RED),
+                                Err(e) => {
+                                    self.notify(&format!("No se pudo eliminar: {e}"), ACCENT_RED)
+                                }
                             }
                             keep = false;
                         }
@@ -264,7 +297,9 @@ impl FreePlayGui {
                                 saved_to = Some(None);
                                 close = true;
                             }
-                            Err(e) => self.save_modal_error = Some(format!("No se pudo guardar: {e}")),
+                            Err(e) => {
+                                self.save_modal_error = Some(format!("No se pudo guardar: {e}"))
+                            }
                         }
                     }
                     let playlists = self.playlists.clone();
@@ -281,28 +316,38 @@ impl FreePlayGui {
                                     saved_to = Some(Some(pl.id));
                                     close = true;
                                 }
-                                Err(e) => self.save_modal_error = Some(format!("No se pudo guardar: {e}")),
+                                Err(e) => {
+                                    self.save_modal_error = Some(format!("No se pudo guardar: {e}"))
+                                }
                             }
                         }
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.text_edit_singleline(&mut self.save_modal_new_pl);
-                        if ui.button("Crear y Guardar").clicked() && !self.save_modal_new_pl.trim().is_empty() {
+                        if ui.button("Crear y Guardar").clicked()
+                            && !self.save_modal_new_pl.trim().is_empty()
+                        {
                             let name = self.save_modal_new_pl.trim().to_string();
                             match self.db.create_playlist(&name) {
                                 Ok(pl) => match self.db.add_song_to_playlist(pl.id, &track) {
                                     Ok(_) => {
-                                        self.notify(&format!("Guardada en '{}'", pl.nombre), ACCENT_GREEN);
+                                        self.notify(
+                                            &format!("Guardada en '{}'", pl.nombre),
+                                            ACCENT_GREEN,
+                                        );
                                         saved_to = Some(Some(pl.id));
                                         close = true;
                                     }
                                     Err(e) => {
-                                        self.save_modal_error =
-                                            Some(format!("Playlist creada, pero no se pudo guardar la canción: {e}"))
+                                        self.save_modal_error = Some(format!(
+                                        "Playlist creada, pero no se pudo guardar la canción: {e}"
+                                    ))
                                     }
                                 },
-                                Err(e) => self.save_modal_error = Some(playlist_name_error(&e, &name)),
+                                Err(e) => {
+                                    self.save_modal_error = Some(playlist_name_error(&e, &name))
+                                }
                             }
                             self.refresh_playlists();
                         }

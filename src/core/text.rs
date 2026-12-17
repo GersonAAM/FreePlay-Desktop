@@ -31,9 +31,7 @@ pub fn collapse_spaces(text: &str) -> String {
 /// Texto entre parentesis, corchetes, llaves, 【】 o «».
 pub fn brackets_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|【[^】]*】|«[^»]*»)").unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"(\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|【[^】]*】|«[^»]*»)").unwrap())
 }
 
 /// Coletillas de los titulos de video que no forman parte de la cancion.
@@ -133,7 +131,10 @@ mod tests {
     #[test]
     fn normaliza_titulos() {
         let noise = [brackets_re(), video_noise_re()];
-        assert_eq!(normalize_title("Canción (Remix) [4K] Video Oficial", &noise), "cancion");
+        assert_eq!(
+            normalize_title("Canción (Remix) [4K] Video Oficial", &noise),
+            "cancion"
+        );
         assert_eq!(normalize_title("Letra", &noise), "letra");
         assert_eq!(normalize_title("Кино!", &noise), "кино");
     }
@@ -144,7 +145,13 @@ mod tests {
         assert!(variant_tags("Believe - Discover Oliver").is_empty());
         assert!(variant_tags("Track - Sped   Up").contains("sped up"));
         // Los sinonimos son la misma version, no dos distintas.
-        assert_eq!(variant_tags("Canción (Acústico)"), variant_tags("Song (Acoustic)"));
-        assert_eq!(variant_tags("Canción (En Vivo)"), variant_tags("Song (Live at Wembley)"));
+        assert_eq!(
+            variant_tags("Canción (Acústico)"),
+            variant_tags("Song (Acoustic)")
+        );
+        assert_eq!(
+            variant_tags("Canción (En Vivo)"),
+            variant_tags("Song (Live at Wembley)")
+        );
     }
 }

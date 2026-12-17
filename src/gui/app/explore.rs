@@ -5,7 +5,12 @@ impl FreePlayGui {
         self.refresh_home(false);
         let feed = self.home_feed.clone();
         let loading = self.home_loading;
-        let recent: Vec<Track> = self.displayed_tracks.iter().take(HOME_RECENT).cloned().collect();
+        let recent: Vec<Track> = self
+            .displayed_tracks
+            .iter()
+            .take(HOME_RECENT)
+            .cloned()
+            .collect();
 
         let mut refresh = false;
         let mut see_library = false;
@@ -176,12 +181,27 @@ impl FreePlayGui {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for _ in 0..6 {
                     let (rect, _) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::hover());
-                    let cover = Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
+                    let cover =
+                        Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
                     let p = ui.painter();
-                    p.rect_filled(cover, CornerRadius::same(10), Color32::from_white_alpha(alpha));
-                    let line = |y: f32, w: f32| Rect::from_min_size(pos2(cover.left(), cover.bottom() + y), vec2(w, 9.0));
-                    p.rect_filled(line(11.0, 110.0), CornerRadius::same(4), Color32::from_white_alpha(alpha));
-                    p.rect_filled(line(30.0, 70.0), CornerRadius::same(4), Color32::from_white_alpha(alpha / 2));
+                    p.rect_filled(
+                        cover,
+                        CornerRadius::same(10),
+                        Color32::from_white_alpha(alpha),
+                    );
+                    let line = |y: f32, w: f32| {
+                        Rect::from_min_size(pos2(cover.left(), cover.bottom() + y), vec2(w, 9.0))
+                    };
+                    p.rect_filled(
+                        line(11.0, 110.0),
+                        CornerRadius::same(4),
+                        Color32::from_white_alpha(alpha),
+                    );
+                    p.rect_filled(
+                        line(30.0, 70.0),
+                        CornerRadius::same(4),
+                        Color32::from_white_alpha(alpha / 2),
+                    );
                 }
             });
             if !self.window_invisible(ui.ctx()) {
@@ -204,10 +224,16 @@ impl FreePlayGui {
         let Some(album) = self.active_album.clone() else {
             return;
         };
-        let art = album.tracks.first().and_then(|t| self.cover_for(t, HEADER_COVER));
+        let art = album
+            .tracks
+            .first()
+            .and_then(|t| self.cover_for(t, HEADER_COVER));
         let mut play_all = false;
         let mut save = false;
-        let saved = self.playlists.iter().any(|p| p.nombre.eq_ignore_ascii_case(album.title.trim()));
+        let saved = self
+            .playlists
+            .iter()
+            .any(|p| p.nombre.eq_ignore_ascii_case(album.title.trim()));
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(HEADER_COVER), Sense::hover());
             soft_shadow(ui.painter(), rect, 12, 36, 160);
@@ -222,7 +248,13 @@ impl FreePlayGui {
                         .strong(),
                 );
                 ui.add(
-                    egui::Label::new(RichText::new(&album.title).size(38.0).color(TEXT_PRIMARY).strong()).truncate(),
+                    egui::Label::new(
+                        RichText::new(&album.title)
+                            .size(38.0)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    )
+                    .truncate(),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -243,7 +275,11 @@ impl FreePlayGui {
                     {
                         play_all = true;
                     }
-                    let label = if saved { "Abrir playlist guardada" } else { "Guardar como playlist" };
+                    let label = if saved {
+                        "Abrir playlist guardada"
+                    } else {
+                        "Guardar como playlist"
+                    };
                     if outline_button(ui, label).clicked() {
                         save = true;
                     }

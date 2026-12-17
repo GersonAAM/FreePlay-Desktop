@@ -145,7 +145,13 @@ pub fn import_custom_cover(src: &Path, key: &str) -> Result<PathBuf> {
     let stamp = unix_now() as u64;
     let safe_key: String = key
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let dest = custom_covers_dir().join(format!("{safe_key}_{stamp}.jpg"));
     save_jpeg_atomic(&square, &dest)?;
@@ -215,7 +221,13 @@ fn content_rows(img: &RgbImage) -> Range<u32> {
 fn square_crop(img: &RgbImage, rows: Range<u32>) -> RgbImage {
     let (w, h) = (img.width(), rows.end - rows.start);
     let side = w.min(h).max(1);
-    let view = imageops::crop_imm(img, (w - w.min(side)) / 2, rows.start + (h - h.min(side)) / 2, side, side);
+    let view = imageops::crop_imm(
+        img,
+        (w - w.min(side)) / 2,
+        rows.start + (h - h.min(side)) / 2,
+        side,
+        side,
+    );
     if side > MAX_COVER_SIDE {
         imageops::resize(&*view, MAX_COVER_SIDE, MAX_COVER_SIDE, FilterType::Lanczos3)
     } else {
@@ -236,8 +248,7 @@ fn save_jpeg_atomic(img: &RgbImage, dest: &Path) -> Result<()> {
     let write = || -> Result<()> {
         let file = fs::File::create(&tmp)?;
         let mut writer = std::io::BufWriter::new(file);
-        let mut enc =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY);
         enc.encode_image(img)?;
         std::io::Write::flush(&mut writer)?;
         Ok(())
@@ -302,7 +313,12 @@ fn dominant_palette(img: &RgbImage) -> [[u8; 3]; 2] {
         let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
         let lum = max / 255.0;
         // Penaliza negros y blancos casi puros para evitar fondos grises.
-        let weight = (0.15 + sat) * if lum < 0.12 || (sat < 0.08 && lum > 0.92) { 0.15 } else { 1.0 };
+        let weight = (0.15 + sat)
+            * if lum < 0.12 || (sat < 0.08 && lum > 0.92) {
+                0.15
+            } else {
+                1.0
+            };
         let idx = ((r as u16 >> 4) << 8) | ((g as u16 >> 4) << 4) | (b as u16 >> 4);
         let bucket = buckets.entry(idx).or_default();
         bucket.0 += weight;
@@ -326,19 +342,14 @@ fn dominant_palette(img: &RgbImage) -> [[u8; 3]; 2] {
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
     let primary = ranked.first().map(|r| r.1).unwrap_or([0x3a, 0x2a, 0x4a]);
-    let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
-        (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum()
-    };
+    let dist =
+        |a: [u8; 3], b: [u8; 3]| -> i32 { (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum() };
     let secondary = ranked
         .iter()
         .skip(1)
         .find(|r| dist(r.1, primary) > 90)
         .map(|r| r.1)
-        .unwrap_or([
-            primary[0] / 3,
-            primary[1] / 3,
-            primary[2] / 3,
-        ]);
+        .unwrap_or([primary[0] / 3, primary[1] / 3, primary[2] / 3]);
     [primary, secondary]
 }
 
@@ -403,7 +414,11 @@ mod tests {
     fn palette_prefers_saturated_color() {
         let mut img = RgbImage::new(64, 64);
         for (x, _, p) in img.enumerate_pixels_mut() {
-            *p = if x < 40 { image::Rgb([20, 120, 230]) } else { image::Rgb([10, 10, 10]) };
+            *p = if x < 40 {
+                image::Rgb([20, 120, 230])
+            } else {
+                image::Rgb([10, 10, 10])
+            };
         }
         let pal = dominant_palette(&img);
         assert!(pal[0][2] > 180, "{:?}", pal);

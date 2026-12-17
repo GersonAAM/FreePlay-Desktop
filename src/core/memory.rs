@@ -48,7 +48,9 @@ fn parse_vm_rss(status: &str) -> Option<u64> {
 #[cfg(windows)]
 fn process_memory(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     // SAFETY: el handle se comprueba antes de usarse y se cierra siempre; la
@@ -114,9 +116,15 @@ mod tests {
 
     #[test]
     fn total_sin_motor_cuenta_solo_la_app() {
-        let solo_app = MemoryUsage { app: Some(10), engine: None };
+        let solo_app = MemoryUsage {
+            app: Some(10),
+            engine: None,
+        };
         assert_eq!(solo_app.total(), Some(10));
-        let ambos = MemoryUsage { app: Some(10), engine: Some(5) };
+        let ambos = MemoryUsage {
+            app: Some(10),
+            engine: Some(5),
+        };
         assert_eq!(ambos.total(), Some(15));
         assert_eq!(MemoryUsage::default().total(), None);
     }
@@ -124,7 +132,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn lee_la_memoria_residente() {
-        assert_eq!(parse_vm_rss("Name:\tx\nVmRSS:\t    2048 kB\n"), Some(2048 * 1024));
+        assert_eq!(
+            parse_vm_rss("Name:\tx\nVmRSS:\t    2048 kB\n"),
+            Some(2048 * 1024)
+        );
         assert_eq!(parse_vm_rss("Name:\tx\n"), None);
         assert!(MemoryUsage::measure(None).app.is_some_and(|b| b > 0));
         release_free_memory();

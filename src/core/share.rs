@@ -47,7 +47,14 @@ pub fn encode(name: &str, tracks: &[Track]) -> Result<String> {
         t: tracks
             .iter()
             .filter(|t| is_valid_youtube_id(&t.youtube_id))
-            .map(|t| (t.youtube_id.clone(), t.titulo.clone(), t.canal.clone(), t.duracion))
+            .map(|t| {
+                (
+                    t.youtube_id.clone(),
+                    t.titulo.clone(),
+                    t.canal.clone(),
+                    t.duracion,
+                )
+            })
             .collect(),
     };
     if payload.t.is_empty() {
@@ -69,7 +76,10 @@ pub fn decode(raw: &str) -> Result<(String, Vec<Track>)> {
         bail!("El codigo es demasiado largo");
     }
     // Al copiar y pegar se pueden colar saltos de linea o espacios.
-    let body: String = raw[PREFIX.len()..].chars().filter(|c| !c.is_whitespace()).collect();
+    let body: String = raw[PREFIX.len()..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let compressed = URL_SAFE_NO_PAD
         .decode(body.as_bytes())
         .context("El codigo esta incompleto o dañado")?;
@@ -96,7 +106,11 @@ pub fn decode(raw: &str) -> Result<(String, Vec<Track>)> {
             let title = clean_text(&title);
             Some(Track::new(
                 id,
-                if title.is_empty() { "Sin titulo".to_string() } else { title },
+                if title.is_empty() {
+                    "Sin titulo".to_string()
+                } else {
+                    title
+                },
                 clean_text(&channel),
                 dur.min(24 * 3600),
                 url,
@@ -125,12 +139,21 @@ mod tests {
     use super::*;
 
     fn track(id: &str, title: &str) -> Track {
-        Track::new(id, title, "Canal", 200, format!("https://www.youtube.com/watch?v={id}"))
+        Track::new(
+            id,
+            title,
+            "Canal",
+            200,
+            format!("https://www.youtube.com/watch?v={id}"),
+        )
     }
 
     #[test]
     fn codigo_ida_y_vuelta() {
-        let tracks = vec![track("dQw4w9WgXcQ", "Canción uno"), track("abc12345678", "Dos")];
+        let tracks = vec![
+            track("dQw4w9WgXcQ", "Canción uno"),
+            track("abc12345678", "Dos"),
+        ];
         let code = encode("Mis favoritas", &tracks).unwrap();
         assert!(is_share_code(&code));
         // Tolera espacios y saltos de linea al pegar.
@@ -139,7 +162,10 @@ mod tests {
         assert_eq!(name, "Mis favoritas");
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].titulo, "Canción uno");
-        assert_eq!(out[1].url_permanente, "https://www.youtube.com/watch?v=abc12345678");
+        assert_eq!(
+            out[1].url_permanente,
+            "https://www.youtube.com/watch?v=abc12345678"
+        );
     }
 
     #[test]

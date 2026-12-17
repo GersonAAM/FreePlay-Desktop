@@ -8,11 +8,18 @@ impl FreePlayGui {
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(RichText::new("Configuración").size(34.0).color(TEXT_PRIMARY).strong());
                 ui.label(
-                    RichText::new("Ajusta el sonido y personaliza las portadas de tu música offline.")
-                        .color(TEXT_SECONDARY)
-                        .size(13.5),
+                    RichText::new("Configuración")
+                        .size(34.0)
+                        .color(TEXT_PRIMARY)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Ajusta el sonido y personaliza las portadas de tu música offline.",
+                    )
+                    .color(TEXT_SECONDARY)
+                    .size(13.5),
                 );
                 ui.add_space(20.0);
                 card_frame().show(ui, |ui| {
@@ -60,7 +67,11 @@ impl FreePlayGui {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Modo").color(TEXT_SECONDARY).size(12.5));
             ui.add_space(6.0);
-            for mode in [WeightMode::Manual, WeightMode::Automatico, WeightMode::Hibrido] {
+            for mode in [
+                WeightMode::Manual,
+                WeightMode::Automatico,
+                WeightMode::Hibrido,
+            ] {
                 if chip(ui, mode.label(), self.rec_settings.mode == mode).clicked() {
                     self.rec_settings.mode = mode;
                     save = true;
@@ -69,8 +80,12 @@ impl FreePlayGui {
         });
         let hint = match self.rec_settings.mode {
             WeightMode::Manual => "Los porcentajes solo cambian cuando tú los mueves.",
-            WeightMode::Automatico => "Los porcentajes se ajustan solos según lo que escuchas, saltas o guardas.",
-            WeightMode::Hibrido => "Fija con candado lo que quieras mantener; el resto se ajusta solo.",
+            WeightMode::Automatico => {
+                "Los porcentajes se ajustan solos según lo que escuchas, saltas o guardas."
+            }
+            WeightMode::Hibrido => {
+                "Fija con candado lo que quieras mantener; el resto se ajusta solo."
+            }
         };
         ui.add_space(4.0);
         ui.label(RichText::new(hint).color(TEXT_MUTED).size(12.0));
@@ -95,7 +110,11 @@ impl FreePlayGui {
                         ui.vertical(|ui| {
                             let color = if dim.active { TEXT_PRIMARY } else { TEXT_MUTED };
                             ui.label(RichText::new(DIM_NAMES[i]).color(color).size(14.0).strong());
-                            ui.label(RichText::new(DIM_DESCRIPTIONS[i]).color(TEXT_MUTED).size(11.5));
+                            ui.label(
+                                RichText::new(DIM_DESCRIPTIONS[i])
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if hybrid {
@@ -132,19 +151,26 @@ impl FreePlayGui {
                         }
                         // Marca fantasma: valor que fijo el usuario frente al aprendido.
                         let cfg = self.rec_settings.dims[i].configured;
-                        if learning && dim.active && (cfg - self.rec_settings.dims[i].weight).abs() >= 1.0 {
+                        if learning
+                            && dim.active
+                            && (cfg - self.rec_settings.dims[i].weight).abs() >= 1.0
+                        {
                             let rect = resp.rect;
                             let r = rect.height() / 2.5;
-                            let x = rect.left() + r + (rect.width() - 2.0 * r) * (cfg as f32 / 100.0);
+                            let x =
+                                rect.left() + r + (rect.width() - 2.0 * r) * (cfg as f32 / 100.0);
                             ui.painter().line_segment(
                                 [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
                                 Stroke::new(2.0_f32, TEXT_SECONDARY.gamma_multiply(0.6)),
                             );
                             let cfg_share = self.rec_settings.configured_share(i) * 100.0;
                             ui.label(
-                                RichText::new(format!("Tu valor: {cfg_share:.0} % · aprendido: {:.0} %", self.rec_settings.effective_share(i) * 100.0))
-                                    .color(TEXT_MUTED)
-                                    .size(11.0),
+                                RichText::new(format!(
+                                    "Tu valor: {cfg_share:.0} % · aprendido: {:.0} %",
+                                    self.rec_settings.effective_share(i) * 100.0
+                                ))
+                                .color(TEXT_MUTED)
+                                .size(11.0),
                             );
                         }
                     });
@@ -253,21 +279,29 @@ impl FreePlayGui {
                         ui.spacing_mut().slider_width = 150.0;
                         ui.spacing_mut().slider_rail_height = 6.0;
                         for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
-                            ui.allocate_ui_with_layout(vec2(72.0, 210.0), Layout::top_down(Align::Center), |ui| {
-                                ui.label(RichText::new(db_label(new_gains[i])).size(12.5).color(TEXT_PRIMARY));
-                                let mut g = new_gains[i];
-                                let resp = ui.add(
-                                    egui::Slider::new(&mut g, EQ_MIN_DB..=EQ_MAX_DB)
-                                        .vertical()
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                );
-                                if resp.changed() {
-                                    new_gains[i] = g;
-                                    changed = true;
-                                }
-                                ui.label(RichText::new(*lbl).size(11.5).color(TEXT_MUTED));
-                            });
+                            ui.allocate_ui_with_layout(
+                                vec2(72.0, 210.0),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(db_label(new_gains[i]))
+                                            .size(12.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let mut g = new_gains[i];
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut g, EQ_MIN_DB..=EQ_MAX_DB)
+                                            .vertical()
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    );
+                                    if resp.changed() {
+                                        new_gains[i] = g;
+                                        changed = true;
+                                    }
+                                    ui.label(RichText::new(*lbl).size(11.5).color(TEXT_MUTED));
+                                },
+                            );
                         }
                     });
                 });
@@ -296,27 +330,43 @@ impl FreePlayGui {
         );
         ui.add_space(14.0);
 
-        ui.label(RichText::new("Playlists").size(15.0).color(TEXT_PRIMARY).strong());
+        ui.label(
+            RichText::new("Playlists")
+                .size(15.0)
+                .color(TEXT_PRIMARY)
+                .strong(),
+        );
         ui.add_space(4.0);
         if self.playlists.is_empty() {
-            ui.label(RichText::new("Aún no tienes playlists.").color(TEXT_MUTED).size(12.5));
+            ui.label(
+                RichText::new("Aún no tienes playlists.")
+                    .color(TEXT_MUTED)
+                    .size(12.5),
+            );
         }
         let playlists = self.playlists.clone();
         for pl in playlists.iter() {
             let sub = format!(
                 "{} canciones · {}",
                 pl.total_canciones,
-                if pl.offline { "Descargada offline" } else { "Streaming" }
+                if pl.offline {
+                    "Descargada offline"
+                } else {
+                    "Streaming"
+                }
             );
             self.cover_manager_row(ui, CoverTarget::Playlist(pl.id), &pl.nombre, &sub);
         }
 
         ui.add_space(14.0);
         ui.label(
-            RichText::new(format!("Canciones descargadas ({})", self.settings_offline_songs.len()))
-                .size(15.0)
-                .color(TEXT_PRIMARY)
-                .strong(),
+            RichText::new(format!(
+                "Canciones descargadas ({})",
+                self.settings_offline_songs.len()
+            ))
+            .size(15.0)
+            .color(TEXT_PRIMARY)
+            .strong(),
         );
         ui.add_space(4.0);
         if self.settings_offline_songs.is_empty() {
@@ -348,7 +398,13 @@ impl FreePlayGui {
         }
     }
 
-    pub(super) fn cover_manager_row(&mut self, ui: &mut egui::Ui, target: CoverTarget, title: &str, subtitle: &str) {
+    pub(super) fn cover_manager_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: CoverTarget,
+        title: &str,
+        subtitle: &str,
+    ) {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(w, 80.0), Sense::hover());
         if !ui.is_rect_visible(rect) || rect.width() < 320.0 {
@@ -358,7 +414,10 @@ impl FreePlayGui {
         if ui.rect_contains_pointer(rect) {
             painter.rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(6));
         }
-        let thumb = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 32.0), Vec2::splat(64.0));
+        let thumb = Rect::from_min_size(
+            pos2(rect.left() + 8.0, rect.center().y - 32.0),
+            Vec2::splat(64.0),
+        );
         let art = match &target {
             CoverTarget::Song(t) => self.cover_for(t, thumb.width()),
             CoverTarget::Playlist(id) => self.playlist_art(*id, thumb.width()),
@@ -368,17 +427,29 @@ impl FreePlayGui {
 
         let has_custom = self.has_custom_cover(&target);
         let salt = target.file_key();
-        let r_restore = Rect::from_min_size(pos2(rect.right() - 8.0 - 96.0, rect.center().y - 15.0), vec2(96.0, 30.0));
-        let r_change = Rect::from_min_size(pos2(r_restore.left() - 8.0 - 150.0, r_restore.top()), vec2(150.0, 30.0));
+        let r_restore = Rect::from_min_size(
+            pos2(rect.right() - 8.0 - 96.0, rect.center().y - 15.0),
+            vec2(96.0, 30.0),
+        );
+        let r_change = Rect::from_min_size(
+            pos2(r_restore.left() - 8.0 - 150.0, r_restore.top()),
+            vec2(150.0, 30.0),
+        );
 
-        let mut change_ui = ui.new_child(UiBuilder::new().max_rect(r_change).id_salt(("chg", &salt)));
+        let mut change_ui =
+            ui.new_child(UiBuilder::new().max_rect(r_change).id_salt(("chg", &salt)));
         let change = change_ui.add_sized(
             r_change.size(),
-            egui::Button::new(RichText::new("Cambiar Portada...").size(12.5).color(TEXT_PRIMARY))
-                .fill(BG_ELEVATED)
-                .corner_radius(CornerRadius::same(15)),
+            egui::Button::new(
+                RichText::new("Cambiar Portada...")
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(BG_ELEVATED)
+            .corner_radius(CornerRadius::same(15)),
         );
-        let mut restore_ui = ui.new_child(UiBuilder::new().max_rect(r_restore).id_salt(("rst", &salt)));
+        let mut restore_ui =
+            ui.new_child(UiBuilder::new().max_rect(r_restore).id_salt(("rst", &salt)));
         let restore = restore_ui.add_enabled(
             has_custom,
             egui::Button::new(RichText::new("Restaurar").size(12.5))
@@ -390,11 +461,25 @@ impl FreePlayGui {
 
         let tx = thumb.right() + 14.0;
         let max_w = (r_change.left() - tx - 12.0).max(60.0);
-        painter.galley(pos2(tx, rect.center().y - 20.0), trunc_galley(ui, title, 14.0, TEXT_PRIMARY, max_w), TEXT_PRIMARY);
-        let state = if has_custom { "Portada personalizada" } else { "Portada por defecto" };
+        painter.galley(
+            pos2(tx, rect.center().y - 20.0),
+            trunc_galley(ui, title, 14.0, TEXT_PRIMARY, max_w),
+            TEXT_PRIMARY,
+        );
+        let state = if has_custom {
+            "Portada personalizada"
+        } else {
+            "Portada por defecto"
+        };
         painter.galley(
             pos2(tx, rect.center().y + 2.0),
-            trunc_galley(ui, &format!("{subtitle} · {state}"), 12.0, TEXT_SECONDARY, max_w),
+            trunc_galley(
+                ui,
+                &format!("{subtitle} · {state}"),
+                12.0,
+                TEXT_SECONDARY,
+                max_w,
+            ),
             TEXT_SECONDARY,
         );
 
@@ -417,7 +502,10 @@ impl FreePlayGui {
 
         ui.add_enabled_ui(tray_ok, |ui| {
             changed |= ui
-                .checkbox(&mut self.prefs.close_to_tray, "Al cerrar la ventana, seguir en la bandeja del sistema")
+                .checkbox(
+                    &mut self.prefs.close_to_tray,
+                    "Al cerrar la ventana, seguir en la bandeja del sistema",
+                )
                 .changed();
         });
         let tray_note = if tray_ok {
@@ -431,17 +519,25 @@ impl FreePlayGui {
         ui.add_space(10.0);
 
         changed |= ui
-            .checkbox(&mut self.prefs.notify_track_change, "Notificar al cambiar de canción")
+            .checkbox(
+                &mut self.prefs.notify_track_change,
+                "Notificar al cambiar de canción",
+            )
             .changed();
         ui.label(
-            RichText::new("Solo cuando la ventana está en segundo plano, minimizada o en la bandeja.")
-                .color(TEXT_MUTED)
-                .size(11.5),
+            RichText::new(
+                "Solo cuando la ventana está en segundo plano, minimizada o en la bandeja.",
+            )
+            .color(TEXT_MUTED)
+            .size(11.5),
         );
         ui.add_space(10.0);
 
         changed |= ui
-            .checkbox(&mut self.prefs.cover_accents, "Teñir la interfaz con los colores de la portada")
+            .checkbox(
+                &mut self.prefs.cover_accents,
+                "Teñir la interfaz con los colores de la portada",
+            )
             .changed();
         ui.label(
             RichText::new(
@@ -453,11 +549,19 @@ impl FreePlayGui {
         );
         ui.add_space(14.0);
 
-        ui.label(RichText::new("Mini-reproductor flotante").color(TEXT_PRIMARY).size(14.0).strong());
+        ui.label(
+            RichText::new("Mini-reproductor flotante")
+                .color(TEXT_PRIMARY)
+                .size(14.0)
+                .strong(),
+        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Forma").color(TEXT_SECONDARY).size(12.5));
-            for (style, label) in [(MiniStyle::Bar, "Barra compacta"), (MiniStyle::Square, "Cuadrado de carátula")] {
+            for (style, label) in [
+                (MiniStyle::Bar, "Barra compacta"),
+                (MiniStyle::Square, "Cuadrado de carátula"),
+            ] {
                 if chip(ui, label, self.prefs.mini_style == style).clicked() {
                     self.prefs.mini_style = style;
                     changed = true;
@@ -519,21 +623,30 @@ impl FreePlayGui {
                     let text = if capturing {
                         "Pulsa una combinación…".to_string()
                     } else {
-                        self.binding(action).map(|c| c.display()).unwrap_or_else(|| "Sin atajo".to_string())
+                        self.binding(action)
+                            .map(|c| c.display())
+                            .unwrap_or_else(|| "Sin atajo".to_string())
                     };
                     let accent = self.accent();
-                    let btn = egui::Button::new(
-                        RichText::new(text)
-                            .monospace()
-                            .size(12.0)
-                            .color(if capturing { Color32::BLACK } else { TEXT_PRIMARY }),
-                    )
-                    .fill(if capturing { accent } else { Color32::from_white_alpha(14) })
+                    let btn = egui::Button::new(RichText::new(text).monospace().size(12.0).color(
+                        if capturing {
+                            Color32::BLACK
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                    ))
+                    .fill(if capturing {
+                        accent
+                    } else {
+                        Color32::from_white_alpha(14)
+                    })
                     .corner_radius(CornerRadius::same(8))
                     .min_size(vec2(170.0, 28.0));
                     if ui
                         .add(btn)
-                        .on_hover_text("Clic y pulsa la nueva combinación. Esc cancela; Retroceso la quita.")
+                        .on_hover_text(
+                            "Clic y pulsa la nueva combinación. Esc cancela; Retroceso la quita.",
+                        )
                         .clicked()
                     {
                         start_capture = Some(action);
@@ -552,7 +665,11 @@ impl FreePlayGui {
                 }
             });
         if let Some(action) = start_capture {
-            self.shortcut_capture = if self.shortcut_capture == Some(action) { None } else { Some(action) };
+            self.shortcut_capture = if self.shortcut_capture == Some(action) {
+                None
+            } else {
+                Some(action)
+            };
         }
         if let Some(action) = clear {
             self.set_shortcut(action, None);

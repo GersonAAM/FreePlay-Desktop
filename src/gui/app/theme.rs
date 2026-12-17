@@ -26,7 +26,6 @@ pub(super) const TEXT_PRIMARY: Color32 = PAL_CREAM;
 pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xc8, 0xb6, 0xd2);
 pub(super) const TEXT_MUTED: Color32 = Color32::from_rgb(0x8e, 0x78, 0x9c);
 
-
 pub(super) fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     let v = &mut style.visuals;

@@ -31,7 +31,11 @@ pub(super) struct SystemTray {
 }
 
 impl SystemTray {
-    pub(super) fn new(rt: &tokio::runtime::Handle, tx: EventTx, logo: Option<&image::RgbaImage>) -> Option<Self> {
+    pub(super) fn new(
+        rt: &tokio::runtime::Handle,
+        tx: EventTx,
+        logo: Option<&image::RgbaImage>,
+    ) -> Option<Self> {
         let available = Arc::new(AtomicBool::new(true));
         let inner = platform::TrayImpl::new(rt, tx, logo, available.clone())?;
         Some(Self {
@@ -63,7 +67,10 @@ impl SystemTray {
 }
 
 fn tooltip_text(state: &TrayState) -> String {
-    state.now_playing.clone().unwrap_or_else(|| "Sin reproducción".to_string())
+    state
+        .now_playing
+        .clone()
+        .unwrap_or_else(|| "Sin reproducción".to_string())
 }
 
 fn play_label(state: &TrayState) -> &'static str {
@@ -189,7 +196,12 @@ mod platform {
             available: Arc<AtomicBool>,
         ) -> Option<Self> {
             let icons = logo
-                .map(|l| [32, 64, 128].iter().map(|&s| to_sni_icon(&tray_icon_image(l, s))).collect())
+                .map(|l| {
+                    [32, 64, 128]
+                        .iter()
+                        .map(|&s| to_sni_icon(&tray_icon_image(l, s)))
+                        .collect()
+                })
                 .unwrap_or_default();
             let tray = FreePlayTray {
                 tx,
@@ -206,7 +218,10 @@ mod platform {
                 let _ = done_tx.send(tray.assume_sni_available(true).spawn().await);
             });
             match done_rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Ok(handle)) => Some(Self { rt: rt.clone(), handle }),
+                Ok(Ok(handle)) => Some(Self {
+                    rt: rt.clone(),
+                    handle,
+                }),
                 Ok(Err(e)) => {
                     eprintln!("Bandeja del sistema no disponible: {e}");
                     None
@@ -239,7 +254,9 @@ mod platform {
 mod platform {
     use super::*;
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
 
     pub(super) struct TrayImpl {
         icon: TrayIcon,
@@ -437,7 +454,11 @@ impl FreePlayGui {
     /// por la bandeja: recibir el foco indica que vuelve a estar a la vista.
     pub(super) fn detect_window_restored(&mut self, ctx: &egui::Context) {
         if self.window_hidden
-            && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+            })
         {
             self.window_hidden = false;
         }

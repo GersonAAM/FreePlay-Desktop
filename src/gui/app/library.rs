@@ -9,10 +9,17 @@ impl FreePlayGui {
         let editing = playlist_id.is_some()
             && self.playlist_edit.as_ref().map(|e| Some(e.playlist_id)) == Some(playlist_id);
         let (count, total_secs) = match (&self.playlist_edit, editing) {
-            (Some(e), true) => (e.tracks.len(), e.tracks.iter().map(|t| t.duracion).sum::<u64>()),
-            _ => (self.displayed_tracks.len(), self.displayed_tracks.iter().map(|t| t.duracion).sum()),
+            (Some(e), true) => (
+                e.tracks.len(),
+                e.tracks.iter().map(|t| t.duracion).sum::<u64>(),
+            ),
+            _ => (
+                self.displayed_tracks.len(),
+                self.displayed_tracks.iter().map(|t| t.duracion).sum(),
+            ),
         };
-        let playlist = playlist_id.and_then(|id| self.playlists.iter().find(|p| p.id == id).cloned());
+        let playlist =
+            playlist_id.and_then(|id| self.playlists.iter().find(|p| p.id == id).cloned());
         let art = playlist_id.and_then(|id| self.playlist_art(id, HEADER_COVER));
 
         let mut play_all = false;
@@ -203,15 +210,38 @@ impl FreePlayGui {
 
     pub(super) fn paint_library_mosaic(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let firsts: Vec<Track> = self.displayed_tracks.iter().take(4).cloned().collect();
-        let arts: Vec<Option<CoverArt>> = firsts.iter().map(|t| self.cover_for(t, rect.width() / 2.0)).collect();
+        let arts: Vec<Option<CoverArt>> = firsts
+            .iter()
+            .map(|t| self.cover_for(t, rect.width() / 2.0))
+            .collect();
         if arts.len() == 4 && arts.iter().all(Option::is_some) {
             let half = rect.width() / 2.0;
             let r = 12u8;
             let radii = [
-                CornerRadius { nw: r, ne: 0, sw: 0, se: 0 },
-                CornerRadius { nw: 0, ne: r, sw: 0, se: 0 },
-                CornerRadius { nw: 0, ne: 0, sw: r, se: 0 },
-                CornerRadius { nw: 0, ne: 0, sw: 0, se: r },
+                CornerRadius {
+                    nw: r,
+                    ne: 0,
+                    sw: 0,
+                    se: 0,
+                },
+                CornerRadius {
+                    nw: 0,
+                    ne: r,
+                    sw: 0,
+                    se: 0,
+                },
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: r,
+                    se: 0,
+                },
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 0,
+                    se: r,
+                },
             ];
             for (i, art) in arts.iter().enumerate() {
                 let Some(art) = art else { continue };
@@ -229,13 +259,22 @@ impl FreePlayGui {
         }
     }
 
-    pub(super) fn render_simple_header(&mut self, ui: &mut egui::Ui, title: &str, subtitle: &str, show_play: bool) {
+    pub(super) fn render_simple_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        subtitle: &str,
+        show_play: bool,
+    ) {
         let mut play = false;
         ui.horizontal(|ui| {
             let text_w = (ui.available_width() - 70.0).max(120.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
-                ui.add(egui::Label::new(RichText::new(title).size(30.0).color(TEXT_PRIMARY).strong()).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(title).size(30.0).color(TEXT_PRIMARY).strong())
+                        .truncate(),
+                );
                 ui.label(RichText::new(subtitle).size(13.0).color(TEXT_SECONDARY));
             });
             if show_play && !self.displayed_tracks.is_empty() {
@@ -270,7 +309,11 @@ impl FreePlayGui {
             }
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No hay canciones en esta vista todavía").color(TEXT_SECONDARY).size(16.0));
+                ui.label(
+                    RichText::new("No hay canciones en esta vista todavía")
+                        .color(TEXT_SECONDARY)
+                        .size(16.0),
+                );
                 ui.label(
                     RichText::new("Busca en YouTube y guarda tus favoritas para verlas aquí.")
                         .color(TEXT_MUTED)
@@ -299,10 +342,32 @@ impl FreePlayGui {
         let w = ui.available_width();
         let (hdr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
         let p = ui.painter();
-        p.text(pos2(hdr.left() + 22.0, hdr.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(12.0), TEXT_MUTED);
-        p.text(pos2(hdr.left() + 44.0, hdr.center().y), Align2::LEFT_CENTER, "Título", FontId::proportional(12.0), TEXT_MUTED);
-        p.text(pos2(hdr.right() - 14.0, hdr.center().y), Align2::RIGHT_CENTER, "Duración", FontId::proportional(12.0), TEXT_MUTED);
-        p.hline(hdr.x_range(), hdr.bottom(), Stroke::new(1.0_f32, BORDER_SUBTLE));
+        p.text(
+            pos2(hdr.left() + 22.0, hdr.center().y),
+            Align2::CENTER_CENTER,
+            "#",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        p.text(
+            pos2(hdr.left() + 44.0, hdr.center().y),
+            Align2::LEFT_CENTER,
+            "Título",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        p.text(
+            pos2(hdr.right() - 14.0, hdr.center().y),
+            Align2::RIGHT_CENTER,
+            "Duración",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        p.hline(
+            hdr.x_range(),
+            hdr.bottom(),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
         ui.add_space(4.0);
 
         ui.scope(|ui| {
@@ -313,11 +378,25 @@ impl FreePlayGui {
                 .show_rows(ui, ROW_H, tracks.len(), |ui, range| {
                     near_end = range.end + 5 >= tracks.len();
                     // Solo el origen de las filas visibles.
-                    let sources = if in_queue { self.player.queue_sources(range.clone()) } else { Vec::new() };
+                    let sources = if in_queue {
+                        self.player.queue_sources(range.clone())
+                    } else {
+                        Vec::new()
+                    };
                     for (row, i) in range.enumerate() {
                         let tr = &tracks[i];
                         let source = sources.get(row).copied();
-                        self.track_row(ui, i, tr, tr.youtube_id == cur_vid, playing, now_t, source, in_playlist, &mut actions);
+                        self.track_row(
+                            ui,
+                            i,
+                            tr,
+                            tr.youtube_id == cur_vid,
+                            playing,
+                            now_t,
+                            source,
+                            in_playlist,
+                            &mut actions,
+                        );
                     }
                 });
         });
@@ -356,7 +435,12 @@ impl FreePlayGui {
         }
         let ids: Vec<i64> = edit.tracks.iter().filter_map(|t| t.id).collect();
         let kept: HashSet<i64> = ids.iter().copied().collect();
-        let original_kept: Vec<i64> = edit.original_ids.iter().copied().filter(|id| kept.contains(id)).collect();
+        let original_kept: Vec<i64> = edit
+            .original_ids
+            .iter()
+            .copied()
+            .filter(|id| kept.contains(id))
+            .collect();
         // Reordenar a mano fija el orden personalizado; si solo se quitaron
         // canciones se respeta el orden que ya tenia la playlist.
         let reordered = ids != original_kept;
@@ -402,7 +486,11 @@ impl FreePlayGui {
         if edit.tracks.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Esta playlist quedó vacía").color(TEXT_SECONDARY).size(16.0));
+                ui.label(
+                    RichText::new("Esta playlist quedó vacía")
+                        .color(TEXT_SECONDARY)
+                        .size(16.0),
+                );
             });
             self.playlist_edit = Some(edit);
             return;
@@ -411,13 +499,33 @@ impl FreePlayGui {
         let w = ui.available_width();
         let (hdr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
         let p = ui.painter();
-        p.text(pos2(hdr.left() + 52.0, hdr.center().y), Align2::CENTER_CENTER, "#", FontId::proportional(12.0), TEXT_MUTED);
-        p.text(pos2(hdr.left() + 74.0, hdr.center().y), Align2::LEFT_CENTER, "Título", FontId::proportional(12.0), TEXT_MUTED);
-        p.hline(hdr.x_range(), hdr.bottom(), Stroke::new(1.0_f32, BORDER_SUBTLE));
+        p.text(
+            pos2(hdr.left() + 52.0, hdr.center().y),
+            Align2::CENTER_CENTER,
+            "#",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        p.text(
+            pos2(hdr.left() + 74.0, hdr.center().y),
+            Align2::LEFT_CENTER,
+            "Título",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        p.hline(
+            hdr.x_range(),
+            hdr.bottom(),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
         ui.add_space(4.0);
 
-        let (pointer, released) =
-            ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released() || !i.pointer.primary_down()));
+        let (pointer, released) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.any_released() || !i.pointer.primary_down(),
+            )
+        });
         let n = edit.tracks.len();
         let mut actions = Vec::new();
         let mut drop_at = None;
@@ -438,23 +546,46 @@ impl FreePlayGui {
                         let painter = ui.painter().clone();
                         let dragged = edit.drag_from == Some(i);
                         if dragged {
-                            painter.rect_filled(row, CornerRadius::same(8), ACCENT_PRIMARY.gamma_multiply(0.18));
+                            painter.rect_filled(
+                                row,
+                                CornerRadius::same(8),
+                                ACCENT_PRIMARY.gamma_multiply(0.18),
+                            );
                         } else if ui.rect_contains_pointer(rect) && edit.drag_from.is_none() {
-                            painter.rect_filled(row, CornerRadius::same(8), Color32::from_white_alpha(9));
+                            painter.rect_filled(
+                                row,
+                                CornerRadius::same(8),
+                                Color32::from_white_alpha(9),
+                            );
                         }
 
                         // Asa para arrastrar
-                        let handle = Rect::from_center_size(pos2(row.left() + 18.0, row.center().y), vec2(30.0, ROW_H - 8.0));
+                        let handle = Rect::from_center_size(
+                            pos2(row.left() + 18.0, row.center().y),
+                            vec2(30.0, ROW_H - 8.0),
+                        );
                         let h_resp = ui
-                            .interact(handle, ui.id().with(("edit_drag", tr.youtube_id.as_str())), Sense::drag())
+                            .interact(
+                                handle,
+                                ui.id().with(("edit_drag", tr.youtube_id.as_str())),
+                                Sense::drag(),
+                            )
                             .on_hover_cursor(egui::CursorIcon::Grab);
                         if h_resp.drag_started() {
                             edit.drag_from = Some(i);
                         }
-                        let h_col = if h_resp.hovered() || dragged { TEXT_PRIMARY } else { TEXT_MUTED };
+                        let h_col = if h_resp.hovered() || dragged {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        };
                         for k in -1..=1 {
                             let y = handle.center().y + k as f32 * 5.0;
-                            painter.hline(handle.center().x - 7.0..=handle.center().x + 7.0, y, Stroke::new(1.6_f32, h_col));
+                            painter.hline(
+                                handle.center().x - 7.0..=handle.center().x + 7.0,
+                                y,
+                                Stroke::new(1.6_f32, h_col),
+                            );
                         }
 
                         painter.text(
@@ -464,20 +595,35 @@ impl FreePlayGui {
                             FontId::proportional(13.0),
                             TEXT_MUTED,
                         );
-                        let thumb = Rect::from_min_size(pos2(row.left() + 74.0, row.center().y - 20.0), Vec2::splat(40.0));
+                        let thumb = Rect::from_min_size(
+                            pos2(row.left() + 74.0, row.center().y - 20.0),
+                            Vec2::splat(40.0),
+                        );
                         let art = self.cover_for(tr, thumb.width());
                         paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
 
                         // Controles a la derecha
                         let btn = vec2(30.0, 26.0);
                         let y0 = row.center().y - btn.y / 2.0;
-                        let r_remove = Rect::from_min_size(pos2(row.right() - 14.0 - 64.0, y0), vec2(64.0, btn.y));
-                        let r_down = Rect::from_min_size(pos2(r_remove.left() - 8.0 - btn.x, y0), btn);
+                        let r_remove = Rect::from_min_size(
+                            pos2(row.right() - 14.0 - 64.0, y0),
+                            vec2(64.0, btn.y),
+                        );
+                        let r_down =
+                            Rect::from_min_size(pos2(r_remove.left() - 8.0 - btn.x, y0), btn);
                         let r_up = Rect::from_min_size(pos2(r_down.left() - 6.0 - btn.x, y0), btn);
-                        if i > 0 && arrow_button(ui, r_up, ("up", i), true).on_hover_text("Subir").clicked() {
+                        if i > 0
+                            && arrow_button(ui, r_up, ("up", i), true)
+                                .on_hover_text("Subir")
+                                .clicked()
+                        {
                             actions.push(EditRowAction::MoveUp(i));
                         }
-                        if i + 1 < n && arrow_button(ui, r_down, ("down", i), false).on_hover_text("Bajar").clicked() {
+                        if i + 1 < n
+                            && arrow_button(ui, r_down, ("down", i), false)
+                                .on_hover_text("Bajar")
+                                .clicked()
+                        {
                             actions.push(EditRowAction::MoveDown(i));
                         }
                         if overlay_button(ui, r_remove, ("rm", i), "Quitar").clicked() {
@@ -486,12 +632,23 @@ impl FreePlayGui {
 
                         let tx = thumb.right() + 12.0;
                         let max_w = (r_up.left() - 16.0 - tx).max(60.0);
-                        painter.galley(pos2(tx, row.center().y - 18.0), trunc_galley(ui, &tr.titulo, 14.5, TEXT_PRIMARY, max_w), TEXT_PRIMARY);
-                        painter.galley(pos2(tx, row.center().y + 3.0), trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w), TEXT_SECONDARY);
+                        painter.galley(
+                            pos2(tx, row.center().y - 18.0),
+                            trunc_galley(ui, &tr.titulo, 14.5, TEXT_PRIMARY, max_w),
+                            TEXT_PRIMARY,
+                        );
+                        painter.galley(
+                            pos2(tx, row.center().y + 3.0),
+                            trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w),
+                            TEXT_SECONDARY,
+                        );
 
                         // Destino de la cancion arrastrada
                         if let (Some(_), Some(pos)) = (edit.drag_from, pointer) {
-                            if pos.y >= rect.top() && pos.y < rect.bottom() && clip.y_range().contains(pos.y) {
+                            if pos.y >= rect.top()
+                                && pos.y < rect.bottom()
+                                && clip.y_range().contains(pos.y)
+                            {
                                 let before = pos.y < rect.center().y;
                                 drop_at = Some(if before { i } else { i + 1 });
                                 let y = if before { rect.top() } else { rect.bottom() };
@@ -502,7 +659,8 @@ impl FreePlayGui {
 
                     if edit.drag_from.is_some() {
                         if let Some((y, xr)) = drop_line.clone() {
-                            ui.painter().hline(xr, y, Stroke::new(2.5_f32, ACCENT_PRIMARY));
+                            ui.painter()
+                                .hline(xr, y, Stroke::new(2.5_f32, ACCENT_PRIMARY));
                         }
                         // Desplazamiento automatico al arrastrar cerca de los bordes
                         if let Some(pos) = pointer {
@@ -536,7 +694,9 @@ impl FreePlayGui {
         for a in actions {
             match a {
                 EditRowAction::MoveUp(i) if i > 0 => edit.tracks.swap(i, i - 1),
-                EditRowAction::MoveDown(i) if i + 1 < edit.tracks.len() => edit.tracks.swap(i, i + 1),
+                EditRowAction::MoveDown(i) if i + 1 < edit.tracks.len() => {
+                    edit.tracks.swap(i, i + 1)
+                }
                 EditRowAction::Remove(i) if i < edit.tracks.len() => {
                     edit.tracks.remove(i);
                 }
@@ -573,15 +733,35 @@ impl FreePlayGui {
         // Indice / indicador animado
         let idx_c = pos2(row.left() + 22.0, row.center().y);
         if is_cur {
-            paint_playing_bars(&painter, Rect::from_center_size(idx_c, vec2(14.0, 14.0)), now_t, playing, ACCENT_PRIMARY);
+            paint_playing_bars(
+                &painter,
+                Rect::from_center_size(idx_c, vec2(14.0, 14.0)),
+                now_t,
+                playing,
+                ACCENT_PRIMARY,
+            );
         } else if hovered {
-            crate::gui::widgets::paint_icon(&painter, Rect::from_center_size(idx_c, Vec2::splat(18.0)), Icon::Play, TEXT_PRIMARY);
+            crate::gui::widgets::paint_icon(
+                &painter,
+                Rect::from_center_size(idx_c, Vec2::splat(18.0)),
+                Icon::Play,
+                TEXT_PRIMARY,
+            );
         } else {
-            painter.text(idx_c, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(13.0), TEXT_MUTED);
+            painter.text(
+                idx_c,
+                Align2::CENTER_CENTER,
+                format!("{}", i + 1),
+                FontId::proportional(13.0),
+                TEXT_MUTED,
+            );
         }
 
         // Miniatura
-        let thumb = Rect::from_min_size(pos2(row.left() + 44.0, row.center().y - 20.0), Vec2::splat(40.0));
+        let thumb = Rect::from_min_size(
+            pos2(row.left() + 44.0, row.center().y - 20.0),
+            Vec2::splat(40.0),
+        );
         let art = self.cover_for(tr, thumb.width());
         paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
 
@@ -603,7 +783,13 @@ impl FreePlayGui {
                 _ if tr.local_ok => ("Offline", ACCENT_GREEN),
                 _ => ("Stream", TEXT_MUTED),
             };
-            let badge = pill(&painter, pos2(right_edge, row.center().y), badge_txt, badge_fg, badge_fg.gamma_multiply(0.14));
+            let badge = pill(
+                &painter,
+                pos2(right_edge, row.center().y),
+                badge_txt,
+                badge_fg,
+                badge_fg.gamma_multiply(0.14),
+            );
             right_edge = badge.left() - 10.0;
         }
 
@@ -612,8 +798,14 @@ impl FreePlayGui {
         let btn_w = [64.0, 70.0];
         let reserved = btn_w[0] + btn_w[1] + 12.0;
         if hovered {
-            let r_save = Rect::from_min_size(pos2(right_edge - btn_w[1], row.center().y - btn_h / 2.0), vec2(btn_w[1], btn_h));
-            let r_queue = Rect::from_min_size(pos2(r_save.left() - 6.0 - btn_w[0], r_save.top()), vec2(btn_w[0], btn_h));
+            let r_save = Rect::from_min_size(
+                pos2(right_edge - btn_w[1], row.center().y - btn_h / 2.0),
+                vec2(btn_w[1], btn_h),
+            );
+            let r_queue = Rect::from_min_size(
+                pos2(r_save.left() - 6.0 - btn_w[0], r_save.top()),
+                vec2(btn_w[0], btn_h),
+            );
             if overlay_button(ui, r_queue, ("q", i), "+ Cola").clicked() {
                 actions.push(RowAction::Enqueue(tr.clone()));
             }
@@ -626,15 +818,24 @@ impl FreePlayGui {
         let tx = thumb.right() + 12.0;
         let max_w = (right_edge - reserved - tx).max(60.0);
         let title_col = if is_cur { ACCENT_PRIMARY } else { TEXT_PRIMARY };
-        painter.galley(pos2(tx, row.center().y - 18.0), trunc_galley(ui, &tr.titulo, 14.5, title_col, max_w), title_col);
-        painter.galley(pos2(tx, row.center().y + 3.0), trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w), TEXT_SECONDARY);
+        painter.galley(
+            pos2(tx, row.center().y - 18.0),
+            trunc_galley(ui, &tr.titulo, 14.5, title_col, max_w),
+            title_col,
+        );
+        painter.galley(
+            pos2(tx, row.center().y + 3.0),
+            trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w),
+            TEXT_SECONDARY,
+        );
 
         if resp.clicked() {
             actions.push(RowAction::Play(i));
         }
         let has_custom = self.custom_song_covers.contains_key(&tr.youtube_id);
         let is_radio_pick = self.rec_scores.contains_key(&tr.youtube_id);
-        let in_library = matches!(self.active_view, ViewKind::Library | ViewKind::Explore) && tr.id.is_some();
+        let in_library =
+            matches!(self.active_view, ViewKind::Library | ViewKind::Explore) && tr.id.is_some();
         resp.context_menu(|ui| {
             if ui.button("Reproducir").clicked() {
                 actions.push(RowAction::Play(i));

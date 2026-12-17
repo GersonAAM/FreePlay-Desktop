@@ -42,10 +42,21 @@ struct PaletteEntry {
 }
 
 impl PaletteEntry {
-    fn new(target: PaletteTarget, title: impl Into<String>, subtitle: impl Into<String>, tag: impl Into<String>) -> Self {
+    fn new(
+        target: PaletteTarget,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        tag: impl Into<String>,
+    ) -> Self {
         let (title, subtitle) = (title.into(), subtitle.into());
         let haystack = fold(&format!("{title} {subtitle}"));
-        Self { target, title, subtitle, tag: tag.into(), haystack }
+        Self {
+            target,
+            title,
+            subtitle,
+            tag: tag.into(),
+            haystack,
+        }
     }
 }
 
@@ -70,7 +81,10 @@ fn match_score(haystack: &str, title_folded: &str, words: &[String]) -> Option<u
     };
     Some(if title_folded.starts_with(first.as_str()) {
         0
-    } else if title_folded.split_whitespace().any(|w| w.starts_with(first.as_str())) {
+    } else if title_folded
+        .split_whitespace()
+        .any(|w| w.starts_with(first.as_str()))
+    {
         1
     } else {
         2
@@ -113,7 +127,11 @@ impl FreePlayGui {
         pal.songs_query = pal.query.clone();
         let token = pal.songs_token;
         let words = query_words(&pal.query);
-        let longest = words.iter().max_by_key(|w| w.chars().count()).cloned().unwrap_or_default();
+        let longest = words
+            .iter()
+            .max_by_key(|w| w.chars().count())
+            .cloned()
+            .unwrap_or_default();
         let db = self.db.clone();
         let tx = self.tx.clone();
         self.rt.spawn_blocking(move || {
@@ -155,17 +173,34 @@ impl FreePlayGui {
                 ShortcutAction::Settings => "Abrir configuración".to_string(),
                 a => a.label().to_string(),
             };
-            let tag = self.binding(action).map(|c| c.display()).unwrap_or_default();
-            out.push(PaletteEntry::new(PaletteTarget::Action(action), title, "Acción", tag));
+            let tag = self
+                .binding(action)
+                .map(|c| c.display())
+                .unwrap_or_default();
+            out.push(PaletteEntry::new(
+                PaletteTarget::Action(action),
+                title,
+                "Acción",
+                tag,
+            ));
         }
-        let offline = if net::is_offline() { "Volver a conectarse" } else { "Activar modo sin conexión" };
+        let offline = if net::is_offline() {
+            "Volver a conectarse"
+        } else {
+            "Activar modo sin conexión"
+        };
         for (nav, title) in [
             (PaletteNav::Home, "Ir al Inicio"),
             (PaletteNav::Library, "Ir a la biblioteca"),
             (PaletteNav::Queue, "Ver la cola de reproducción"),
             (PaletteNav::ToggleOffline, offline),
         ] {
-            out.push(PaletteEntry::new(PaletteTarget::Nav(nav), title, "Navegación", ""));
+            out.push(PaletteEntry::new(
+                PaletteTarget::Nav(nav),
+                title,
+                "Navegación",
+                "",
+            ));
         }
         for pl in self.playlists.iter() {
             out.push(PaletteEntry::new(
@@ -177,11 +212,25 @@ impl FreePlayGui {
         }
         let current = self.player.eq_preset_name();
         for (name, _) in EQ_PRESETS {
-            let sub = if current == name { "Ecualizador · activo" } else { "Ecualizador" };
-            out.push(PaletteEntry::new(PaletteTarget::EqPreset(name), format!("EQ: {name}"), sub, "Preset"));
+            let sub = if current == name {
+                "Ecualizador · activo"
+            } else {
+                "Ecualizador"
+            };
+            out.push(PaletteEntry::new(
+                PaletteTarget::EqPreset(name),
+                format!("EQ: {name}"),
+                sub,
+                "Preset",
+            ));
         }
         for t in &pal.songs {
-            out.push(PaletteEntry::new(PaletteTarget::Song(Box::new(t.clone())), t.titulo.clone(), t.canal.clone(), "Canción"));
+            out.push(PaletteEntry::new(
+                PaletteTarget::Song(Box::new(t.clone())),
+                t.titulo.clone(),
+                t.canal.clone(),
+                "Canción",
+            ));
         }
         out
     }
@@ -264,12 +313,17 @@ impl FreePlayGui {
             return;
         }
         if up {
-            pal.selected = pal.selected.checked_sub(1).unwrap_or(results.len().saturating_sub(1));
+            pal.selected = pal
+                .selected
+                .checked_sub(1)
+                .unwrap_or(results.len().saturating_sub(1));
         }
         if down && !results.is_empty() {
             pal.selected = (pal.selected + 1) % results.len();
         }
-        let mut chosen = enter.then(|| results.get(pal.selected).map(|e| e.target.clone())).flatten();
+        let mut chosen = enter
+            .then(|| results.get(pal.selected).map(|e| e.target.clone()))
+            .flatten();
         let mut close = false;
         let accent = self.accent();
 
@@ -280,7 +334,8 @@ impl FreePlayGui {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
                 close |= resp.clicked();
             });
 
@@ -294,7 +349,12 @@ impl FreePlayGui {
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(10))
-                    .shadow(egui::epaint::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(160) })
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_black_alpha(160),
+                    })
                     .show(ui, |ui| {
                         ui.set_width(PALETTE_WIDTH);
                         let edit = ui.add(
@@ -319,7 +379,9 @@ impl FreePlayGui {
                         if results.is_empty() {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("Sin resultados").color(TEXT_MUTED).size(13.0));
+                                ui.label(
+                                    RichText::new("Sin resultados").color(TEXT_MUTED).size(13.0),
+                                );
                             });
                             ui.add_space(16.0);
                             return;
@@ -338,7 +400,9 @@ impl FreePlayGui {
                                     if selected && (up || down) {
                                         ui.scroll_to_rect(rect, None);
                                     }
-                                    if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                    if resp.hovered()
+                                        && ui.input(|i| i.pointer.delta() != Vec2::ZERO)
+                                    {
                                         pal.selected = i;
                                     }
                                     if resp.clicked() {
@@ -372,7 +436,14 @@ impl FreePlayGui {
         }
     }
 
-    fn paint_palette_row(&mut self, ui: &mut egui::Ui, rect: Rect, entry: &PaletteEntry, selected: bool, accent: Color32) {
+    fn paint_palette_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        entry: &PaletteEntry,
+        selected: bool,
+        accent: Color32,
+    ) {
         let p = ui.painter();
         if selected {
             p.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.18));
@@ -382,7 +453,10 @@ impl FreePlayGui {
                 accent,
             );
         }
-        let icon = Rect::from_min_size(rect.min + vec2(10.0, 6.0), Vec2::splat(rect.height() - 12.0));
+        let icon = Rect::from_min_size(
+            rect.min + vec2(10.0, 6.0),
+            Vec2::splat(rect.height() - 12.0),
+        );
         match &entry.target {
             PaletteTarget::Song(t) => {
                 let art = self.cover_for(t, icon.width());
@@ -394,22 +468,35 @@ impl FreePlayGui {
             }
             target => {
                 let glyph = match target {
-                    PaletteTarget::Action(ShortcutAction::PlayPause) if self.cached_status.is_playing => Icon::Pause,
+                    PaletteTarget::Action(ShortcutAction::PlayPause)
+                        if self.cached_status.is_playing =>
+                    {
+                        Icon::Pause
+                    }
                     PaletteTarget::Action(ShortcutAction::PlayPause) => Icon::Play,
                     PaletteTarget::Action(ShortcutAction::Next) => Icon::Next,
                     PaletteTarget::Action(ShortcutAction::Previous) => Icon::Prev,
                     PaletteTarget::Action(ShortcutAction::Shuffle) => Icon::Shuffle,
                     PaletteTarget::Action(ShortcutAction::Repeat) => Icon::Repeat,
                     PaletteTarget::Action(ShortcutAction::Mute) => Icon::Mute,
-                    PaletteTarget::Action(ShortcutAction::VolumeUp | ShortcutAction::VolumeDown) => Icon::Volume,
+                    PaletteTarget::Action(
+                        ShortcutAction::VolumeUp | ShortcutAction::VolumeDown,
+                    ) => Icon::Volume,
                     PaletteTarget::Action(ShortcutAction::MiniPlayer) => Icon::Mini,
                     PaletteTarget::Action(ShortcutAction::NowPlaying) => Icon::Expand,
-                    PaletteTarget::Nav(PaletteNav::Home | PaletteNav::Library | PaletteNav::Queue) => Icon::Back,
+                    PaletteTarget::Nav(
+                        PaletteNav::Home | PaletteNav::Library | PaletteNav::Queue,
+                    ) => Icon::Back,
                     _ => Icon::Add,
                 };
                 let p = ui.painter();
                 p.rect_filled(icon, CornerRadius::same(6), Color32::from_white_alpha(12));
-                paint_icon(p, icon.shrink(icon.width() * 0.24), glyph, if selected { accent } else { TEXT_SECONDARY });
+                paint_icon(
+                    p,
+                    icon.shrink(icon.width() * 0.24),
+                    glyph,
+                    if selected { accent } else { TEXT_SECONDARY },
+                );
             }
         }
 
@@ -425,7 +512,13 @@ impl FreePlayGui {
         p.galley(pos2(text_left, y), title, TEXT_PRIMARY);
         p.galley(pos2(text_left, y + title_h + 2.0), sub, TEXT_MUTED);
         if !entry.tag.is_empty() {
-            pill(p, pos2(rect.right() - 12.0, rect.center().y), &entry.tag, TEXT_SECONDARY, Color32::from_white_alpha(14));
+            pill(
+                p,
+                pos2(rect.right() - 12.0, rect.center().y),
+                &entry.tag,
+                TEXT_SECONDARY,
+                Color32::from_white_alpha(14),
+            );
         }
     }
 }
@@ -438,12 +531,28 @@ mod tests {
     fn la_busqueda_exige_todas_las_palabras_y_premia_el_inicio() {
         let words = query_words("bad bun");
         let hay = fold("Bad Bunny - Tití Me Preguntó Bad Bunny");
-        assert_eq!(match_score(&hay, &fold("Bad Bunny - Tití Me Preguntó"), &words), Some(0));
-        assert_eq!(match_score(&fold("Otra canción Bad Bunny"), &fold("Otra canción"), &words), Some(2));
-        assert_eq!(match_score(&fold("Shakira"), &fold("Shakira"), &words), None);
+        assert_eq!(
+            match_score(&hay, &fold("Bad Bunny - Tití Me Preguntó"), &words),
+            Some(0)
+        );
+        assert_eq!(
+            match_score(
+                &fold("Otra canción Bad Bunny"),
+                &fold("Otra canción"),
+                &words
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            match_score(&fold("Shakira"), &fold("Shakira"), &words),
+            None
+        );
         // Sin tildes ni mayusculas.
         let words = query_words("TITI");
-        assert_eq!(match_score(&hay, &fold("Tití Me Preguntó"), &words), Some(0));
+        assert_eq!(
+            match_score(&hay, &fold("Tití Me Preguntó"), &words),
+            Some(0)
+        );
     }
 
     #[test]

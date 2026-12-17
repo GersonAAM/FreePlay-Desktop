@@ -108,7 +108,8 @@ impl HomeFeed {
 pub fn top_artists(stats: &ListeningStats, library: &[Track], n: usize) -> Vec<String> {
     let mut score: HashMap<String, f64> = HashMap::new();
     for (key, a) in &stats.artists {
-        let s = a.completes as f64 * 3.0 + a.partials as f64 + a.plays as f64 * 0.5 - a.skips as f64 * 2.0;
+        let s = a.completes as f64 * 3.0 + a.partials as f64 + a.plays as f64 * 0.5
+            - a.skips as f64 * 2.0;
         *score.entry(key.clone()).or_default() += s;
     }
     for track in library {
@@ -157,7 +158,10 @@ pub async fn build_feed(
         let (yt, limit) = (yt.clone(), limit.clone());
         set.spawn(async move {
             let _permit = limit.acquire_owned().await.ok()?;
-            let releases = yt.channel_releases(&ch.id, RELEASES_PER_ARTIST).await.ok()?;
+            let releases = yt
+                .channel_releases(&ch.id, RELEASES_PER_ARTIST)
+                .await
+                .ok()?;
             Some((idx, ch.name, releases))
         });
     }
@@ -177,7 +181,16 @@ pub async fn build_feed(
         set.spawn(async move {
             let _permit = limit.acquire_owned().await.ok()?;
             let tracks = yt.playlist_tracks(&id).await.ok()?;
-            (!tracks.is_empty()).then_some((idx, rank, HomeAlbum { id, title, artist, tracks }))
+            (!tracks.is_empty()).then_some((
+                idx,
+                rank,
+                HomeAlbum {
+                    id,
+                    title,
+                    artist,
+                    tracks,
+                },
+            ))
         });
     }
     let mut found: Vec<(usize, usize, HomeAlbum)> = Vec::new();
@@ -239,7 +252,13 @@ mod tests {
     use crate::core::recommender::ArtistStats;
 
     fn track(id: &str, title: &str, canal: &str) -> Track {
-        Track::new(id, title, canal, 200, format!("https://www.youtube.com/watch?v={id}"))
+        Track::new(
+            id,
+            title,
+            canal,
+            200,
+            format!("https://www.youtube.com/watch?v={id}"),
+        )
     }
 
     fn album(id: &str, artist: &str, ids: &[&str]) -> HomeAlbum {
@@ -256,11 +275,21 @@ mod tests {
         let mut stats = ListeningStats::default();
         stats.artists.insert(
             "artista a".into(),
-            ArtistStats { plays: 10, completes: 9, partials: 0, skips: 0 },
+            ArtistStats {
+                plays: 10,
+                completes: 9,
+                partials: 0,
+                skips: 0,
+            },
         );
         stats.artists.insert(
             "artista b".into(),
-            ArtistStats { plays: 10, completes: 0, partials: 0, skips: 10 },
+            ArtistStats {
+                plays: 10,
+                completes: 0,
+                partials: 0,
+                skips: 10,
+            },
         );
         let library = vec![track("aaaaaaaaaaa", "Cancion", "Artista C")];
         let top = top_artists(&stats, &library, 5);
@@ -274,7 +303,10 @@ mod tests {
             (1, 0, album("B1", "B", &["b1"])),
             (1, 1, album("B2", "B", &["b2", "b3"])),
         ];
-        let ids: Vec<String> = interleave_new_tracks(&found).into_iter().map(|t| t.youtube_id).collect();
+        let ids: Vec<String> = interleave_new_tracks(&found)
+            .into_iter()
+            .map(|t| t.youtube_id)
+            .collect();
         assert_eq!(ids, ["a1", "b1", "a2", "b2", "a3", "b3", "a4"]);
     }
 

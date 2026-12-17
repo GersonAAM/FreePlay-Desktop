@@ -12,8 +12,8 @@ use url::Url;
 use crate::core::database::Track;
 use crate::core::net;
 use crate::core::text::{
-    brackets_re, channel_suffix_re, collapse_spaces, label_word_re, normalize, normalize_title, variant_tags,
-    video_noise_re, TITLE_SEPARATORS,
+    brackets_re, channel_suffix_re, collapse_spaces, label_word_re, normalize, normalize_title,
+    variant_tags, video_noise_re, TITLE_SEPARATORS,
 };
 use crate::core::youtube::YouTubeService;
 
@@ -404,11 +404,7 @@ pub fn parse_lyrics_payload(
             } else {
                 let text = clean_lyric_text(raw_body);
                 if text.is_empty() {
-                    if lines
-                        .last()
-                        .map(|l| l.text == "[ ~ ~ ~ ]")
-                        .unwrap_or(false)
-                    {
+                    if lines.last().map(|l| l.text == "[ ~ ~ ~ ]").unwrap_or(false) {
                         continue;
                     }
                     lines.push(LyricLine {
@@ -888,7 +884,8 @@ impl LyricsService {
         let usable = |(lang, url): &&(String, String)| {
             lang != "live_chat" && lang != "rechat" && is_trusted_subtitle_url(url)
         };
-        let preferred = |(lang, _): &&(String, String)| lang.starts_with("es") || lang.starts_with("en");
+        let preferred =
+            |(lang, _): &&(String, String)| lang.starts_with("es") || lang.starts_with("en");
         let subtitle = meta
             .subtitles
             .iter()
@@ -914,9 +911,8 @@ impl LyricsService {
                 let base_sec = t_start_ms / 1000.0;
                 let mut word_chunks = Vec::new();
                 for seg in segs {
-                    let word_txt = clean_lyric_text(
-                        seg.get("utf8").and_then(|v| v.as_str()).unwrap_or(""),
-                    );
+                    let word_txt =
+                        clean_lyric_text(seg.get("utf8").and_then(|v| v.as_str()).unwrap_or(""));
                     if word_txt.is_empty() {
                         continue;
                     }
@@ -980,7 +976,6 @@ impl LyricsService {
     }
 
     async fn fetch_lyrics_uncached(&self, track: &Track, duration_hint: f64) -> LyricsDocument {
-
         let dur = if duration_hint > 0.0 {
             duration_hint
         } else {
@@ -1102,9 +1097,15 @@ mod tests {
 
     #[test]
     fn test_url_subtitulos() {
-        assert!(is_trusted_subtitle_url("https://www.youtube.com/api/timedtext?v=x&fmt=json3"));
-        assert!(!is_trusted_subtitle_url("http://www.youtube.com/api/timedtext"));
-        assert!(!is_trusted_subtitle_url("https://evil.example/api/timedtext"));
+        assert!(is_trusted_subtitle_url(
+            "https://www.youtube.com/api/timedtext?v=x&fmt=json3"
+        ));
+        assert!(!is_trusted_subtitle_url(
+            "http://www.youtube.com/api/timedtext"
+        ));
+        assert!(!is_trusted_subtitle_url(
+            "https://evil.example/api/timedtext"
+        ));
         assert!(!is_trusted_subtitle_url("file:///etc/passwd"));
     }
 }
