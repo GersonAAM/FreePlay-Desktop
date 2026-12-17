@@ -26,6 +26,11 @@ pub enum Icon {
     Back,
     Pin,
     Add,
+    /// Ventana con un recuadro en la esquina: mini-reproductor.
+    Mini,
+    /// Volver a la ventana completa.
+    Expand,
+    Close,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -168,6 +173,32 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(c, r, stroke);
             painter.line_segment([pos2(c.x - d, c.y), pos2(c.x + d, c.y)], stroke);
             painter.line_segment([pos2(c.x, c.y - d), pos2(c.x, c.y + d)], stroke);
+        }
+        Icon::Mini => {
+            let outer = Rect::from_center_size(c, vec2(s * 0.82, s * 0.64));
+            painter.rect_stroke(outer, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            let inner = Rect::from_min_max(
+                pos2(c.x + s * 0.02, c.y + s * 0.02),
+                outer.max - vec2(s * 0.10, s * 0.09),
+            );
+            painter.rect_filled(inner, CornerRadius::same(1), color);
+        }
+        Icon::Expand => {
+            let d = s * 0.30;
+            let head = s * 0.16;
+            for (tip, dir) in [
+                (pos2(c.x + d, c.y - d), vec2(1.0, -1.0)),
+                (pos2(c.x - d, c.y + d), vec2(-1.0, 1.0)),
+            ] {
+                painter.line_segment([tip - dir * d * 0.75, tip], stroke);
+                painter.line_segment([tip, tip - vec2(dir.x * head, 0.0)], stroke);
+                painter.line_segment([tip, tip - vec2(0.0, dir.y * head)], stroke);
+            }
+        }
+        Icon::Close => {
+            let d = s * 0.26;
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
         }
     }
 }

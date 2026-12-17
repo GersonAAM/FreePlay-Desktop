@@ -139,6 +139,7 @@ impl FreePlayGui {
                     ui.set_width(input_w);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_input)
+                            .id(egui::Id::new(SEARCH_FIELD_ID))
                             .frame(false)
                             .desired_width(input_w)
                             .font(FontId::proportional(14.0))

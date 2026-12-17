@@ -16,7 +16,10 @@ La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. N
 - **Portadas:** las miniaturas de YouTube se descargan, se recortan en cuadrado y se guardan en caché local para verlas también sin conexión. Puedes asignar portadas propias (`.jpg`, `.png`, `.webp`) a canciones y playlists con el selector de archivos del sistema. La portada personalizada siempre tiene prioridad.
 - **Letras sincronizadas:** letras LRC de [LRCLIB](https://lrclib.net) con respaldo en los subtítulos de YouTube. El verso activo se resalta palabra por palabra, se puede ajustar el desfase (±0.5 s) y un clic en un verso salta a ese momento. Las letras verificadas se guardan para usarlas sin conexión.
 - **Ecualizador en tiempo real:** 5 bandas (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`, de `-12 dB` a `+12 dB`) aplicadas al vuelo con el filtro `lavfi` de `mpv`. Incluye controles simplificados de graves, medios y agudos, y los presets `Plano`, `Bass Boost`, `Vocal` y `Agudos`.
-- **Visualizador FFT a 60 FPS:** barras simétricas y círculo de onda dibujados con `egui::Painter`. En Linux analiza el audio real del sistema con `parec` + `rustfft`; si `parec` no está disponible, muestra una animación aproximada basada en la actividad del reproductor.
+- **Visualizador FFT a 60 FPS:** barras simétricas y círculo de onda dibujados con `egui::Painter`. En Linux analiza el audio real del sistema con `parec` + `rustfft`; si `parec` no está disponible, muestra una animación aproximada basada en la actividad del reproductor. El modo de color «Portada» (por defecto) pinta barras, onda, fondo y karaoke con la paleta dominante de la carátula que suena.
+- **Acentos según la portada:** la barra del reproductor, la barra de progreso y los botones activos se tiñen con los colores de la canción actual, con transiciones suaves. Se desactiva en Configuración → Escritorio.
+- **Mini-reproductor flotante:** la ventana se convierte en una barra compacta o un cuadrado con la carátula, sin bordes y siempre encima, acoplado a la esquina elegida. Los controles y el tiempo aparecen al pasar el ratón; la barra de progreso inferior permite saltar con un clic. Se arrastra para moverlo, clic derecho cambia forma y esquina, y doble clic vuelve a la ventana completa. En Wayland el compositor decide la posición y si queda por encima.
+- **Paleta de comandos (`Ctrl+K`):** buscador rápido para saltar a cualquier canción de la biblioteca, playlist, preset de ecualizador, vista (inicio, biblioteca, cola, visualizador, modo inmersivo) o acción, todo desde el teclado.
 - **Controles de reproducción:** aleatorio, repetir (cola o una canción), cola de usuario, precarga de la siguiente pista y menú contextual por canción (agregar a la cola, guardar en playlist, cambiar portada, quitar de la playlist).
 - **Controles multimedia del sistema:** integración con MPRIS2 en Linux y SMTC en Windows. Las teclas multimedia del teclado, el panel del sistema y la pantalla de bloqueo controlan la reproducción (play/pausa, siguiente, anterior, saltos y volumen) y muestran título, artista y portada de la canción actual.
 - **Bandeja del sistema y notificaciones:** al cerrar la ventana la música sigue sonando y FreePlay queda en la bandeja, con un menú para mostrar la ventana, pausar, cambiar de canción o salir. Al cambiar de canción con la ventana en segundo plano aparece una notificación con título, artista y portada. Ambas opciones se pueden desactivar en Configuración → Escritorio. En GNOME, la bandeja requiere la extensión AppIndicator; sin bandeja, cerrar la ventana cierra la app. En Wayland la ventana se minimiza en lugar de ocultarse, porque el compositor no permite ocultarla.
@@ -24,9 +27,19 @@ La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. N
 
 ### Atajos
 
-| Acción | Atajo |
+Los atajos de teclado se pueden cambiar o quitar en Configuración → Atajos de teclado. Con un campo de texto enfocado solo responden los que usan `Ctrl` o `Alt`.
+
+| Acción | Atajo por defecto |
 | --- | --- |
-| Reproducir / pausar | `Espacio` (fuera de los campos de texto) |
+| Paleta de comandos | `Ctrl+K` |
+| Reproducir / pausar | `Espacio` |
+| Siguiente / anterior | `Ctrl+→` / `Ctrl+←` |
+| Adelantar / retroceder 10 s | `→` / `←` |
+| Subir / bajar volumen | `Ctrl+↑` / `Ctrl+↓` |
+| Silenciar · Aleatorio · Repetir | `M` · `S` · `R` |
+| Mini-reproductor flotante | `Ctrl+M` |
+| Modo inmersivo · Visualizador | `L` · `V` |
+| Ir al buscador · Configuración | `Ctrl+F` · `Ctrl+,` |
 | Buscar | `Enter` en la barra de búsqueda |
 | Menú de una canción | Clic derecho sobre la fila |
 | Abrir la vista inmersiva | Clic en la portada o el título de la barra inferior |

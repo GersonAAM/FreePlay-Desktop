@@ -6,7 +6,7 @@ use eframe::egui::epaint::{PathShape, PathStroke};
 use eframe::egui::{Align2, Color32, CornerRadius, FontId, Galley, Painter, Pos2, Rect, Stroke, Ui, Vec2};
 
 use crate::core::audio_fft::{
-    hsv_to_rgb, resolve_spectrum_rgb, ColorMode, ShapeMode, SolidColorPreset, SpectrumPhysics,
+    hsv_to_rgb, resolve_spectrum_rgb, vivid_rgb, ColorMode, SpectrumColors, ShapeMode, SolidColorPreset, SpectrumPhysics,
     SpectrumSnapshot, NUM_BANDS,
 };
 use crate::core::database::Track;
@@ -17,6 +17,8 @@ pub struct GuiVisualizerState {
     pub color_mode: ColorMode,
     pub solid_preset: SolidColorPreset,
     pub physics: SpectrumPhysics,
+    /// Colores dominantes de la portada que suena, ya en transicion suave.
+    pub cover: [Color32; 2],
     last_step: Option<Instant>,
 }
 
@@ -24,9 +26,10 @@ impl Default for GuiVisualizerState {
     fn default() -> Self {
         Self {
             shape_mode: ShapeMode::Bars,
-            color_mode: ColorMode::Frecuencias,
+            color_mode: ColorMode::Portada,
             solid_preset: SolidColorPreset::Lavanda,
             physics: SpectrumPhysics::default(),
+            cover: [Color32::from_rgb(0x4a, 0x14, 0x60), Color32::from_rgb(0x20, 0x06, 0x2d)],
             last_step: None,
         }
     }
@@ -41,6 +44,46 @@ impl GuiVisualizerState {
         self.last_step = Some(now);
         self.physics.step(snap, dt);
     }
+
+    fn colors(&self) -> SpectrumColors {
+        SpectrumColors {
+            mode: self.color_mode,
+            solid: self.solid_preset,
+            cover: self.cover.map(|c| (c.r(), c.g(), c.b())),
+        }
+    }
+}
+
+fn rgb32((r, g, b): (u8, u8, u8)) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Fondo del lienzo: liso o, en modo portada, un velo con sus colores.
+fn paint_background(painter: &Painter, rect: Rect, state: &GuiVisualizerState) {
+    let base = Color32::from_rgb(0x20, 0x06, 0x2d);
+    painter.rect_filled(rect, 0.0, base);
+    if state.color_mode != ColorMode::Portada {
+        return;
+    }
+    let [a, b] = state.cover;
+    let glow = |c: Color32, alpha: f32| {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0) as u8)
+    };
+    // Mas luminoso cuanto mas pegan los graves.
+    let pulse = 0.18 + 0.22 * state.physics.smooth_bass.clamp(0.0, 1.0);
+    let mut mesh = eframe::egui::Mesh::default();
+    let corners = [
+        (rect.left_top(), glow(a, pulse)),
+        (rect.right_top(), glow(b, pulse * 0.7)),
+        (rect.right_bottom(), glow(b, pulse * 0.35)),
+        (rect.left_bottom(), glow(a, pulse * 0.25)),
+    ];
+    for (pos, col) in corners {
+        mesh.colored_vertex(pos, col);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
 }
 
 fn lerp_band(arr: &[f32; NUM_BANDS], t: f32) -> f32 {
@@ -63,7 +106,7 @@ pub fn paint_visualizer(
     time_pos: f64,
 ) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x20, 0x06, 0x2d));
+    paint_background(&painter, rect, state);
 
     match state.shape_mode {
         ShapeMode::Bars => paint_symmetric_bars(&painter, rect, state, snap, now_t),
@@ -75,8 +118,7 @@ pub fn paint_visualizer(
             lyrics_doc,
             lyrics_loading,
             time_pos,
-            state.color_mode,
-            state.solid_preset,
+            state.colors(),
             now_t,
         ),
     }
@@ -111,8 +153,7 @@ fn paint_symmetric_bars(
         let pos_ratio = (b_idx as f32) / ((total_bars - 1) as f32);
 
         let (r, g, b) = resolve_spectrum_rgb(
-            state.color_mode,
-            state.solid_preset,
+            state.colors(),
             u,
             val,
             pos_ratio,
@@ -178,8 +219,7 @@ fn paint_circle_wave(
         let p_in = center + Vec2::new(r_inner * cos_t, r_inner * sin_t);
 
         let (r, g, b) = resolve_spectrum_rgb(
-            state.color_mode,
-            state.solid_preset,
+            state.colors(),
             u_sym,
             radial_e,
             angle_norm,
@@ -248,10 +288,10 @@ pub fn paint_karaoke_lyrics(
     doc: Option<&LyricsDocument>,
     loading: bool,
     time_pos: f64,
-    color_mode: ColorMode,
-    solid_preset: SolidColorPreset,
+    colors: SpectrumColors,
     now_t: f32,
 ) {
+    let SpectrumColors { mode: color_mode, solid: solid_preset, cover } = colors;
     let center = rect.center();
     let Some(track) = track else {
         painter.text(
@@ -288,6 +328,11 @@ pub fn paint_karaoke_lyrics(
     };
 
     let (sung_col, pill_bg, upcoming_col) = match color_mode {
+        ColorMode::Portada => (
+            rgb32(vivid_rgb(cover[0])),
+            rgb32(vivid_rgb(cover[1])),
+            Color32::from_rgb(0x93, 0x99, 0xb2),
+        ),
         ColorMode::Solido => {
             let (r, g, b) = solid_preset.rgb();
             let c = Color32::from_rgb(r, g, b);

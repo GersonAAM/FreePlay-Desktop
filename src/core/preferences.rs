@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -13,6 +14,62 @@ pub struct DesktopPreferences {
     pub notify_track_change: bool,
     /// Muestra el consumo de RAM y el boton para liberarla.
     pub memory_monitor: bool,
+    /// Tine acentos, barra del reproductor y visualizador con la portada.
+    pub cover_accents: bool,
+    /// Forma del mini-reproductor flotante.
+    pub mini_style: MiniStyle,
+    /// Esquina de la pantalla en la que se acopla el mini-reproductor.
+    pub mini_corner: ScreenCorner,
+    /// Atajos de teclado cambiados por el usuario: id de la accion -> combinacion
+    /// ("Ctrl+K"). Las acciones ausentes usan su atajo por defecto; una cadena
+    /// vacia deja la accion sin atajo.
+    pub shortcuts: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniStyle {
+    /// Barra horizontal con portada, titulo, controles y progreso.
+    #[default]
+    Bar,
+    /// Cuadrado con la portada y los controles al pasar el raton.
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+impl ScreenCorner {
+    pub const ALL: [ScreenCorner; 4] = [
+        ScreenCorner::TopLeft,
+        ScreenCorner::TopRight,
+        ScreenCorner::BottomLeft,
+        ScreenCorner::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScreenCorner::TopLeft => "Arriba a la izquierda",
+            ScreenCorner::TopRight => "Arriba a la derecha",
+            ScreenCorner::BottomLeft => "Abajo a la izquierda",
+            ScreenCorner::BottomRight => "Abajo a la derecha",
+        }
+    }
+
+    pub fn is_left(self) -> bool {
+        matches!(self, ScreenCorner::TopLeft | ScreenCorner::BottomLeft)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, ScreenCorner::TopLeft | ScreenCorner::TopRight)
+    }
 }
 
 impl Default for DesktopPreferences {
@@ -21,6 +78,10 @@ impl Default for DesktopPreferences {
             close_to_tray: true,
             notify_track_change: true,
             memory_monitor: false,
+            cover_accents: true,
+            mini_style: MiniStyle::default(),
+            mini_corner: ScreenCorner::default(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -56,6 +117,9 @@ mod tests {
         assert!(!prefs.close_to_tray);
         assert!(prefs.notify_track_change);
         assert!(!prefs.memory_monitor);
+        assert!(prefs.cover_accents);
+        assert_eq!(prefs.mini_corner, ScreenCorner::BottomRight);
+        assert!(prefs.shortcuts.is_empty());
     }
 
     #[test]
@@ -65,6 +129,10 @@ mod tests {
             close_to_tray: false,
             notify_track_change: false,
             memory_monitor: true,
+            cover_accents: false,
+            mini_style: MiniStyle::Square,
+            mini_corner: ScreenCorner::TopLeft,
+            shortcuts: BTreeMap::from([("play_pause".to_string(), "Ctrl+P".to_string())]),
         };
         prefs.save(&path);
         assert_eq!(DesktopPreferences::load(&path), prefs);

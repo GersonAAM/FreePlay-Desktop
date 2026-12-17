@@ -11,13 +11,14 @@ impl FreePlayGui {
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
+                let [tl, tr] = self.bar_tint();
                 paint_gradient(
                     ui.painter(),
                     ui.max_rect().expand2(vec2(16.0, 10.0)),
-                    PAL_PLUM,
-                    PAL_BASE,
-                    darken(PAL_PLUM, 0.7),
-                    darken(PAL_BASE, 0.7),
+                    tl,
+                    tr,
+                    darken(tl, 0.7),
+                    darken(tr, 0.7),
                 );
                 let full = ui.max_rect();
                 // En ventanas estrechas (mosaico, HiDPI) las columnas se reparten
@@ -141,9 +142,10 @@ impl FreePlayGui {
         let shuffle = self.cached_status.shuffle;
         let loop_mode = self.cached_status.loop_mode;
         let playing = self.cached_status.is_playing;
+        let accent = self.accent();
 
-        let shuffle_col = if shuffle { ACCENT_PRIMARY } else { idle };
-        if icon_button(ui, Icon::Shuffle, small, shuffle_col, if shuffle { ACCENT_PRIMARY } else { TEXT_PRIMARY })
+        let shuffle_col = if shuffle { accent } else { idle };
+        if icon_button(ui, Icon::Shuffle, small, shuffle_col, if shuffle { accent } else { TEXT_PRIMARY })
             .on_hover_text(if shuffle { "Aleatorio: activado" } else { "Aleatorio" })
             .clicked()
         {
@@ -170,10 +172,10 @@ impl FreePlayGui {
         }
         let (rep_icon, rep_col, rep_tip) = match loop_mode {
             LoopMode::Off => (Icon::Repeat, idle, "Repetir: desactivado"),
-            LoopMode::Queue => (Icon::Repeat, ACCENT_PRIMARY, "Repetir: cola"),
-            LoopMode::One => (Icon::RepeatOne, ACCENT_PRIMARY, "Repetir: una"),
+            LoopMode::Queue => (Icon::Repeat, accent, "Repetir: cola"),
+            LoopMode::One => (Icon::RepeatOne, accent, "Repetir: una"),
         };
-        if icon_button(ui, rep_icon, small, rep_col, if loop_mode == LoopMode::Off { TEXT_PRIMARY } else { ACCENT_PRIMARY })
+        if icon_button(ui, rep_icon, small, rep_col, if loop_mode == LoopMode::Off { TEXT_PRIMARY } else { accent })
             .on_hover_text(rep_tip)
             .clicked()
         {
@@ -206,7 +208,7 @@ impl FreePlayGui {
             );
             let bar_w = (width - 2.0 * time_w - 16.0).max(60.0);
             let track_col = Color32::from_white_alpha(if immersive { 55 } else { 40 });
-            let fill = if immersive { Color32::WHITE } else { PAL_CREAM };
+            let fill = if immersive { Color32::WHITE } else { self.accent() };
             let (resp, picked) = thin_slider(ui, bar_w, ratio, fill, track_col);
             if has_dur {
                 if let Some(v) = picked {
@@ -260,15 +262,22 @@ impl FreePlayGui {
             self.player.toggle_mute();
         }
         ui.add_space(4.0);
+        let accent = self.accent();
+        if icon_button(ui, Icon::Mini, 30.0, TEXT_SECONDARY, accent)
+            .on_hover_text(format!("Mini-reproductor flotante{}", self.shortcut_hint(ShortcutAction::MiniPlayer)))
+            .clicked()
+        {
+            self.enter_mini_player();
+        }
         let settings_lbl = if compact { "Ajustes" } else { "Configuración" };
-        if soft_button(ui, settings_lbl, self.active_view == ViewKind::Settings, ACCENT_PRIMARY).clicked() {
+        if soft_button(ui, settings_lbl, self.active_view == ViewKind::Settings, accent).clicked() {
             self.open_settings();
         }
         let viz_lbl = if compact { "Visual" } else { "Visualizador" };
-        if soft_button(ui, viz_lbl, self.active_view == ViewKind::Visualizer, ACCENT_PRIMARY).clicked() {
+        if soft_button(ui, viz_lbl, self.active_view == ViewKind::Visualizer, accent).clicked() {
             self.active_view = ViewKind::Visualizer;
         }
-        if soft_button(ui, "Letras", self.active_view == ViewKind::Lyrics, ACCENT_PRIMARY).clicked() {
+        if soft_button(ui, "Letras", self.active_view == ViewKind::Lyrics, accent).clicked() {
             if self.active_view == ViewKind::Lyrics {
                 self.close_now_playing();
             } else {

@@ -47,6 +47,8 @@ impl ShapeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
+    /// Degradado con los colores dominantes de la portada que suena.
+    Portada,
     Frecuencias,
     Rgb,
     Solido,
@@ -55,6 +57,7 @@ pub enum ColorMode {
 impl ColorMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            ColorMode::Portada => "Portada",
             ColorMode::Frecuencias => "Frecuencias",
             ColorMode::Rgb => "RGB",
             ColorMode::Solido => "Solido",
@@ -63,9 +66,10 @@ impl ColorMode {
 
     pub fn cycle(self) -> Self {
         match self {
+            ColorMode::Portada => ColorMode::Frecuencias,
             ColorMode::Frecuencias => ColorMode::Rgb,
             ColorMode::Rgb => ColorMode::Solido,
-            ColorMode::Solido => ColorMode::Frecuencias,
+            ColorMode::Solido => ColorMode::Portada,
         }
     }
 }
@@ -129,16 +133,64 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
     )
 }
 
+pub fn rgb_to_hsv((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let s = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    (h, s, max)
+}
+
+/// Version luminosa de un color de portada, apta para pintar sobre fondo
+/// oscuro: conserva el tono, sube el brillo y aviva la saturacion. Los grises
+/// siguen siendo grises para no inventar un tono que la portada no tiene.
+pub fn vivid_rgb(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    let (h, s, v) = rgb_to_hsv(rgb);
+    let s = if s < 0.10 { s } else { s.clamp(0.55, 0.90) };
+    hsv_to_rgb(h, s, v.max(0.88))
+}
+
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    (ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
+}
+
+/// Como se colorea el espectro.
+#[derive(Debug, Clone, Copy)]
+pub struct SpectrumColors {
+    pub mode: ColorMode,
+    pub solid: SolidColorPreset,
+    /// Colores dominantes de la portada (principal, secundario).
+    pub cover: [(u8, u8, u8); 2],
+}
+
 pub fn resolve_spectrum_rgb(
-    color_mode: ColorMode,
-    solid_preset: SolidColorPreset,
+    colors: SpectrumColors,
     freq_ratio: f32,
     energy: f32,
     pos_ratio: f32,
     now_t: f32,
     snap: &SpectrumSnapshot,
 ) -> (u8, u8, u8) {
+    let SpectrumColors { mode: color_mode, solid: solid_preset, cover } = colors;
     match color_mode {
+        ColorMode::Portada => {
+            // Graves con el color principal, agudos con el secundario; la
+            // energia de cada banda la acerca al blanco.
+            let base = mix_rgb(vivid_rgb(cover[0]), vivid_rgb(cover[1]), freq_ratio);
+            mix_rgb(base, (255, 255, 255), energy.clamp(0.0, 1.0).powf(1.6) * 0.45)
+        }
         ColorMode::Solido => solid_preset.rgb(),
         ColorMode::Rgb => {
             let hue = (pos_ratio - now_t * 0.22).rem_euclid(1.0);
@@ -758,5 +810,29 @@ mod tests {
         state.lock_safe().last_read = Instant::now() - IDLE_LIMIT * 2;
         assert!(!publish(&state, 1, SpectrumSnapshot::default()));
         assert!(!state.lock_safe().running);
+    }
+
+    #[test]
+    fn el_color_de_portada_se_aviva_sin_cambiar_de_tono() {
+        let dark_red = (0x40, 0x08, 0x10);
+        let (h0, _, _) = rgb_to_hsv(dark_red);
+        let vivid = vivid_rgb(dark_red);
+        let (h1, s1, v1) = rgb_to_hsv(vivid);
+        assert!((h0 - h1).abs() < 0.02, "tono {h0} -> {h1}");
+        assert!(v1 >= 0.87 && s1 >= 0.55);
+        // Un gris sigue siendo gris.
+        let (_, s_grey, _) = rgb_to_hsv(vivid_rgb((0x30, 0x30, 0x30)));
+        assert!(s_grey < 0.05);
+    }
+
+    #[test]
+    fn modo_portada_va_del_color_principal_al_secundario() {
+        let snap = SpectrumSnapshot::default();
+        let cover = [(200, 20, 20), (20, 20, 200)];
+        let colors = SpectrumColors { mode: ColorMode::Portada, solid: SolidColorPreset::Lavanda, cover };
+        let lo = resolve_spectrum_rgb(colors, 0.0, 0.0, 0.0, 0.0, &snap);
+        let hi = resolve_spectrum_rgb(colors, 1.0, 0.0, 1.0, 0.0, &snap);
+        assert!(lo.0 > lo.2, "graves rojos: {lo:?}");
+        assert!(hi.2 > hi.0, "agudos azules: {hi:?}");
     }
 }

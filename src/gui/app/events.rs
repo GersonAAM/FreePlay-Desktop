@@ -7,6 +7,7 @@ impl FreePlayGui {
                 GuiEvent::MediaControl(cmd) => self.handle_media_control(cmd),
                 GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
                 GuiEvent::MemoryCleaned { before, after } => self.memory_cleaned(before, after),
+                GuiEvent::PaletteSongs { token, tracks } => self.palette_songs_loaded(token, tracks),
                 GuiEvent::TracksLoaded { token, tracks } => {
                     // La vista cambio mientras se leia: ese resultado ya no aplica.
                     if token == self.tracks_token {

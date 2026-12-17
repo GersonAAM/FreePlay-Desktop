@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::core::preferences::{MiniStyle, ScreenCorner};
+
 impl FreePlayGui {
     pub(super) fn render_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
@@ -31,6 +33,11 @@ impl FreePlayGui {
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.settings_desktop(ui);
+                });
+                ui.add_space(18.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.settings_shortcuts(ui);
                 });
                 ui.add_space(18.0);
                 card_frame().show(ui, |ui| {
@@ -431,9 +438,129 @@ impl FreePlayGui {
                 .color(TEXT_MUTED)
                 .size(11.5),
         );
+        ui.add_space(10.0);
+
+        changed |= ui
+            .checkbox(&mut self.prefs.cover_accents, "Teñir la interfaz con los colores de la portada")
+            .changed();
+        ui.label(
+            RichText::new(
+                "La barra del reproductor, la barra de progreso y los botones activos toman el color de la \
+                 canción que suena. El visualizador tiene además su propio modo de color «Portada».",
+            )
+            .color(TEXT_MUTED)
+            .size(11.5),
+        );
+        ui.add_space(14.0);
+
+        ui.label(RichText::new("Mini-reproductor flotante").color(TEXT_PRIMARY).size(14.0).strong());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Forma").color(TEXT_SECONDARY).size(12.5));
+            for (style, label) in [(MiniStyle::Bar, "Barra compacta"), (MiniStyle::Square, "Cuadrado de carátula")] {
+                if chip(ui, label, self.prefs.mini_style == style).clicked() {
+                    self.prefs.mini_style = style;
+                    changed = true;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Esquina").color(TEXT_SECONDARY).size(12.5));
+            for corner in ScreenCorner::ALL {
+                if chip(ui, corner.label(), self.prefs.mini_corner == corner).clicked() {
+                    self.prefs.mini_corner = corner;
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if outline_button(ui, "Abrir mini-reproductor").clicked() {
+                self.enter_mini_player();
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Siempre visible encima de otras ventanas.{}",
+                    self.shortcut_hint(ShortcutAction::MiniPlayer)
+                ))
+                .color(TEXT_MUTED)
+                .size(11.5),
+            );
+        });
+        let mini_note = if self.is_wayland {
+            "En Wayland el compositor decide dónde se coloca la ventana y si queda por encima de las demás."
+        } else {
+            "Arrástralo para moverlo, clic derecho para cambiar forma o esquina y doble clic para volver."
+        };
+        ui.label(RichText::new(mini_note).color(TEXT_MUTED).size(11.5));
 
         if changed {
             self.prefs.save(&self.db.preferences_path());
+        }
+    }
+
+    pub(super) fn settings_shortcuts(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "Atajos de teclado",
+            "Funcionan con la ventana de FreePlay enfocada. Las teclas multimedia del teclado se atienden \
+             desde el sistema (MPRIS / controles de Windows) aunque la ventana esté oculta.",
+        );
+        ui.add_space(12.0);
+        let mut start_capture = None;
+        let mut clear = None;
+        egui::Grid::new("shortcuts_grid")
+            .num_columns(3)
+            .spacing(vec2(18.0, 8.0))
+            .show(ui, |ui| {
+                for action in ShortcutAction::ALL {
+                    ui.label(RichText::new(action.label()).color(TEXT_PRIMARY).size(13.0));
+                    let capturing = self.shortcut_capture == Some(action);
+                    let text = if capturing {
+                        "Pulsa una combinación…".to_string()
+                    } else {
+                        self.binding(action).map(|c| c.display()).unwrap_or_else(|| "Sin atajo".to_string())
+                    };
+                    let accent = self.accent();
+                    let btn = egui::Button::new(
+                        RichText::new(text)
+                            .monospace()
+                            .size(12.0)
+                            .color(if capturing { Color32::BLACK } else { TEXT_PRIMARY }),
+                    )
+                    .fill(if capturing { accent } else { Color32::from_white_alpha(14) })
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(170.0, 28.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Clic y pulsa la nueva combinación. Esc cancela; Retroceso la quita.")
+                        .clicked()
+                    {
+                        start_capture = Some(action);
+                    }
+                    if self.binding(action).is_some() && !capturing {
+                        if icon_button(ui, Icon::Close, 24.0, TEXT_MUTED, TEXT_PRIMARY)
+                            .on_hover_text("Quitar atajo")
+                            .clicked()
+                        {
+                            clear = Some(action);
+                        }
+                    } else {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some(action) = start_capture {
+            self.shortcut_capture = if self.shortcut_capture == Some(action) { None } else { Some(action) };
+        }
+        if let Some(action) = clear {
+            self.set_shortcut(action, None);
+        }
+        ui.add_space(10.0);
+        if outline_button(ui, "Restablecer atajos por defecto").clicked() {
+            self.shortcut_capture = None;
+            self.reset_shortcuts();
         }
     }
 }

@@ -48,6 +48,7 @@ use crate::gui::widgets::{
     thin_slider, trunc_galley, Icon,
 };
 
+mod accent;
 mod components;
 mod cover_actions;
 mod events;
@@ -56,14 +57,17 @@ mod layout;
 mod library;
 mod media_controls;
 mod memory;
+mod mini;
 mod notifications;
 mod modals;
 mod navigation;
 mod now_playing;
+mod palette;
 mod player_bar;
 mod playback;
 mod search;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod theme;
 mod tray;
@@ -71,6 +75,9 @@ mod tray;
 use components::*;
 use media_controls::OsMediaControls;
 use memory::MemoryMonitor;
+use mini::{MiniPlayer, FULL_MIN_SIZE};
+use palette::CommandPalette;
+use shortcuts::{ShortcutAction, SEARCH_FIELD_ID};
 use notifications::TrackNotifier;
 use tray::{SystemTray, TrayCommand};
 use theme::*;
@@ -280,6 +287,11 @@ enum GuiEvent {
         before: MemoryUsage,
         after: MemoryUsage,
     },
+    /// Canciones de la biblioteca para la paleta de comandos.
+    PaletteSongs {
+        token: u64,
+        tracks: Vec<Track>,
+    },
 }
 
 /// Emisor de eventos hacia la interfaz que ademas la despierta, para que la
@@ -421,6 +433,8 @@ struct FreePlayGui {
     ambient: [Color32; 2],
     /// Hay una transicion de color de fondo en curso (necesita repintado).
     tint_animating: bool,
+    /// La paleta de la portada sigue cambiando hacia la de la pista actual.
+    palette_animating: bool,
     show_eq_detail: bool,
     /// El ecualizador cambio y falta guardarlo en la sesion.
     eq_save_pending: bool,
@@ -437,6 +451,12 @@ struct FreePlayGui {
     home_loading: bool,
     home_checked_at: Option<Instant>,
     active_album: Option<HomeAlbum>,
+
+    /// Modo mini-reproductor activo, con lo necesario para restaurar la ventana.
+    mini: Option<MiniPlayer>,
+    palette: Option<CommandPalette>,
+    /// Accion cuyo atajo se esta grabando en Configuracion.
+    shortcut_capture: Option<ShortcutAction>,
 }
 
 /// Cancion que esta sonando, para medir cuanto se escucho al cambiar.
@@ -486,6 +506,9 @@ impl FreePlayGui {
             home_loading: false,
             home_checked_at: None,
             active_album: None,
+            mini: None,
+            palette: None,
+            shortcut_capture: None,
             rec_settings,
             rec_scores: HashMap::new(),
             listening_now: None,
@@ -570,6 +593,7 @@ impl FreePlayGui {
             header_tint: darken(ACCENT_PRIMARY, 0.35),
             ambient: [PAL_PLUM, PAL_BASE],
             tint_animating: false,
+            palette_animating: false,
             show_eq_detail: false,
             eq_save_pending: false,
             rec_to_save: Arc::default(),
@@ -603,7 +627,8 @@ impl FreePlayGui {
 
     /// El visualizador muestra el espectro (el karaoke no usa la captura).
     fn spectrum_view(&self) -> bool {
-        self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke
+        self.mini.is_none()
+            && self.active_view == ViewKind::Visualizer && self.viz_state.shape_mode != ShapeMode::Karaoke
     }
 
     /// Captura audio solo mientras el espectro esta a la vista y hay musica en
@@ -807,7 +832,8 @@ impl FreePlayGui {
             }
             return;
         }
-        let animated_view = matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
+        let animated_view =
+            self.mini.is_none() && matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
         // Al pausar, las barras terminan de caer antes de dejar de repintar.
         let settling = self.spectrum_view() && !self.viz_state.physics.is_settled();
         if (playing && animated_view) || settling {
@@ -816,7 +842,7 @@ impl FreePlayGui {
             ctx.request_repaint_after(REPAINT_PLAYING);
         }
         // Transicion de colores de fondo en curso.
-        if self.tint_animating {
+        if self.tint_animating || self.palette_animating {
             ctx.request_repaint_after(REPAINT_ANIMATION);
         }
         if let Some((_, _, exp)) = &self.status_banner {
@@ -834,18 +860,21 @@ impl eframe::App for FreePlayGui {
         self.handle_close_request(ctx);
         self.sample_memory(ctx);
 
-        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            self.toggle_pause_or_resume();
+        self.handle_shortcuts(ctx);
+        self.sync_cover_palette();
+
+        if self.mini.is_some() {
+            self.render_mini_player(ctx);
+        } else {
+            let now_t = self.start_instant.elapsed().as_secs_f32();
+            let (smooth_track, smooth_pos, _, _) = self.player.get_smooth_playback_state();
+            self.render_player_bar(ctx);
+            self.render_sidebar(ctx);
+            self.render_central(ctx, now_t, smooth_track.as_deref(), smooth_pos);
+            self.render_modals(ctx);
+            self.render_palette(ctx);
+            self.render_toast(ctx);
         }
-
-        let now_t = self.start_instant.elapsed().as_secs_f32();
-        let (smooth_track, smooth_pos, _, _) = self.player.get_smooth_playback_state();
-
-        self.render_player_bar(ctx);
-        self.render_sidebar(ctx);
-        self.render_central(ctx, now_t, smooth_track.as_deref(), smooth_pos);
-        self.render_modals(ctx);
-        self.render_toast(ctx);
         // Al final: las vistas deciden en este frame si hay algo que animar.
         self.sync_capture_engine(ctx);
         self.schedule_repaint(ctx);
@@ -877,7 +906,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Res
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 800.0])
-        .with_min_inner_size([960.0, 600.0])
+        .with_min_inner_size(FULL_MIN_SIZE)
         .with_title("FreePlay Desktop")
         .with_app_id("freeplay-desktop");
     if let Some(img) = &logo {
