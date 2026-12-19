@@ -1,5 +1,14 @@
 use super::*;
 
+/// Alto de la franja junto a los bordes que activa el desplazamiento al arrastrar.
+const EDGE_ZONE: f32 = 56.0;
+/// Velocidad inicial del desplazamiento automatico (px/s).
+const SCROLL_MIN_SPEED: f32 = 360.0;
+/// Velocidad maxima del desplazamiento automatico (px/s).
+const SCROLL_MAX_SPEED: f32 = 3200.0;
+/// Segundos en el borde hasta alcanzar la velocidad maxima.
+const SCROLL_RAMP_SECS: f32 = 1.6;
+
 impl FreePlayGui {
     pub(super) fn render_collection_header(&mut self, ui: &mut egui::Ui, playlist_id: Option<i64>) {
         let (kind_label, title) = match playlist_id {
@@ -169,6 +178,7 @@ impl FreePlayGui {
                     tracks,
                     drag_from: None,
                     drop_at: None,
+                    edge_since: None,
                 });
             }
         }
@@ -662,14 +672,29 @@ impl FreePlayGui {
                             ui.painter()
                                 .hline(xr, y, Stroke::new(2.5_f32, ACCENT_PRIMARY));
                         }
-                        // Desplazamiento automatico al arrastrar cerca de los bordes
-                        if let Some(pos) = pointer {
-                            let edge = 48.0;
-                            if pos.y < clip.top() + edge {
-                                ui.scroll_with_delta(vec2(0.0, 10.0));
-                            } else if pos.y > clip.bottom() - edge {
-                                ui.scroll_with_delta(vec2(0.0, -10.0));
+                        // Desplazamiento automatico al arrastrar cerca de los bordes.
+                        // La velocidad crece mientras el puntero sigue en el borde.
+                        let dir = pointer.and_then(|pos| {
+                            if pos.y < clip.top() + EDGE_ZONE {
+                                Some((1.0, clip.top() + EDGE_ZONE - pos.y))
+                            } else if pos.y > clip.bottom() - EDGE_ZONE {
+                                Some((-1.0, pos.y - (clip.bottom() - EDGE_ZONE)))
+                            } else {
+                                None
                             }
+                        });
+                        if let Some((sign, depth)) = dir {
+                            let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.1)));
+                            let since = *edit.edge_since.get_or_insert(now);
+                            let t = ((now - since) as f32 / SCROLL_RAMP_SECS).clamp(0.0, 1.0);
+                            let ramp = t * t * (3.0 - 2.0 * t);
+                            let speed =
+                                SCROLL_MIN_SPEED + (SCROLL_MAX_SPEED - SCROLL_MIN_SPEED) * ramp;
+                            let depth = (depth / EDGE_ZONE).clamp(0.35, 1.0);
+                            ui.scroll_with_delta(vec2(0.0, sign * speed * depth * dt));
+                            ui.ctx().request_repaint();
+                        } else {
+                            edit.edge_since = None;
                         }
                     }
                 });
@@ -688,6 +713,7 @@ impl FreePlayGui {
                 }
                 edit.drag_from = None;
                 edit.drop_at = None;
+                edit.edge_since = None;
             }
         }
 

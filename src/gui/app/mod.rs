@@ -119,6 +119,9 @@ struct PlaylistEdit {
     original_ids: Vec<i64>,
     drag_from: Option<usize>,
     drop_at: Option<usize>,
+    /// Instante en que el puntero entro en el borde durante un arrastre,
+    /// para acelerar el desplazamiento automatico.
+    edge_since: Option<f64>,
 }
 
 enum EditRowAction {
