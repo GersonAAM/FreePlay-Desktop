@@ -5,6 +5,16 @@ impl FreePlayGui {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 GuiEvent::MediaControl(cmd) => self.handle_media_control(cmd),
+                #[cfg(unix)]
+                GuiEvent::Ipc { req, reply } => self.handle_ipc(req, reply),
+                #[cfg(unix)]
+                GuiEvent::IpcFound {
+                    tracks,
+                    enqueue,
+                    mode,
+                    query,
+                    reply,
+                } => self.ipc_found(tracks, enqueue, mode, query, reply),
                 GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
                 GuiEvent::MemoryCleaned { before, after } => self.memory_cleaned(before, after),
                 GuiEvent::PaletteSongs { token, tracks } => {

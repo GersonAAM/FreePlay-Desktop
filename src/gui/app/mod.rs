@@ -51,6 +51,8 @@ mod components;
 mod cover_actions;
 mod events;
 mod explore;
+#[cfg(unix)]
+mod ipc;
 mod layout;
 mod library;
 mod media_controls;
@@ -295,6 +297,21 @@ enum GuiEvent {
         token: u64,
         tracks: Vec<Track>,
     },
+    /// Peticion recibida por el socket de control local.
+    #[cfg(unix)]
+    Ipc {
+        req: serde_json::Value,
+        reply: ipc::IpcReply,
+    },
+    /// Resultado de la busqueda de una peticion `play`/`enqueue` del socket.
+    #[cfg(unix)]
+    IpcFound {
+        tracks: Vec<Track>,
+        enqueue: bool,
+        mode: String,
+        query: String,
+        reply: ipc::IpcReply,
+    },
 }
 
 /// Emisor de eventos hacia la interfaz que ademas la despierta, para que la
@@ -445,6 +462,12 @@ struct FreePlayGui {
     rec_to_save: Arc<Mutex<Option<RecommenderSettings>>>,
     cover_dialog_open: bool,
     settings_offline_songs: Vec<Track>,
+    /// Volumen previo mientras otra app atenua la musica por el socket.
+    #[cfg(unix)]
+    ipc_duck: Option<i32>,
+    /// Socket de control abierto por esta instancia (se borra al salir).
+    #[cfg(unix)]
+    ipc_socket: Option<PathBuf>,
     rec_settings: RecommenderSettings,
     /// Sub-puntajes de las canciones que propuso la radio, para aprender de ellas.
     rec_scores: HashMap<String, DimScores>,
@@ -602,6 +625,10 @@ impl FreePlayGui {
             rec_to_save: Arc::default(),
             cover_dialog_open: false,
             settings_offline_songs: Vec::new(),
+            #[cfg(unix)]
+            ipc_duck: None,
+            #[cfg(unix)]
+            ipc_socket: None,
         };
 
         app.refresh_playlists();
@@ -896,6 +923,10 @@ impl eframe::App for FreePlayGui {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(unix)]
+        if let Some(path) = self.ipc_socket.take() {
+            let _ = std::fs::remove_file(path);
+        }
         self.media_controls = None;
         self.tray = None;
         if let Some(record) = self.take_listening() {
@@ -920,7 +951,24 @@ fn decode_logo() -> Option<image::RgbaImage> {
         .map(|img| img.to_rgba8())
 }
 
-pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Result<()> {
+/// Si otra instancia ya esta abierta le reenvia la busqueda (o la trae al
+/// frente) y devuelve `true`.
+#[cfg(unix)]
+pub fn forward_to_running(socket: &std::path::Path, query: Option<&str>) -> bool {
+    ipc::forward_to_running(socket, query)
+}
+
+#[cfg(unix)]
+pub fn ipc_socket_path(explicit: Option<PathBuf>) -> PathBuf {
+    ipc::socket_path(explicit)
+}
+
+/// `ipc_socket`: socket de control local (solo Unix; `None` lo desactiva).
+pub fn run_gui(
+    rt: tokio::runtime::Handle,
+    initial_query: Option<String>,
+    ipc_socket: Option<PathBuf>,
+) -> Result<()> {
     let logo = decode_logo();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -941,6 +989,14 @@ pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Res
     };
 
     let mut app = FreePlayGui::new(rt, initial_query)?;
+    #[cfg(unix)]
+    if let Some(path) = ipc_socket {
+        if ipc::start_server(&path, app.tx.clone()) {
+            app.ipc_socket = Some(path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ipc_socket;
     eframe::run_native(
         "FreePlay Desktop",
         options,

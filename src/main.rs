@@ -15,6 +15,10 @@ use clap::Parser;
 struct Cli {
     /// Busqueda opcional en YouTube o enlace directo para abrir al iniciar
     query: Vec<String>,
+    /// Socket de control local (por defecto $XDG_RUNTIME_DIR/freeplay-desktop.sock)
+    #[cfg(unix)]
+    #[arg(long, value_name = "RUTA")]
+    ipc_socket: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -29,6 +33,18 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Instancia unica: si ya hay una abierta, ella atiende la peticion.
+    #[cfg(unix)]
+    let ipc_socket = {
+        let path = gui::app::ipc_socket_path(cli.ipc_socket);
+        if gui::app::forward_to_running(&path, initial_query.as_deref()) {
+            return Ok(());
+        }
+        Some(path)
+    };
+    #[cfg(not(unix))]
+    let ipc_socket = None;
+
     let rt = tokio::runtime::Handle::current();
-    gui::app::run_gui(rt, initial_query)
+    gui::app::run_gui(rt, initial_query, ipc_socket)
 }
