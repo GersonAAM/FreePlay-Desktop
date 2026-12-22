@@ -312,9 +312,62 @@ impl FreePlayGui {
     // Lista de canciones
     // ------------------------------------------------------------------
 
+    /// Campo para buscar por titulo en una playlist descargada. Si deja de
+    /// estarlo con una busqueda activa, sigue visible para poder quitarla.
+    pub(super) fn render_playlist_search(&mut self, ui: &mut egui::Ui) {
+        let offline = self
+            .playlists
+            .iter()
+            .any(|p| Some(p.id) == self.active_playlist_id && p.offline);
+        if !offline && self.playlist_search.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let input_w = (ui.available_width() - 130.0).clamp(160.0, 360.0);
+            egui::Frame::new()
+                .fill(Color32::from_white_alpha(16))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.playlist_search)
+                                .id(egui::Id::new("playlist_search_field"))
+                                .frame(false)
+                                .desired_width(input_w)
+                                .font(FontId::proportional(13.5))
+                                .text_color(TEXT_PRIMARY)
+                                .hint_text("Buscar por título en esta playlist…"),
+                        )
+                        .changed();
+                });
+            if !self.playlist_search.is_empty() && outline_button(ui, "Limpiar").clicked() {
+                self.playlist_search.clear();
+                changed = true;
+            }
+        });
+        ui.add_space(10.0);
+        if changed {
+            self.refresh_visible_collection(self.active_playlist_id);
+        }
+    }
+
     pub(super) fn render_track_list(&mut self, ui: &mut egui::Ui) {
         if self.displayed_tracks.is_empty() {
             if self.tracks_loading {
+                return;
+            }
+            if self.active_view == ViewKind::Playlist && !self.playlist_search.trim().is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Ningún título coincide con la búsqueda")
+                            .color(TEXT_SECONDARY)
+                            .size(16.0),
+                    );
+                });
                 return;
             }
             ui.add_space(40.0);

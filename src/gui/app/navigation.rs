@@ -268,9 +268,7 @@ impl FreePlayGui {
                 if let Some(pl_id) = self.active_playlist_id {
                     if self.db.remove_song_from_playlist(pl_id, song_id).is_ok() {
                         self.refresh_playlists();
-                        if let Some(pl) = self.db.get_playlist(pl_id).ok().flatten() {
-                            self.load_playlist(&pl, "");
-                        }
+                        self.refresh_visible_collection(Some(pl_id));
                         self.notify("Quitada de la playlist", ACCENT_CYAN);
                     }
                 }
