@@ -12,9 +12,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 
+use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::core::library_match::{find_in_library, LibraryMatch, MatchKind};
 use crate::core::text::fold;
 
 /// Version del protocolo que anuncia `ping`.
@@ -23,6 +25,13 @@ const PROTOCOL_VERSION: i64 = 2;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Volumen relativo mientras otra app pide atenuar la musica (`duck`).
 const DUCK_RATIO: i32 = 30;
+
+/// Volumen atenuado: `ratio`% del actual, sin bajar de 2 ni subir nunca.
+fn duck_level(volume: i32, ratio: i32) -> i32 {
+    (volume * ratio / 100).max(2).min(volume)
+}
+/// Espera maxima para comprobar que hay internet antes de buscar fuera.
+const ONLINE_CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Resultados que se piden a YouTube para elegir la mejor coincidencia.
 const PLAY_CANDIDATES: usize = 8;
 
@@ -49,7 +58,9 @@ pub fn socket_path(explicit: Option<PathBuf>) -> PathBuf {
 fn request(path: &Path, req: &Value, timeout: Duration) -> Option<Value> {
     let mut stream = UnixStream::connect(path).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
     let mut line = serde_json::to_vec(req).ok()?;
     line.push(b'\n');
     stream.write_all(&line).ok()?;
@@ -78,7 +89,10 @@ pub(super) fn start_server(path: &Path, tx: EventTx) -> bool {
     let listener = match UnixListener::bind(path) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("No se pudo abrir el socket de control {}: {e}", path.display());
+            eprintln!(
+                "No se pudo abrir el socket de control {}: {e}",
+                path.display()
+            );
             return false;
         }
     };
@@ -113,7 +127,13 @@ fn serve(conn: UnixStream, tx: &EventTx) {
         }
         Ok(req) => {
             let (reply_tx, reply_rx) = std_mpsc::channel();
-            if tx.send(GuiEvent::Ipc { req, reply: reply_tx }).is_err() {
+            if tx
+                .send(GuiEvent::Ipc {
+                    req,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
                 fail("la interfaz se cerro")
             } else {
                 reply_rx
@@ -135,10 +155,67 @@ fn fail(msg: impl Into<String>) -> Value {
     json!({"ok": false, "error": msg.into()})
 }
 
+/// Fallo por falta de conexion: `code` permite distinguirlo sin leer el texto.
+fn fail_offline(query: &str) -> Value {
+    json!({
+        "ok": false,
+        "code": "offline",
+        "error": format!("Sin conexión a internet y '{query}' no está en la biblioteca offline"),
+    })
+}
+
+/// Canciones con las que responder desde la biblioteca, o `None` si hay que
+/// buscar fuera. Con internet valen todas las guardadas (primero las
+/// descargadas); sin internet, solo las descargadas.
+fn library_tracks(
+    songs: &[Track],
+    offline: &[Track],
+    query: &str,
+    online: bool,
+) -> Option<LibraryMatch> {
+    if let Some(found) = find_in_library(offline, query) {
+        return Some(found);
+    }
+    online.then(|| find_in_library(songs, query)).flatten()
+}
+
+/// Comprueba en poco tiempo si se puede llegar a YouTube. Se hace antes de
+/// lanzar yt-dlp, que sin red tarda y devuelve un error tecnico.
+async fn internet_reachable() -> bool {
+    if net::is_offline() {
+        return false;
+    }
+    let probe = tokio::task::spawn_blocking(|| {
+        use std::net::{TcpStream, ToSocketAddrs};
+        ("www.youtube.com", 443)
+            .to_socket_addrs()
+            .is_ok_and(|mut addrs| {
+                addrs.any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(700)).is_ok())
+            })
+    });
+    matches!(
+        tokio::time::timeout(ONLINE_CHECK_TIMEOUT, probe).await,
+        Ok(Ok(true))
+    )
+}
+
 /// Palabras de relleno que no forman parte del nombre de una playlist.
 const PLAYLIST_FILLER: &[&str] = &[
-    "pon", "ponme", "reproduce", "mi", "mis", "la", "las", "el", "de", "en", "playlist", "lista",
-    "canciones", "musica", "freeplay",
+    "pon",
+    "ponme",
+    "reproduce",
+    "mi",
+    "mis",
+    "la",
+    "las",
+    "el",
+    "de",
+    "en",
+    "playlist",
+    "lista",
+    "canciones",
+    "musica",
+    "freeplay",
 ];
 
 /// Puntuacion de una playlist para una peticion hablada (0 = no coincide).
@@ -188,7 +265,28 @@ impl FreePlayGui {
                 ok()
             }
             "play" | "enqueue" => {
-                self.ipc_search_and_play(text("query"), cmd == "enqueue", text("mode"), reply);
+                // "Pon <nombre exacto de una playlist guardada>" es esa playlist
+                let q = text("query");
+                let is_playlist = cmd == "play"
+                    && text("source") != "online"
+                    && self.playlists.iter().any(|pl| {
+                        pl.total_canciones > 0 && playlist_score(&pl.nombre, &fold(&q)) == 4
+                    });
+                if is_playlist {
+                    if let Some(resp) = self.ipc_playlist(&q, &text("mode")) {
+                        let _ = reply.send(resp);
+                        return;
+                    }
+                }
+                // `source: "online"`: pidio expresamente buscar en internet
+                let online_only = text("source") == "online";
+                self.ipc_search_and_play(
+                    text("query"),
+                    cmd == "enqueue",
+                    text("mode"),
+                    online_only,
+                    reply,
+                );
                 return;
             }
             "playlist" => {
@@ -196,7 +294,7 @@ impl FreePlayGui {
                 if let Some(resp) = self.ipc_playlist(&q, &text("mode")) {
                     resp
                 } else if req["fallback_to_song"].as_bool().unwrap_or(false) {
-                    self.ipc_search_and_play(q, false, text("mode"), reply);
+                    self.ipc_search_and_play(q, false, text("mode"), false, reply);
                     return;
                 } else {
                     fail(format!("No encontré la playlist '{q}'"))
@@ -237,7 +335,11 @@ impl FreePlayGui {
                     } else {
                         self.prev_track();
                     }
-                    let track = self.player.current_track().map(|t| t.titulo).unwrap_or_default();
+                    let track = self
+                        .player
+                        .current_track()
+                        .map(|t| t.titulo)
+                        .unwrap_or_default();
                     json!({"ok": true, "track": track})
                 }
             }
@@ -289,16 +391,21 @@ impl FreePlayGui {
             }
             "duck" => {
                 let st = self.player.get_status();
-                if req["active"].as_bool().unwrap_or(false) {
+                let active = req["active"].as_bool().unwrap_or(false);
+                // `ratio`: porcentaje del volumen actual mientras dura la atenuación (opcional)
+                let ratio = req["ratio"]
+                    .as_i64()
+                    .map_or(DUCK_RATIO, |r| r.clamp(5, 100) as i32);
+                if active {
                     if self.ipc_duck.is_none() && st.is_playing {
                         self.ipc_duck = Some(st.volume);
-                        let low = (st.volume * DUCK_RATIO / 100).max(5).min(st.volume);
-                        self.player.set_volume_and_mute(low, st.muted);
+                        self.player
+                            .set_volume_and_mute(duck_level(st.volume, ratio), st.muted);
                     }
                 } else if let Some(v) = self.ipc_duck.take() {
                     self.player.set_volume_and_mute(v, st.muted);
                 }
-                ok()
+                json!({"ok": true, "ducked": self.ipc_duck.is_some()})
             }
             "set_mode" => match self.ipc_apply_mode(&text("mode")) {
                 Some(mode) => json!({"ok": true, "mode": mode}),
@@ -386,23 +493,66 @@ impl FreePlayGui {
         }))
     }
 
-    /// Busca `query` (YouTube, enlace o biblioteca sin conexion) y reproduce o
-    /// encola la mejor coincidencia. Responde cuando hay resultado.
-    fn ipc_search_and_play(&mut self, query: String, enqueue: bool, mode: String, reply: IpcReply) {
+    /// Busca `query` primero en la biblioteca guardada y despues en YouTube, y
+    /// reproduce o encola la mejor coincidencia. Responde cuando hay resultado.
+    fn ipc_search_and_play(
+        &mut self,
+        query: String,
+        enqueue: bool,
+        mode: String,
+        online_only: bool,
+        reply: IpcReply,
+    ) {
         if query.is_empty() {
             let _ = reply.send(fail("Falta la canción a buscar"));
             return;
         }
         let (yt, db, tx) = (self.yt.clone(), self.db.clone(), self.tx.clone());
-        let offline = net::is_offline();
         self.rt.spawn(async move {
-            let result = if offline {
-                let q = query.clone();
-                Ok(db_task(&db, move |db| db.get_all_songs(&q).unwrap_or_default())
+            let is_url = is_youtube_url(&query);
+            if !online_only && !is_url {
+                let (q, online) = (query.clone(), !net::is_offline());
+                let local = db_task(&db, move |db| {
+                    let offline = db.offline_songs().unwrap_or_default();
+                    let songs = db.get_all_songs("").unwrap_or_default();
+                    library_tracks(&songs, &offline, &q, online)
+                })
+                .await
+                .flatten();
+                // Una cancion guardada pero sin descargar tambien necesita internet
+                let playable = match &local {
+                    Some(m) => {
+                        m.tracks.iter().any(Track::tiene_archivo_local)
+                            || internet_reachable().await
+                    }
+                    None => false,
+                };
+                if let Some(mut found) = local.filter(|_| playable) {
+                    if found.kind == MatchKind::Artist {
+                        // Variar el orden: pedir un artista no debe empezar siempre igual
+                        found.tracks.shuffle(&mut rand::rng());
+                    } else if enqueue {
+                        found.tracks.truncate(1);
+                    }
+                    let _ = tx.send(GuiEvent::IpcFound {
+                        tracks: found.tracks,
+                        enqueue,
+                        mode,
+                        query,
+                        source: "library",
+                        reply,
+                    });
+                    return;
+                }
+            }
+            if !internet_reachable().await {
+                let _ = reply.send(fail_offline(&query));
+                return;
+            }
+            let result = if is_url {
+                yt.search_or_extract(&query, PLAY_CANDIDATES)
                     .await
-                    .unwrap_or_default())
-            } else if is_youtube_url(&query) {
-                yt.search_or_extract(&query, PLAY_CANDIDATES).await.map(|(_, t)| t)
+                    .map(|(_, t)| t)
             } else {
                 match yt.search_candidates(&query, 0, PLAY_CANDIDATES).await {
                     Ok(cands) => Ok(rank_task(&db, &query, cands).await),
@@ -411,17 +561,24 @@ impl FreePlayGui {
             };
             match result {
                 Ok(tracks) => {
-                    let tracks = hydrate_task(&db, tracks).await;
+                    let mut tracks = hydrate_task(&db, tracks).await;
+                    tracks.truncate(1);
                     let _ = tx.send(GuiEvent::IpcFound {
                         tracks,
                         enqueue,
                         mode,
                         query,
+                        source: "online",
                         reply,
                     });
                 }
                 Err(e) => {
-                    let _ = reply.send(fail(format!("No pude buscar '{query}': {e}")));
+                    eprintln!("Busqueda de '{query}' fallida: {e:#}");
+                    let _ = reply.send(if internet_reachable().await {
+                        fail(format!("No pude buscar '{query}' en YouTube"))
+                    } else {
+                        fail_offline(&query)
+                    });
                 }
             }
         });
@@ -433,9 +590,10 @@ impl FreePlayGui {
         enqueue: bool,
         mode: String,
         query: String,
+        source: &'static str,
         reply: IpcReply,
     ) {
-        let Some(track) = tracks.into_iter().next() else {
+        let Some(track) = tracks.first().cloned() else {
             let _ = reply.send(fail(format!("No encontré resultados para '{query}'")));
             return;
         };
@@ -448,17 +606,26 @@ impl FreePlayGui {
                 self.load_queue();
             }
         } else {
-            self.play_tracks_at(vec![track.clone()], 0);
+            self.play_tracks_at(tracks, 0);
         }
         self.ipc_apply_mode(&mode);
-        let _ = reply.send(json!({"ok": true, "track": track.titulo, "artist": track.canal}));
+        let _ = reply.send(json!({
+            "ok": true,
+            "track": track.titulo,
+            "artist": track.canal,
+            "source": source,
+        }));
     }
 
     fn ipc_save_current(&mut self, playlist: &str) -> Value {
         let Some(track) = self.player.current_track() else {
             return fail("No hay ninguna canción sonando");
         };
-        let wanted = if playlist.is_empty() { "favoritas" } else { playlist };
+        let wanted = if playlist.is_empty() {
+            "favoritas"
+        } else {
+            playlist
+        };
         let q = fold(wanted);
         let target = self
             .playlists
@@ -489,6 +656,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duck_levels() {
+        assert_eq!(duck_level(86, 30), 25);
+        assert_eq!(duck_level(86, 15), 12);
+        assert_eq!(duck_level(10, 15), 2);
+        assert_eq!(duck_level(1, 30), 1, "nunca sube el volumen");
+    }
+
+    fn song(id: &str, titulo: &str, canal: &str) -> Track {
+        Track::new(id, titulo, canal, 180, "")
+    }
+
+    #[test]
+    fn biblioteca_antes_que_internet() {
+        let downloaded = vec![
+            song("a", "Baby", "Eslabon Armado"),
+            song("b", "Atención", "Ivan Cornejo"),
+        ];
+        let mut all = downloaded.clone();
+        all.push(song("c", "Te Marqué", "Eslabon Armado"));
+        all.push(song("d", "BICICLETA", "Dillom"));
+        let ids = |q: &str, online: bool| {
+            library_tracks(&all, &downloaded, q, online).map(|m| {
+                m.tracks
+                    .into_iter()
+                    .map(|t| t.youtube_id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Lo descargado gana aunque haya internet y aunque Whisper se equivoque
+        for q in ["eslabón armado", "es la buen armado", "la bonarmada"] {
+            for online in [true, false] {
+                assert_eq!(
+                    ids(q, online),
+                    Some(vec!["a".to_string()]),
+                    "{q:?} online={online}"
+                );
+            }
+        }
+        // Guardada sin descargar: solo sirve con internet
+        assert_eq!(ids("bicicleta", true), Some(vec!["d".to_string()]));
+        assert_eq!(ids("bicicleta", false), None);
+        // Nada parecido en la biblioteca: toca buscar fuera
+        assert_eq!(ids("bad bunny", true), None);
+    }
+
+    #[test]
+    fn fallo_sin_conexion_es_claro() {
+        let r = fail_offline("bad bunny");
+        assert_eq!(r["code"], "offline");
+        assert!(r["error"]
+            .as_str()
+            .unwrap()
+            .contains("Sin conexión a internet"));
+    }
+
+    #[test]
     fn playlist_matching() {
         assert_eq!(playlist_score("English", "pon mi playlist en ingles"), 3);
         assert_eq!(playlist_score("Favourite Songs", "mis favoritas"), 3);
@@ -501,7 +724,10 @@ mod tests {
     fn single_instance_roundtrip() {
         let dir = std::env::temp_dir().join(format!("freeplay-ipc-test-{}", std::process::id()));
         let path = dir.join("control.sock");
-        assert!(!forward_to_running(&path, None), "sin instancia no hay a quien reenviar");
+        assert!(
+            !forward_to_running(&path, None),
+            "sin instancia no hay a quien reenviar"
+        );
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {

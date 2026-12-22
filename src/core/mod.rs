@@ -5,6 +5,8 @@ pub mod covers;
 pub mod database;
 pub mod home;
 pub mod importer;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub mod library_match;
 pub mod lyrics;
 pub mod memory;
 pub mod net;

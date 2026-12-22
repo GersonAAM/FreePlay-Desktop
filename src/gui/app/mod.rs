@@ -310,6 +310,7 @@ enum GuiEvent {
         enqueue: bool,
         mode: String,
         query: String,
+        source: &'static str,
         reply: ipc::IpcReply,
     },
 }

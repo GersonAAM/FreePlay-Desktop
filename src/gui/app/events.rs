@@ -13,8 +13,9 @@ impl FreePlayGui {
                     enqueue,
                     mode,
                     query,
+                    source,
                     reply,
-                } => self.ipc_found(tracks, enqueue, mode, query, reply),
+                } => self.ipc_found(tracks, enqueue, mode, query, source, reply),
                 GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
                 GuiEvent::MemoryCleaned { before, after } => self.memory_cleaned(before, after),
                 GuiEvent::PaletteSongs { token, tracks } => {
