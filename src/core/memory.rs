@@ -5,19 +5,22 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryUsage {
     pub app: Option<u64>,
-    /// Proceso de mpv.
+    /// Procesos de mpv: dos con el fundido cruzado activado.
     pub engine: Option<u64>,
 }
 
 impl MemoryUsage {
-    pub fn measure(engine_pid: Option<u32>) -> Self {
+    pub fn measure(engine_pids: &[u32]) -> Self {
         Self {
             app: process_memory(std::process::id()),
-            engine: engine_pid.and_then(process_memory),
+            engine: engine_pids
+                .iter()
+                .filter_map(|pid| process_memory(*pid))
+                .reduce(|a, b| a + b),
         }
     }
 
-    /// Suma de ambos procesos; `None` si no se pudo medir la app.
+    /// Suma de todos los procesos; `None` si no se pudo medir la app.
     pub fn total(&self) -> Option<u64> {
         self.app.map(|app| app + self.engine.unwrap_or(0))
     }
@@ -137,7 +140,7 @@ mod tests {
             Some(2048 * 1024)
         );
         assert_eq!(parse_vm_rss("Name:\tx\n"), None);
-        assert!(MemoryUsage::measure(None).app.is_some_and(|b| b > 0));
+        assert!(MemoryUsage::measure(&[]).app.is_some_and(|b| b > 0));
         release_free_memory();
     }
 }

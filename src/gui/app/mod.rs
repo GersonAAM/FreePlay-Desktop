@@ -25,8 +25,8 @@ use crate::core::lyrics::{
 };
 use crate::core::memory::{format_bytes, release_free_memory, MemoryUsage};
 use crate::core::player::{
-    AudioPlayer, LoopMode, PlayerEvent, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS,
-    EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
+    AudioPlayer, LoopMode, NextSource, PlayerEvent, PlayerStatus, QueueItem, QueueSource,
+    EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
 };
 use crate::core::preferences::{DesktopPreferences, ThemeId};
 use crate::core::recommender::{
@@ -118,6 +118,9 @@ const PRELOAD_AFTER_SECS: f64 = 3.0;
 const START_PRIORITY_LIMIT: Duration = Duration::from_secs(3);
 /// Cada cuanto se mira si cambio la siguiente cancion.
 const NEXT_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// Segundos antes del final (o del fundido) en que se prepara el enlace con la
+/// siguiente cancion.
+const LINK_BEFORE_SECS: f64 = 30.0;
 /// Canciones de «Agregadas recientemente» en el Inicio.
 const HOME_RECENT: usize = 12;
 /// Cada cuanto se comprueba si el contenido del Inicio esta desactualizado.
@@ -209,6 +212,12 @@ enum PlaylistAction {
 
 enum GuiEvent {
     TrackFinished,
+    /// El reproductor ya enlazo con la siguiente pista de la cola.
+    TrackAdvanced {
+        track: Track,
+        played: f64,
+        duration: f64,
+    },
     /// mpv se cerro y ya se relanzo (o se esta intentando).
     EngineLost {
         resume: bool,
@@ -429,6 +438,10 @@ struct FreePlayGui {
     resolve_task: Option<tokio::task::AbortHandle>,
     lyrics_task: Option<tokio::task::AbortHandle>,
     preload_task: Option<tokio::task::AbortHandle>,
+    /// Reproduccion y cancion para las que ya se preparo (o se intento) el enlace.
+    linked_target: Option<(u64, String)>,
+    link_checked_at: Instant,
+    link_task: Option<tokio::task::AbortHandle>,
     consecutive_errors: usize,
     /// Pistas sin descargar saltadas seguidas en modo sin conexion.
     offline_skips: usize,
@@ -504,6 +517,15 @@ impl FreePlayGui {
         let player = Arc::new(AudioPlayer::new(Arc::new(move |ev| {
             let _ = ev_tx.send(match ev {
                 PlayerEvent::TrackFinished => GuiEvent::TrackFinished,
+                PlayerEvent::TrackAdvanced {
+                    track,
+                    played,
+                    duration,
+                } => GuiEvent::TrackAdvanced {
+                    track: *track,
+                    played,
+                    duration,
+                },
                 PlayerEvent::PlaybackError { track, message } => GuiEvent::PlaybackFailed {
                     track: *track,
                     message,
@@ -521,6 +543,8 @@ impl FreePlayGui {
 
         let rec_settings = RecommenderSettings::load(&db.recommender_settings_path());
         let prefs = DesktopPreferences::load(&db.preferences_path());
+        player.set_normalize(prefs.normalize_volume);
+        player.set_transitions(prefs.crossfade_secs, prefs.gapless);
         let home_feed = Arc::new(HomeFeed::load(&db.home_feed_path()));
         let mut app = Self {
             home_feed,
@@ -598,6 +622,9 @@ impl FreePlayGui {
             resolve_task: None,
             lyrics_task: None,
             preload_task: None,
+            linked_target: None,
+            link_checked_at: Instant::now(),
+            link_task: None,
             consecutive_errors: 0,
             offline_skips: 0,
             stream_retry_id: None,

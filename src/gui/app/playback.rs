@@ -138,6 +138,7 @@ impl FreePlayGui {
         }
         net::set_offline(on);
         self.preloaded_target_id = None;
+        self.unlink_next();
         if on {
             // Lo que suena por streaming seguiria descargando: se pasa a una
             // cancion descargada.
@@ -263,6 +264,104 @@ impl FreePlayGui {
         self.preload_task = Some(task.abort_handle());
     }
 
+    /// Prepara la siguiente cancion para enlazarla con la que suena (fundido o
+    /// sin pausas) cuando a esta le quedan `left` segundos. Si la cola cambia
+    /// despues, se vuelve a preparar.
+    pub(super) fn link_next(&mut self, left: f64) {
+        let fade = f64::from(self.prefs.crossfade_secs);
+        if (fade == 0.0 && !self.prefs.gapless)
+            || left > LINK_BEFORE_SECS + fade
+            || self.link_checked_at.elapsed() < NEXT_CHECK_EVERY
+        {
+            return;
+        }
+        self.link_checked_at = Instant::now();
+        let next = self.player.upcoming_track();
+        let target = next
+            .as_ref()
+            .map(|t| (self.play_token, t.youtube_id.clone()));
+        if self.linked_target == target {
+            return;
+        }
+        self.unlink_next();
+        self.linked_target = target;
+        let Some(mut next) = next else {
+            return;
+        };
+        let (yt, db, player) = (self.yt.clone(), self.db.clone(), self.player.clone());
+        let task = self.rt.spawn(async move {
+            let (svc, id) = (yt.clone(), next.youtube_id.clone());
+            if !next.local_ok {
+                next.ruta_local = db_task(&db, move |db| locate_local_file(db, &svc, &id))
+                    .await
+                    .flatten();
+                next.refresh_local_ok();
+            }
+            let source = match next.ruta_local.clone().filter(|_| next.local_ok) {
+                Some(url) => NextSource {
+                    url,
+                    ..Default::default()
+                },
+                None if net::is_offline() => return,
+                None => {
+                    let Ok(stream) = yt.preload_stream(&next).await else {
+                        return;
+                    };
+                    if next.duracion == 0 {
+                        next.duracion = stream.duration;
+                    }
+                    NextSource {
+                        url: stream.stream_url,
+                        headers: stream.http_headers,
+                    }
+                }
+            };
+            // Si no se logra, la cancion cambia como siempre al acabar esta.
+            let _ = tokio::task::spawn_blocking(move || player.prepare_next(&next, &source)).await;
+        });
+        self.link_task = Some(task.abort_handle());
+    }
+
+    /// Descarta el enlace preparado; se rehara si sigue haciendo falta.
+    pub(super) fn unlink_next(&mut self) {
+        if let Some(task) = self.link_task.take() {
+            task.abort();
+        }
+        self.linked_target = None;
+        self.player.cancel_next();
+    }
+
+    /// El reproductor ya paso a `track`, la siguiente de la cola: pone al dia el
+    /// historial, la letra, la radio y la sesion.
+    pub(super) fn track_advanced(&mut self, track: Track, played: f64, duration: f64) {
+        let is_current = self
+            .player
+            .current_track()
+            .is_some_and(|c| c.youtube_id == track.youtube_id);
+        if !is_current {
+            return;
+        }
+        if let Some(record) = self.take_listening_of(played, duration) {
+            let db = self.db.clone();
+            self.rt.spawn_blocking(move || record(&db));
+        }
+        self.cancel_track_tasks();
+        self.play_token += 1;
+        self.radio_autoplay = false;
+        self.stream_retry_id = None;
+        self.preloaded_target_id = None;
+        self.consecutive_errors = 0;
+        self.offline_skips = 0;
+        self.load_lyrics_for_track(&track, false);
+        self.covers.ensure_youtube(&track.youtube_id, PLAYER_COVER);
+        self.open_listening(&track);
+        self.maybe_replenish_radio();
+        self.save_session();
+        if self.active_view == ViewKind::Queue {
+            self.load_queue();
+        }
+    }
+
     /// mpv no pudo reproducir la pista actual: se reintenta una vez con un
     /// stream recien resuelto (la URL pudo caducar o el archivo local estar
     /// danado); si vuelve a fallar se avisa y se pasa a la siguiente.
@@ -367,14 +466,23 @@ impl FreePlayGui {
     pub(super) fn take_listening(
         &mut self,
     ) -> Option<impl FnOnce(&MusicDatabase) + Send + 'static> {
-        let listen = self.listening_now.take()?;
         let (_, _, dur, _) = self.player.get_smooth_playback_state();
+        self.take_listening_of(self.player.played_seconds(), dur)
+    }
+
+    /// Como `take_listening`, con lo escuchado y la duracion ya medidos.
+    fn take_listening_of(
+        &mut self,
+        played: f64,
+        dur: f64,
+    ) -> Option<impl FnOnce(&MusicDatabase) + Send + 'static> {
+        let listen = self.listening_now.take()?;
         let dur = if dur > 0.0 {
             dur
         } else {
             listen.track.duracion as f64
         };
-        let mut seconds = listen.base_secs + self.player.played_seconds();
+        let mut seconds = listen.base_secs + played;
         if dur > 0.0 {
             seconds = seconds.min(dur);
         }

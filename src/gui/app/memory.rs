@@ -32,7 +32,7 @@ impl FreePlayGui {
             .is_none_or(|at| at.elapsed() >= SAMPLE_EVERY)
         {
             self.memory
-                .set(MemoryUsage::measure(self.player.engine_pid()));
+                .set(MemoryUsage::measure(&self.player.engine_pids()));
         }
         ctx.request_repaint_after(SAMPLE_EVERY);
     }
@@ -44,8 +44,8 @@ impl FreePlayGui {
             return;
         }
         self.memory.cleaning = true;
-        let engine_pid = self.player.engine_pid();
-        let before = MemoryUsage::measure(engine_pid);
+        let engine_pids = self.player.engine_pids();
+        let before = MemoryUsage::measure(&engine_pids);
         self.covers.release_unused();
         self.lyrics_layout = None;
 
@@ -56,7 +56,7 @@ impl FreePlayGui {
             let after = tokio::task::spawn_blocking(move || {
                 db.release_memory();
                 release_free_memory();
-                MemoryUsage::measure(engine_pid)
+                MemoryUsage::measure(&engine_pids)
             })
             .await
             .unwrap_or(before);

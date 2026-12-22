@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::core::player::CROSSFADE_MAX;
 use crate::core::preferences::{MiniStyle, ScreenCorner};
 
 impl FreePlayGui {
@@ -340,6 +341,11 @@ impl FreePlayGui {
             });
         }
 
+        ui.add_space(18.0);
+        ui.separator();
+        ui.add_space(14.0);
+        self.settings_transitions(ui);
+
         if changed {
             let matched = EQ_PRESETS
                 .iter()
@@ -352,6 +358,68 @@ impl FreePlayGui {
         // Al arrastrar, el sonido cambia en vivo pero se guarda al soltar.
         if self.eq_save_pending && !ui.input(|i| i.pointer.any_down()) {
             self.save_session();
+        }
+    }
+
+    /// Volumen parejo y enlace entre canciones.
+    fn settings_transitions(&mut self, ui: &mut egui::Ui) {
+        let mut changed = switch_row(
+            ui,
+            &mut self.prefs.normalize_volume,
+            "Igualar el volumen de las canciones",
+            "Sube las que suenan bajo y baja las que suenan fuerte (-14 LUFS). Usa algo más de procesador.",
+        )
+        .changed();
+        if changed {
+            self.player.set_normalize(self.prefs.normalize_volume);
+        }
+        ui.add_space(14.0);
+
+        ui.label(
+            RichText::new("Fundido entre canciones")
+                .color(theme().text_primary)
+                .size(13.5),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 260.0;
+            let secs = &mut self.prefs.crossfade_secs;
+            let resp = themed_slider(
+                ui,
+                egui::Slider::new(secs, 0..=CROSSFADE_MAX)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            ui.add_space(6.0);
+            let value = match *secs {
+                0 => "Desactivado".to_string(),
+                n => format!("{n} s"),
+            };
+            ui.label(bold(value, 13.0).color(theme().text_primary));
+            // Al arrastrar solo cambia el numero; se aplica al soltar.
+            changed |= resp.drag_stopped() || (resp.changed() && !resp.dragged());
+        });
+        hint(
+            ui,
+            "El final de una canción se mezcla con el principio de la siguiente. Usa un segundo motor de audio.",
+        );
+        ui.add_space(14.0);
+
+        ui.add_enabled_ui(self.prefs.crossfade_secs == 0, |ui| {
+            let note = if self.prefs.crossfade_secs == 0 {
+                "Une una canción con la siguiente sin silencio. Ideal para conciertos y álbumes continuos."
+            } else {
+                "Con el fundido activado no hace falta: las canciones ya se enlazan."
+            };
+            changed |= switch_row(ui, &mut self.prefs.gapless, "Reproducción sin pausas", note)
+                .changed();
+        });
+
+        if changed {
+            self.player
+                .set_transitions(self.prefs.crossfade_secs, self.prefs.gapless);
+            self.unlink_next();
+            self.prefs.save(&self.db.preferences_path());
         }
     }
 

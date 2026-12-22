@@ -18,6 +18,12 @@ pub struct DesktopPreferences {
     pub memory_monitor: bool,
     /// Tine acentos, barra del reproductor y visualizador con la portada.
     pub cover_accents: bool,
+    /// Iguala el volumen de todas las canciones.
+    pub normalize_volume: bool,
+    /// Segundos de fundido cruzado entre canciones; 0 lo desactiva.
+    pub crossfade_secs: u8,
+    /// Enlaza las canciones sin silencio entre ellas. Con fundido no aplica.
+    pub gapless: bool,
     /// Forma del mini-reproductor flotante.
     pub mini_style: MiniStyle,
     /// Esquina de la pantalla en la que se acopla el mini-reproductor.
@@ -123,6 +129,9 @@ impl Default for DesktopPreferences {
             notify_track_change: true,
             memory_monitor: false,
             cover_accents: true,
+            normalize_volume: false,
+            crossfade_secs: 0,
+            gapless: false,
             mini_style: MiniStyle::default(),
             mini_corner: ScreenCorner::default(),
             shortcuts: BTreeMap::new(),
@@ -163,6 +172,8 @@ mod tests {
         assert!(prefs.notify_track_change);
         assert!(!prefs.memory_monitor);
         assert!(prefs.cover_accents);
+        assert!(!prefs.normalize_volume && !prefs.gapless);
+        assert_eq!(prefs.crossfade_secs, 0);
         assert_eq!(prefs.theme, ThemeId::Dark);
         assert_eq!(prefs.mini_corner, ScreenCorner::BottomRight);
         assert!(prefs.shortcuts.is_empty());
@@ -192,6 +203,9 @@ mod tests {
             notify_track_change: false,
             memory_monitor: true,
             cover_accents: false,
+            normalize_volume: true,
+            crossfade_secs: 5,
+            gapless: true,
             mini_style: MiniStyle::Square,
             mini_corner: ScreenCorner::TopLeft,
             shortcuts: BTreeMap::from([("play_pause".to_string(), "Ctrl+P".to_string())]),

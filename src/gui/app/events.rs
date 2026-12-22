@@ -71,6 +71,11 @@ impl FreePlayGui {
                         self.load_queue();
                     }
                 }
+                GuiEvent::TrackAdvanced {
+                    track,
+                    played,
+                    duration,
+                } => self.track_advanced(track, played, duration),
                 GuiEvent::SearchDone {
                     token,
                     label,
@@ -266,6 +271,7 @@ impl FreePlayGui {
         }
         if status.is_playing && status.time_pos >= PRELOAD_AFTER_SECS {
             self.preload_next();
+            self.link_next(status.duration - status.time_pos);
         }
         self.cached_status = status;
         self.sync_media_controls();
