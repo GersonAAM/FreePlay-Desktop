@@ -74,10 +74,10 @@ impl FreePlayGui {
         if freed >= 1024 * 1024 {
             self.notify(
                 &format!("Memoria liberada: {}", format_bytes(freed)),
-                ACCENT_GREEN,
+                theme().success,
             );
         } else {
-            self.notify("No había memoria que liberar", TEXT_SECONDARY);
+            self.notify("No había memoria que liberar", theme().text_secondary);
         }
     }
 
@@ -87,11 +87,11 @@ impl FreePlayGui {
             vec2(ui.available_width(), 30.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 let total = memory_label(self.memory.usage.total());
                 ui.label(
                     RichText::new(format!("RAM  ·  {total}"))
-                        .color(TEXT_SECONDARY)
+                        .color(theme().text_secondary)
                         .size(12.5),
                 )
                 .on_hover_text(self.memory_breakdown());
@@ -101,10 +101,10 @@ impl FreePlayGui {
                     } else {
                         "Limpiar"
                     };
-                    let button =
-                        egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-                            .fill(Color32::from_white_alpha(14))
-                            .corner_radius(CornerRadius::same(12));
+                    let button = TactileButton::new(label, ButtonKind::Secondary)
+                        .text_size(12.0)
+                        .padding(10.0)
+                        .min_size(vec2(0.0, 26.0));
                     if ui
                         .add_enabled(!self.memory.cleaning, button)
                         .on_hover_text(
@@ -135,23 +135,17 @@ impl FreePlayGui {
         );
         ui.add_space(14.0);
 
-        if ui
-            .checkbox(
-                &mut self.prefs.memory_monitor,
-                "Activar el control y monitoreo de memoria RAM",
-            )
-            .changed()
+        if switch_row(
+            ui,
+            &mut self.prefs.memory_monitor,
+            "Activar el control y monitoreo de memoria RAM",
+            "Muestra el consumo en la barra lateral, junto a un botón para limpiar la memoria.",
+        )
+        .changed()
         {
             self.prefs.save(&self.db.preferences_path());
             self.sample_memory(ui.ctx());
         }
-        ui.label(
-            RichText::new(
-                "Muestra el consumo en la barra lateral, junto a un botón para limpiar la memoria.",
-            )
-            .color(TEXT_MUTED)
-            .size(11.5),
-        );
         if !self.prefs.memory_monitor {
             return;
         }
@@ -163,16 +157,15 @@ impl FreePlayGui {
             .spacing(vec2(28.0, 8.0))
             .show(ui, |ui| {
                 for (name, bytes, color) in [
-                    ("Aplicación", usage.app, TEXT_PRIMARY),
-                    ("Motor de audio (mpv)", usage.engine, TEXT_PRIMARY),
-                    ("Total", usage.total(), ACCENT_CYAN),
+                    ("Aplicación", usage.app, theme().text_primary),
+                    ("Motor de audio (mpv)", usage.engine, theme().text_primary),
+                    ("Total", usage.total(), theme().accent_text),
                 ] {
-                    ui.label(RichText::new(name).color(TEXT_SECONDARY).size(13.0));
+                    ui.label(RichText::new(name).color(theme().text_secondary).size(13.0));
                     ui.label(
                         RichText::new(memory_label(bytes))
                             .color(color)
-                            .size(14.0)
-                            .strong(),
+                            .font(semibold(13.5)),
                     );
                     ui.end_row();
                 }
@@ -184,14 +177,14 @@ impl FreePlayGui {
             "Limpiar memoria"
         };
         ui.add_enabled_ui(!self.memory.cleaning, |ui| {
-            if outline_button(ui, label).clicked() {
+            if secondary_button(ui, label).clicked() {
                 self.clean_memory();
             }
         });
         ui.add_space(4.0);
         ui.label(
             RichText::new("Descarta las portadas que no están en pantalla y otros datos temporales. La música no se detiene y las portadas se recargan solas al volver a verlas.")
-                .color(TEXT_MUTED)
+                .color(theme().text_muted)
                 .size(11.5),
         );
     }

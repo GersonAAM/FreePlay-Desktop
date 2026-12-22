@@ -286,7 +286,7 @@ impl FreePlayGui {
             PaletteTarget::EqPreset(name) => {
                 self.player.apply_eq_preset(name);
                 self.save_session();
-                self.notify(&format!("Ecualizador: {name}"), ACCENT_PRIMARY);
+                self.notify(&format!("Ecualizador: {name}"), theme().accent_text);
             }
             PaletteTarget::Song(track) => self.play_library_from(track.youtube_id),
         }
@@ -335,7 +335,7 @@ impl FreePlayGui {
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
                 close |= resp.clicked();
             });
 
@@ -345,16 +345,11 @@ impl FreePlayGui {
             .anchor(Align2::CENTER_TOP, vec2(0.0, top - screen.top()))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(14))
+                    .fill(theme().bg_overlay)
+                    .stroke(Stroke::new(1.0_f32, theme().border_subtle))
+                    .corner_radius(CornerRadius::same(R_PANEL))
                     .inner_margin(egui::Margin::same(10))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 12],
-                        blur: 40,
-                        spread: 0,
-                        color: Color32::from_black_alpha(160),
-                    })
+                    .shadow(theme().popup_shadow())
                     .show(ui, |ui| {
                         ui.set_width(PALETTE_WIDTH);
                         let edit = ui.add(
@@ -363,7 +358,7 @@ impl FreePlayGui {
                                 .frame(false)
                                 .desired_width(f32::INFINITY)
                                 .font(FontId::proportional(17.0))
-                                .text_color(TEXT_PRIMARY)
+                                .text_color(theme().text_primary)
                                 .hint_text("Busca una canción, playlist, preset de EQ o acción…")
                                 .margin(egui::Margin::symmetric(8, 8)),
                         );
@@ -380,7 +375,9 @@ impl FreePlayGui {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("Sin resultados").color(TEXT_MUTED).size(13.0),
+                                    RichText::new("Sin resultados")
+                                        .color(theme().text_muted)
+                                        .size(13.0),
                                 );
                             });
                             ui.add_space(16.0);
@@ -415,7 +412,7 @@ impl FreePlayGui {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("↑↓ moverse   ·   Enter abrir   ·   Esc cerrar")
-                                    .color(TEXT_MUTED)
+                                    .color(theme().text_muted)
                                     .size(11.0),
                             );
                         });
@@ -446,7 +443,11 @@ impl FreePlayGui {
     ) {
         let p = ui.painter();
         if selected {
-            p.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.18));
+            p.rect_filled(
+                rect,
+                CornerRadius::same(R_CONTROL),
+                accent.gamma_multiply(0.14),
+            );
             p.rect_filled(
                 Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(3.0, rect.height() - 16.0)),
                 CornerRadius::same(2),
@@ -460,11 +461,11 @@ impl FreePlayGui {
         match &entry.target {
             PaletteTarget::Song(t) => {
                 let art = self.cover_for(t, icon.width());
-                paint_cover(ui, icon, art.as_ref(), 6, &t.titulo);
+                paint_cover(ui, icon, art.as_ref(), 8, &t.titulo);
             }
             PaletteTarget::Playlist(id) => {
                 let art = self.playlist_art(*id, icon.width());
-                paint_cover(ui, icon, art.as_ref(), 6, &entry.title);
+                paint_cover(ui, icon, art.as_ref(), 8, &entry.title);
             }
             target => {
                 let glyph = match target {
@@ -483,19 +484,28 @@ impl FreePlayGui {
                         ShortcutAction::VolumeUp | ShortcutAction::VolumeDown,
                     ) => Icon::Volume,
                     PaletteTarget::Action(ShortcutAction::MiniPlayer) => Icon::Mini,
-                    PaletteTarget::Action(ShortcutAction::NowPlaying) => Icon::Expand,
-                    PaletteTarget::Nav(
-                        PaletteNav::Home | PaletteNav::Library | PaletteNav::Queue,
-                    ) => Icon::Back,
+                    PaletteTarget::Action(ShortcutAction::NowPlaying) => Icon::Mic,
+                    PaletteTarget::Action(ShortcutAction::Visualizer) => Icon::Bars,
+                    PaletteTarget::Action(ShortcutAction::Search) => Icon::Search,
+                    PaletteTarget::Action(ShortcutAction::Settings) => Icon::Settings,
+                    PaletteTarget::EqPreset(_) => Icon::Bars,
+                    PaletteTarget::Nav(PaletteNav::Home) => Icon::Home,
+                    PaletteTarget::Nav(PaletteNav::Library) => Icon::Library,
+                    PaletteTarget::Nav(PaletteNav::Queue) => Icon::Queue,
+                    PaletteTarget::Nav(PaletteNav::ToggleOffline) => Icon::WifiOff,
                     _ => Icon::Add,
                 };
                 let p = ui.painter();
-                p.rect_filled(icon, CornerRadius::same(6), Color32::from_white_alpha(12));
+                p.rect_filled(icon, CornerRadius::same(8), theme().wash(0.08));
                 paint_icon(
                     p,
                     icon.shrink(icon.width() * 0.24),
                     glyph,
-                    if selected { accent } else { TEXT_SECONDARY },
+                    if selected {
+                        accent
+                    } else {
+                        theme().text_secondary
+                    },
                 );
             }
         }
@@ -503,21 +513,27 @@ impl FreePlayGui {
         let tag_w = if entry.tag.is_empty() { 0.0 } else { 110.0 };
         let text_left = icon.right() + 12.0;
         let text_w = (rect.right() - 12.0 - tag_w - text_left).max(20.0);
-        let title = trunc_galley(ui, &entry.title, 14.0, TEXT_PRIMARY, text_w);
-        let sub = trunc_galley(ui, &entry.subtitle, 11.5, TEXT_MUTED, text_w);
+        let title = trunc_galley_font(
+            ui,
+            &entry.title,
+            semibold(13.5),
+            theme().text_primary,
+            text_w,
+        );
+        let sub = trunc_galley(ui, &entry.subtitle, 11.5, theme().text_muted, text_w);
         let total_h = title.size().y + sub.size().y + 2.0;
         let y = rect.center().y - total_h / 2.0;
         let title_h = title.size().y;
         let p = ui.painter();
-        p.galley(pos2(text_left, y), title, TEXT_PRIMARY);
-        p.galley(pos2(text_left, y + title_h + 2.0), sub, TEXT_MUTED);
+        p.galley(pos2(text_left, y), title, theme().text_primary);
+        p.galley(pos2(text_left, y + title_h + 2.0), sub, theme().text_muted);
         if !entry.tag.is_empty() {
             pill(
                 p,
                 pos2(rect.right() - 12.0, rect.center().y),
                 &entry.tag,
-                TEXT_SECONDARY,
-                Color32::from_white_alpha(14),
+                theme().text_secondary,
+                theme().wash(0.05),
             );
         }
     }

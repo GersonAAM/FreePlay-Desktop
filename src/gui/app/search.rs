@@ -7,11 +7,11 @@ impl FreePlayGui {
             return;
         }
         if net::is_offline() {
-            self.notify("Sin conexión: buscando en tu biblioteca", ACCENT_CYAN);
+            self.notify("Sin conexión: buscando en tu biblioteca", theme().info);
             self.load_library(&q);
             return;
         }
-        self.notify(&format!("Buscando en YouTube: {q}..."), ACCENT_CYAN);
+        self.notify(&format!("Buscando en YouTube: {q}..."), theme().info);
         self.search_token += 1;
         let token = self.search_token;
         self.search_loading_more = false;
@@ -101,20 +101,20 @@ impl FreePlayGui {
             return;
         }
         let Some(source) = importer::detect_source(&url) else {
-            self.notify("Enlace no reconocido: usa Spotify, YouTube Music, Apple Music o un código de FreePlay", ACCENT_RED);
+            self.notify("Enlace no reconocido: usa Spotify, YouTube Music, Apple Music o un código de FreePlay", theme().danger);
             return;
         };
         // Un codigo de FreePlay se lee sin conexion; los enlaces necesitan red.
         if net::is_offline() && source != ImportSource::FreePlay {
             self.notify(
                 "Desactiva el modo sin conexión para importar enlaces",
-                ACCENT_CYAN,
+                theme().info,
             );
             return;
         }
         self.import_busy = true;
         self.import_modal = None;
-        self.notify("Leyendo playlist...", ACCENT_CYAN);
+        self.notify("Leyendo playlist...", theme().info);
         let yt = self.yt.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();

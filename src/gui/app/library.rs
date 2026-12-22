@@ -12,8 +12,8 @@ const SCROLL_RAMP_SECS: f32 = 1.6;
 impl FreePlayGui {
     pub(super) fn render_collection_header(&mut self, ui: &mut egui::Ui, playlist_id: Option<i64>) {
         let (kind_label, title) = match playlist_id {
-            Some(_) => ("PLAYLIST", self.active_playlist_name.clone()),
-            None => ("COLECCIÓN", "Biblioteca".to_string()),
+            Some(_) => ("Playlist", self.active_playlist_name.clone()),
+            None => ("Colección", "Biblioteca".to_string()),
         };
         let editing = playlist_id.is_some()
             && self.playlist_edit.as_ref().map(|e| Some(e.playlist_id)) == Some(playlist_id);
@@ -43,11 +43,11 @@ impl FreePlayGui {
         ui.horizontal(|ui| {
             let side = HEADER_COVER;
             let (rect, cover_resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-            soft_shadow(ui.painter(), rect, 12, 36, 160);
+            soft_shadow(ui.painter(), rect, 16, 36, 160);
             if playlist_id.is_some() {
-                paint_cover(ui, rect, art.as_ref(), 12, &title);
+                paint_cover(ui, rect, art.as_ref(), 16, &title);
                 if cover_resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(12), Color32::from_black_alpha(120));
+                    ui.painter().rect_filled(rect, CornerRadius::same(16), Color32::from_black_alpha(140));
                     ui.painter().text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -70,16 +70,15 @@ impl FreePlayGui {
             ui.vertical(|ui| {
                 ui.add_space(18.0);
                 ui.label(
-                    RichText::new(if editing { "EDITANDO PLAYLIST" } else { kind_label })
-                        .size(11.5)
-                        .color(if editing { ACCENT_PRIMARY } else { TEXT_SECONDARY })
-                        .strong(),
+                    bold(if editing { "Editando playlist" } else { kind_label }, 12.0)
+                        .color(if editing { theme().accent_text } else { theme().text_secondary }),
                 );
                 if let (true, Some(edit)) = (editing, self.playlist_edit.as_mut()) {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut edit.name)
-                            .font(FontId::proportional(30.0))
-                            .text_color(TEXT_PRIMARY)
+                            .font(semibold(26.0))
+                            .margin(egui::Margin::symmetric(12, 6))
+                            .text_color(theme().text_on_control)
                             .hint_text("Nombre de la playlist")
                             .desired_width((ui.available_width() - 20.0).min(520.0)),
                     );
@@ -88,45 +87,44 @@ impl FreePlayGui {
                     }
                 } else {
                     ui.add(
-                        egui::Label::new(RichText::new(&title).size(38.0).color(TEXT_PRIMARY).strong())
+                        egui::Label::new(bold(&title, 34.0))
                             .truncate(),
                     );
                 }
                 let mut sub = format!("{count} canciones · {}", human_duration(total_secs));
                 if editing {
-                    sub.push_str(" · Arrastra ≡ o usa las flechas para reordenar");
+                    sub.push_str(" · Arrastra el asa o usa las flechas para reordenar");
                 } else if playlist.as_ref().map(|p| p.offline).unwrap_or(false) {
                     sub.push_str(" · Disponible offline");
                 }
-                ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(sub).size(13.0).color(theme().text_secondary));
                 ui.add_space(12.0);
                 if editing {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        let save = egui::Button::new(RichText::new("Guardar").color(Color32::WHITE).size(13.0).strong())
-                            .fill(ACCENT_PRIMARY)
-                            .corner_radius(CornerRadius::same(17))
-                            .min_size(vec2(96.0, 34.0));
-                        if ui.add(save).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(9.0, 8.0);
+                        if ui
+                            .add(TactileButton::new("Guardar", ButtonKind::Primary).icon(Icon::Check))
+                            .clicked()
+                        {
                             save_edit = true;
                         }
-                        if outline_button(ui, "Cancelar").clicked() {
+                        if ui.add(TactileButton::new("Cancelar", ButtonKind::Ghost)).clicked() {
                             cancel_edit = true;
                         }
-                        if outline_button(ui, "Cambiar portada…").clicked() {
+                        if secondary_icon_button(ui, Icon::Image, "Cambiar portada…").clicked() {
                             change_cover = true;
                         }
                         if playlist.as_ref().is_some_and(|p| p.cover_path.is_some())
-                            && outline_button(ui, "Restaurar portada").clicked()
+                            && secondary_button(ui, "Restaurar portada").clicked()
                         {
                             reset_cover = true;
                         }
                     });
                     return;
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    if round_fill_button(ui, Icon::Play, 50.0, ACCENT_PRIMARY, Color32::WHITE)
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(9.0, 8.0);
+                    if round_fill_button(ui, Icon::Play, 50.0, theme().accent, theme().on_accent)
                         .on_hover_text("Reproducir")
                         .clicked()
                     {
@@ -141,19 +139,19 @@ impl FreePlayGui {
                         } else {
                             "Descargar Offline"
                         };
-                        if outline_button(ui, label).clicked() && !downloading {
+                        if secondary_icon_button(ui, if pl.offline && !downloading { Icon::Check } else { Icon::Download }, label).clicked() && !downloading {
                             download = true;
                         }
-                        if outline_button(ui, "Editar").on_hover_text("Cambiar nombre, portada y orden").clicked() {
+                        if secondary_icon_button(ui, Icon::Edit, "Editar").on_hover_text("Cambiar nombre, portada y orden").clicked() {
                             start_edit = true;
                         }
-                        if outline_button(ui, "Compartir")
+                        if secondary_icon_button(ui, Icon::Share, "Compartir")
                             .on_hover_text("Copia un código con las canciones para pegarlo en «Importar playlist»")
                             .clicked()
                         {
                             pl_actions.push(PlaylistAction::Share(pl.id));
                         }
-                        let sort_resp = outline_button(ui, &format!("Ordenar: {}  ▾", pl.orden.label()))
+                        let sort_resp = secondary_icon_button(ui, Icon::Sort, &format!("Ordenar: {}", pl.orden.label()))
                             .on_hover_text("Cambiar el orden de las canciones");
                         egui::Popup::menu(&sort_resp).show(|ui| {
                             ui.set_min_width(210.0);
@@ -191,7 +189,7 @@ impl FreePlayGui {
                     self.refresh_playlists();
                     self.refresh_visible_collection(Some(id));
                 }
-                Err(e) => self.notify(&format!("No se pudo cambiar el orden: {e}"), ACCENT_RED),
+                Err(e) => self.notify(&format!("No se pudo cambiar el orden: {e}"), theme().danger),
             }
         }
         if cancel_edit {
@@ -226,7 +224,7 @@ impl FreePlayGui {
             .collect();
         if arts.len() == 4 && arts.iter().all(Option::is_some) {
             let half = rect.width() / 2.0;
-            let r = 12u8;
+            let r = 16u8;
             let radii = [
                 CornerRadius {
                     nw: r,
@@ -265,7 +263,7 @@ impl FreePlayGui {
             }
         } else {
             let first = arts.into_iter().next().flatten();
-            paint_cover(ui, rect, first.as_ref(), 12, "Biblioteca");
+            paint_cover(ui, rect, first.as_ref(), 16, "Biblioteca");
         }
     }
 
@@ -281,15 +279,16 @@ impl FreePlayGui {
             let text_w = (ui.available_width() - 70.0).max(120.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
-                ui.add(
-                    egui::Label::new(RichText::new(title).size(30.0).color(TEXT_PRIMARY).strong())
-                        .truncate(),
+                ui.add(egui::Label::new(bold(title, 28.0)).truncate());
+                ui.label(
+                    RichText::new(subtitle)
+                        .size(13.0)
+                        .color(theme().text_secondary),
                 );
-                ui.label(RichText::new(subtitle).size(13.0).color(TEXT_SECONDARY));
             });
             if show_play && !self.displayed_tracks.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if round_fill_button(ui, Icon::Play, 46.0, ACCENT_PRIMARY, Color32::WHITE)
+                    if round_fill_button(ui, Icon::Play, 46.0, theme().accent, theme().on_accent)
                         .on_hover_text("Reproducir")
                         .clicked()
                     {
@@ -326,24 +325,22 @@ impl FreePlayGui {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let input_w = (ui.available_width() - 130.0).clamp(160.0, 360.0);
-            egui::Frame::new()
-                .fill(Color32::from_white_alpha(16))
-                .corner_radius(CornerRadius::same(18))
-                .inner_margin(egui::Margin::symmetric(14, 7))
-                .show(ui, |ui| {
-                    changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.playlist_search)
-                                .id(egui::Id::new("playlist_search_field"))
-                                .frame(false)
-                                .desired_width(input_w)
-                                .font(FontId::proportional(13.5))
-                                .text_color(TEXT_PRIMARY)
-                                .hint_text("Buscar por título en esta playlist…"),
-                        )
-                        .changed();
-                });
-            if !self.playlist_search.is_empty() && outline_button(ui, "Limpiar").clicked() {
+            field_frame().show(ui, |ui| {
+                ui.set_width(input_w);
+                search_glyph(ui);
+                changed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.playlist_search)
+                            .id(egui::Id::new("playlist_search_field"))
+                            .frame(false)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::proportional(13.5))
+                            .text_color(theme().text_on_control)
+                            .hint_text("Buscar por título en esta playlist…"),
+                    )
+                    .changed();
+            });
+            if !self.playlist_search.is_empty() && secondary_button(ui, "Limpiar").clicked() {
                 self.playlist_search.clear();
                 changed = true;
             }
@@ -364,7 +361,7 @@ impl FreePlayGui {
                 ui.vertical_centered(|ui| {
                     ui.label(
                         RichText::new("Ningún título coincide con la búsqueda")
-                            .color(TEXT_SECONDARY)
+                            .color(theme().text_secondary)
                             .size(16.0),
                     );
                 });
@@ -374,12 +371,12 @@ impl FreePlayGui {
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("No hay canciones en esta vista todavía")
-                        .color(TEXT_SECONDARY)
+                        .color(theme().text_secondary)
                         .size(16.0),
                 );
                 ui.label(
                     RichText::new("Busca en YouTube y guarda tus favoritas para verlas aquí.")
-                        .color(TEXT_MUTED)
+                        .color(theme().text_muted)
                         .size(13.0),
                 );
             });
@@ -410,26 +407,26 @@ impl FreePlayGui {
             Align2::CENTER_CENTER,
             "#",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            theme().text_muted,
         );
         p.text(
             pos2(hdr.left() + 44.0, hdr.center().y),
             Align2::LEFT_CENTER,
             "Título",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            theme().text_muted,
         );
         p.text(
             pos2(hdr.right() - 14.0, hdr.center().y),
             Align2::RIGHT_CENTER,
             "Duración",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            theme().text_muted,
         );
         p.hline(
             hdr.x_range(),
             hdr.bottom(),
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, theme().border_subtle),
         );
         ui.add_space(4.0);
 
@@ -480,7 +477,10 @@ impl FreePlayGui {
         let pl_id = edit.playlist_id;
         let new_name = edit.name.trim().to_string();
         if new_name.is_empty() {
-            self.notify("El nombre de la playlist no puede estar vacío", ACCENT_RED);
+            self.notify(
+                "El nombre de la playlist no puede estar vacío",
+                theme().danger,
+            );
             self.playlist_edit = Some(edit);
             return;
         }
@@ -491,7 +491,7 @@ impl FreePlayGui {
                 } else {
                     format!("No se pudo renombrar: {e}")
                 };
-                self.notify(&msg, ACCENT_RED);
+                self.notify(&msg, theme().danger);
                 self.playlist_edit = Some(edit);
                 return;
             }
@@ -523,7 +523,7 @@ impl FreePlayGui {
                 .try_for_each(|id| self.db.remove_song_from_playlist(pl_id, *id))
         };
         if let Err(e) = result {
-            self.notify(&format!("No se pudo guardar el orden: {e}"), ACCENT_RED);
+            self.notify(&format!("No se pudo guardar el orden: {e}"), theme().danger);
             self.playlist_edit = Some(edit);
             return;
         }
@@ -539,7 +539,7 @@ impl FreePlayGui {
         if reordered && !was_custom {
             msg.push_str(" · Orden personalizado");
         }
-        self.notify(&msg, ACCENT_GREEN);
+        self.notify(&msg, theme().success);
     }
 
     pub(super) fn render_playlist_edit_list(&mut self, ui: &mut egui::Ui) {
@@ -551,7 +551,7 @@ impl FreePlayGui {
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("Esta playlist quedó vacía")
-                        .color(TEXT_SECONDARY)
+                        .color(theme().text_secondary)
                         .size(16.0),
                 );
             });
@@ -567,19 +567,19 @@ impl FreePlayGui {
             Align2::CENTER_CENTER,
             "#",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            theme().text_muted,
         );
         p.text(
             pos2(hdr.left() + 74.0, hdr.center().y),
             Align2::LEFT_CENTER,
             "Título",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            theme().text_muted,
         );
         p.hline(
             hdr.x_range(),
             hdr.bottom(),
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, theme().border_subtle),
         );
         ui.add_space(4.0);
 
@@ -611,14 +611,14 @@ impl FreePlayGui {
                         if dragged {
                             painter.rect_filled(
                                 row,
-                                CornerRadius::same(8),
-                                ACCENT_PRIMARY.gamma_multiply(0.18),
+                                CornerRadius::same(R_CONTROL),
+                                theme().accent_text.gamma_multiply(0.18),
                             );
                         } else if ui.rect_contains_pointer(rect) && edit.drag_from.is_none() {
                             painter.rect_filled(
                                 row,
-                                CornerRadius::same(8),
-                                Color32::from_white_alpha(9),
+                                CornerRadius::same(R_CONTROL),
+                                theme().wash(0.06),
                             );
                         }
 
@@ -638,9 +638,9 @@ impl FreePlayGui {
                             edit.drag_from = Some(i);
                         }
                         let h_col = if h_resp.hovered() || dragged {
-                            TEXT_PRIMARY
+                            theme().text_primary
                         } else {
-                            TEXT_MUTED
+                            theme().text_muted
                         };
                         for k in -1..=1 {
                             let y = handle.center().y + k as f32 * 5.0;
@@ -656,21 +656,21 @@ impl FreePlayGui {
                             Align2::CENTER_CENTER,
                             format!("{}", i + 1),
                             FontId::proportional(13.0),
-                            TEXT_MUTED,
+                            theme().text_muted,
                         );
                         let thumb = Rect::from_min_size(
                             pos2(row.left() + 74.0, row.center().y - 20.0),
                             Vec2::splat(40.0),
                         );
                         let art = self.cover_for(tr, thumb.width());
-                        paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
+                        paint_cover(ui, thumb, art.as_ref(), 8, &tr.titulo);
 
                         // Controles a la derecha
                         let btn = vec2(30.0, 26.0);
                         let y0 = row.center().y - btn.y / 2.0;
                         let r_remove = Rect::from_min_size(
                             pos2(row.right() - 14.0 - 64.0, y0),
-                            vec2(64.0, btn.y),
+                            vec2(66.0, btn.y),
                         );
                         let r_down =
                             Rect::from_min_size(pos2(r_remove.left() - 8.0 - btn.x, y0), btn);
@@ -697,13 +697,19 @@ impl FreePlayGui {
                         let max_w = (r_up.left() - 16.0 - tx).max(60.0);
                         painter.galley(
                             pos2(tx, row.center().y - 18.0),
-                            trunc_galley(ui, &tr.titulo, 14.5, TEXT_PRIMARY, max_w),
-                            TEXT_PRIMARY,
+                            trunc_galley_font(
+                                ui,
+                                &tr.titulo,
+                                semibold(13.5),
+                                theme().text_primary,
+                                max_w,
+                            ),
+                            theme().text_primary,
                         );
                         painter.galley(
                             pos2(tx, row.center().y + 3.0),
-                            trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w),
-                            TEXT_SECONDARY,
+                            trunc_galley(ui, &tr.canal, 12.5, theme().text_secondary, max_w),
+                            theme().text_secondary,
                         );
 
                         // Destino de la cancion arrastrada
@@ -723,7 +729,7 @@ impl FreePlayGui {
                     if edit.drag_from.is_some() {
                         if let Some((y, xr)) = drop_line.clone() {
                             ui.painter()
-                                .hline(xr, y, Stroke::new(2.5_f32, ACCENT_PRIMARY));
+                                .hline(xr, y, Stroke::new(2.5_f32, theme().accent_text));
                         }
                         // Desplazamiento automatico al arrastrar cerca de los bordes.
                         // La velocidad crece mientras el puntero sigue en el borde.
@@ -804,9 +810,9 @@ impl FreePlayGui {
         let painter = ui.painter().clone();
         let row = rect.shrink2(vec2(0.0, 2.0));
         if is_cur {
-            painter.rect_filled(row, CornerRadius::same(8), Color32::from_white_alpha(16));
+            painter.rect_filled(row, CornerRadius::same(R_CONTROL), theme().wash(0.10));
         } else if hovered {
-            painter.rect_filled(row, CornerRadius::same(8), Color32::from_white_alpha(9));
+            painter.rect_filled(row, CornerRadius::same(R_CONTROL), theme().wash(0.06));
         }
 
         // Indice / indicador animado
@@ -817,14 +823,14 @@ impl FreePlayGui {
                 Rect::from_center_size(idx_c, vec2(14.0, 14.0)),
                 now_t,
                 playing,
-                ACCENT_PRIMARY,
+                theme().accent_text,
             );
         } else if hovered {
-            crate::gui::widgets::paint_icon(
+            paint_icon(
                 &painter,
                 Rect::from_center_size(idx_c, Vec2::splat(18.0)),
                 Icon::Play,
-                TEXT_PRIMARY,
+                theme().text_primary,
             );
         } else {
             painter.text(
@@ -832,7 +838,7 @@ impl FreePlayGui {
                 Align2::CENTER_CENTER,
                 format!("{}", i + 1),
                 FontId::proportional(13.0),
-                TEXT_MUTED,
+                theme().text_muted,
             );
         }
 
@@ -842,7 +848,7 @@ impl FreePlayGui {
             Vec2::splat(40.0),
         );
         let art = self.cover_for(tr, thumb.width());
-        paint_cover(ui, thumb, art.as_ref(), 6, &tr.titulo);
+        paint_cover(ui, thumb, art.as_ref(), 8, &tr.titulo);
 
         // Duracion + badge
         let dur_right = row.right() - 14.0;
@@ -850,24 +856,24 @@ impl FreePlayGui {
             pos2(dur_right, row.center().y),
             Align2::RIGHT_CENTER,
             tr.duracion_formateada(),
-            FontId::monospace(12.0),
-            TEXT_MUTED,
+            FontId::proportional(12.5),
+            theme().text_muted,
         );
         let wide = w > 620.0;
         let mut right_edge = dur_right - 60.0;
         if wide {
             let (badge_txt, badge_fg) = match source {
-                Some(QueueSource::User) => ("Cola", ACCENT_CYAN),
-                Some(QueueSource::Radio) => ("Radio", PAL_ORCHID),
-                _ if tr.local_ok => ("Offline", ACCENT_GREEN),
-                _ => ("Stream", TEXT_MUTED),
+                Some(QueueSource::User) => ("Cola", theme().info),
+                Some(QueueSource::Radio) => ("Radio", theme().accent_text),
+                _ if tr.local_ok => ("Offline", theme().success),
+                _ => ("Stream", theme().text_muted),
             };
             let badge = pill(
                 &painter,
                 pos2(right_edge, row.center().y),
                 badge_txt,
                 badge_fg,
-                badge_fg.gamma_multiply(0.14),
+                badge_fg.gamma_multiply(0.11),
             );
             right_edge = badge.left() - 10.0;
         }
@@ -896,16 +902,20 @@ impl FreePlayGui {
         // Titulo + artista
         let tx = thumb.right() + 12.0;
         let max_w = (right_edge - reserved - tx).max(60.0);
-        let title_col = if is_cur { ACCENT_PRIMARY } else { TEXT_PRIMARY };
+        let title_col = if is_cur {
+            theme().accent_text
+        } else {
+            theme().text_primary
+        };
         painter.galley(
             pos2(tx, row.center().y - 18.0),
-            trunc_galley(ui, &tr.titulo, 14.5, title_col, max_w),
+            trunc_galley_font(ui, &tr.titulo, semibold(13.5), title_col, max_w),
             title_col,
         );
         painter.galley(
             pos2(tx, row.center().y + 3.0),
-            trunc_galley(ui, &tr.canal, 12.5, TEXT_SECONDARY, max_w),
-            TEXT_SECONDARY,
+            trunc_galley(ui, &tr.canal, 12.5, theme().text_secondary, max_w),
+            theme().text_secondary,
         );
 
         if resp.clicked() {
@@ -951,7 +961,7 @@ impl FreePlayGui {
             if in_library {
                 ui.separator();
                 if ui
-                    .button(RichText::new("Eliminar de la biblioteca…").color(ACCENT_RED))
+                    .button(RichText::new("Eliminar de la biblioteca…").color(theme().danger))
                     .clicked()
                 {
                     actions.push(RowAction::DeleteFromLibrary(tr.clone()));

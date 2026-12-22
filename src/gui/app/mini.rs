@@ -20,6 +20,9 @@ pub(super) const FULL_MIN_SIZE: Vec2 = vec2(960.0, 600.0);
 const EDGE_MARGIN: f32 = 20.0;
 const BOTTOM_MARGIN: f32 = 64.0;
 
+/// Texto secundario sobre la portada, que siempre se oscurece.
+const ON_STAGE_DIM: Color32 = Color32::from_rgb(0xd2, 0xd2, 0xd6);
+
 /// Como estaba la ventana antes de encogerla, para dejarla igual al volver.
 pub(super) struct MiniPlayer {
     inner_size: Option<Vec2>,
@@ -155,7 +158,7 @@ impl FreePlayGui {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG_BASE)
+                    .fill(theme().bg_base)
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ctx, |ui| {
@@ -192,7 +195,7 @@ impl FreePlayGui {
             return;
         }
         ui.separator();
-        ui.label(RichText::new("Forma").color(TEXT_MUTED).size(11.5));
+        ui.label(RichText::new("Forma").color(theme().text_muted).size(11.5));
         for (style, label) in [
             (MiniStyle::Bar, "Barra compacta"),
             (MiniStyle::Square, "Cuadrado de carátula"),
@@ -203,7 +206,11 @@ impl FreePlayGui {
             }
         }
         ui.separator();
-        ui.label(RichText::new("Acoplar en").color(TEXT_MUTED).size(11.5));
+        ui.label(
+            RichText::new("Acoplar en")
+                .color(theme().text_muted)
+                .size(11.5),
+        );
         for corner in ScreenCorner::ALL {
             if ui
                 .radio(self.prefs.mini_corner == corner, corner.label())
@@ -216,14 +223,14 @@ impl FreePlayGui {
     }
 
     fn paint_mini_bar(&mut self, ui: &mut egui::Ui, full: Rect, reveal: f32) {
-        let [a, b] = self.viz_state.cover;
+        let [a, b] = self.viz_state.cover.map(accent::stage_tone);
         paint_gradient(
             ui.painter(),
             full,
-            darken(a, 0.55),
-            darken(b, 0.45),
-            darken(a, 0.30),
-            darken(b, 0.25),
+            a,
+            darken(b, 0.85),
+            darken(a, 0.6),
+            darken(b, 0.5),
         );
         ui.painter().rect_stroke(
             full,
@@ -238,7 +245,7 @@ impl FreePlayGui {
                 Align2::CENTER_CENTER,
                 "Sin reproducción",
                 FontId::proportional(13.0),
-                TEXT_SECONDARY,
+                ON_STAGE_DIM,
             );
             self.mini_window_buttons(ui, full, 1.0);
             return;
@@ -248,35 +255,35 @@ impl FreePlayGui {
         let side = full.height() - pad * 2.0 - 4.0;
         let cover = Rect::from_min_size(full.min + vec2(pad, pad), Vec2::splat(side));
         let art = self.cover_for(&tr, side);
-        soft_shadow(ui.painter(), cover, 6, 10, 110);
-        paint_cover(ui, cover, art.as_ref(), 6, &tr.titulo);
+        soft_shadow(ui.painter(), cover, 10, 10, 110);
+        paint_cover(ui, cover, art.as_ref(), 10, &tr.titulo);
 
         // Con el raton encima, los controles ocupan el sitio de los textos.
         let text_left = cover.right() + 12.0;
         let text_w = (full.right() - pad - text_left).max(10.0);
         let text_alpha = 1.0 - reveal;
         if text_alpha > 0.01 {
-            let title = trunc_galley(
+            let title = trunc_galley_font(
                 ui,
                 &tr.titulo,
-                14.0,
-                TEXT_PRIMARY.gamma_multiply(text_alpha),
+                semibold(13.5),
+                Color32::WHITE.gamma_multiply(text_alpha),
                 text_w,
             );
             let artist = trunc_galley(
                 ui,
                 &tr.canal,
                 12.0,
-                TEXT_SECONDARY.gamma_multiply(text_alpha),
+                ON_STAGE_DIM.gamma_multiply(text_alpha),
                 text_w,
             );
             let y = cover.center().y - (title.size().y + artist.size().y + 4.0) / 2.0;
             ui.painter()
-                .galley(pos2(text_left, y), title.clone(), TEXT_PRIMARY);
+                .galley(pos2(text_left, y), title.clone(), Color32::WHITE);
             ui.painter().galley(
                 pos2(text_left, y + title.size().y + 4.0),
                 artist,
-                TEXT_SECONDARY,
+                ON_STAGE_DIM,
             );
         }
         if reveal > 0.01 {
@@ -292,21 +299,21 @@ impl FreePlayGui {
 
     fn paint_mini_square(&mut self, ui: &mut egui::Ui, full: Rect, reveal: f32) {
         let Some(tr) = self.cached_status.current_track.clone() else {
-            let [a, b] = self.viz_state.cover;
+            let [a, b] = self.viz_state.cover.map(accent::stage_tone);
             paint_gradient(
                 ui.painter(),
                 full,
-                darken(a, 0.55),
-                darken(b, 0.45),
-                darken(a, 0.30),
-                darken(b, 0.25),
+                a,
+                darken(b, 0.85),
+                darken(a, 0.6),
+                darken(b, 0.5),
             );
             ui.painter().text(
                 full.center(),
                 Align2::CENTER_CENTER,
                 "Sin reproducción",
                 FontId::proportional(13.0),
-                TEXT_SECONDARY,
+                ON_STAGE_DIM,
             );
             self.mini_window_buttons(ui, full, 1.0);
             return;
@@ -318,10 +325,10 @@ impl FreePlayGui {
             let p = ui.painter();
             p.rect_filled(full, 0.0, Color32::from_black_alpha((150.0 * reveal) as u8));
             let w = full.width() - 24.0;
-            let title = trunc_galley(
+            let title = trunc_galley_font(
                 ui,
                 &tr.titulo,
-                14.0,
+                semibold(13.5),
                 Color32::WHITE.gamma_multiply(reveal),
                 w - 56.0,
             );
@@ -362,7 +369,7 @@ impl FreePlayGui {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                if icon_button(ui, Icon::Prev, small, fade(TEXT_PRIMARY), Color32::WHITE)
+                if icon_button(ui, Icon::Prev, small, fade(Color32::WHITE), Color32::WHITE)
                     .on_hover_text("Anterior")
                     .clicked()
                 {
@@ -381,7 +388,7 @@ impl FreePlayGui {
                 {
                     self.toggle_pause_or_resume();
                 }
-                if icon_button(ui, Icon::Next, small, fade(TEXT_PRIMARY), Color32::WHITE)
+                if icon_button(ui, Icon::Next, small, fade(Color32::WHITE), Color32::WHITE)
                     .on_hover_text("Siguiente")
                     .clicked()
                 {
@@ -449,7 +456,7 @@ impl FreePlayGui {
             bar.min,
             pos2(bar.left() + bar.width() * ratio, bar.bottom()),
         );
-        p.rect_filled(done, 0.0, self.accent());
+        p.rect_filled(done, 0.0, self.stage_accent());
         if reveal > 0.01 {
             let text = format!(
                 "{} / {}",
@@ -460,7 +467,7 @@ impl FreePlayGui {
                 pos2(full.right() - 8.0, bar.top() - 4.0),
                 Align2::RIGHT_BOTTOM,
                 text,
-                FontId::monospace(10.0),
+                FontId::proportional(10.5),
                 Color32::from_white_alpha(170).gamma_multiply(reveal),
             );
         }

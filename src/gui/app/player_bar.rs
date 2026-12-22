@@ -2,30 +2,26 @@ use super::*;
 
 impl FreePlayGui {
     pub(super) fn render_player_bar(&mut self, ctx: &egui::Context) {
+        const PAD: Vec2 = vec2(16.0, 10.0);
+        let edge = GUTTER as i8;
         egui::TopBottomPanel::bottom("player_bar")
-            .exact_height(90.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_BAR)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
+            .exact_height(PLAYER_BAR_H + GUTTER)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: PAD.x as i8 + edge,
+                right: PAD.x as i8 + edge,
+                top: PAD.y as i8,
+                bottom: PAD.y as i8 + edge,
+            }))
             .show(ctx, |ui| {
-                let [tl, tr] = self.bar_tint();
-                paint_gradient(
-                    ui.painter(),
-                    ui.max_rect().expand2(vec2(16.0, 10.0)),
-                    tl,
-                    tr,
-                    darken(tl, 0.7),
-                    darken(tr, 0.7),
-                );
+                let [left, right] = self.bar_tint();
+                paint_panel(ui.painter(), ui.max_rect().expand2(PAD), left, right);
                 let full = ui.max_rect();
                 // En ventanas estrechas (mosaico, HiDPI) las columnas se reparten
                 // el ancho disponible sin invertirse ni solaparse.
                 let avail = full.width().max(0.0);
                 let mut left_w = (avail * 0.27).clamp(190.0, 330.0);
-                let mut right_w = (avail * 0.32).clamp(240.0, 440.0);
+                let mut right_w = (avail * 0.27).clamp(270.0, 330.0);
                 let min_center = 220.0;
                 let overflow = left_w + right_w + 32.0 + min_center - avail;
                 if overflow > 0.0 {
@@ -64,19 +60,20 @@ impl FreePlayGui {
     pub(super) fn bar_now_playing(&mut self, ui: &mut egui::Ui) {
         let Some(tr) = self.cached_status.current_track.clone() else {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(PLAYER_COVER), Sense::hover());
-            ui.painter()
-                .rect_filled(r, CornerRadius::same(8), BG_ELEVATED);
+            paint_raised(ui.painter(), r, 10.0, theme().bg_control, -1.0);
+            paint_icon(
+                ui.painter(),
+                r.shrink(16.0),
+                Icon::Queue,
+                theme().text_on_control,
+            );
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(16.0);
-                ui.label(
-                    RichText::new("Sin reproducción")
-                        .color(TEXT_SECONDARY)
-                        .size(14.0),
-                );
+                ui.label(bold("Sin reproducción", 13.5));
                 ui.label(
                     RichText::new("Busca o elige una canción")
-                        .color(TEXT_MUTED)
+                        .color(theme().text_secondary)
                         .size(12.0),
                 );
             });
@@ -84,8 +81,8 @@ impl FreePlayGui {
         };
         let art = self.cover_for(&tr, PLAYER_COVER);
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(PLAYER_COVER), Sense::click());
-        soft_shadow(ui.painter(), rect, 8, 12, 120);
-        paint_cover(ui, rect, art.as_ref(), 8, &tr.titulo);
+        paint_soft_shadow(ui.painter(), rect, 10.0, 0.0);
+        paint_cover(ui, rect, art.as_ref(), 10, &tr.titulo);
         let mut open = resp
             .on_hover_text("Abrir «Ahora suena»")
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -97,14 +94,9 @@ impl FreePlayGui {
             ui.set_max_width(text_w);
             ui.add_space(16.0);
             let title = ui.add(
-                egui::Label::new(
-                    RichText::new(&tr.titulo)
-                        .color(TEXT_PRIMARY)
-                        .size(14.0)
-                        .strong(),
-                )
-                .truncate()
-                .sense(Sense::click()),
+                egui::Label::new(bold(&tr.titulo, 13.5))
+                    .truncate()
+                    .sense(Sense::click()),
             );
             if title
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -122,15 +114,21 @@ impl FreePlayGui {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!("{}  ·  {tag}", tr.canal))
-                        .color(TEXT_SECONDARY)
+                        .color(theme().text_secondary)
                         .size(12.0),
                 )
                 .truncate(),
             );
         });
-        if icon_button(ui, Icon::Add, save_w, TEXT_SECONDARY, TEXT_PRIMARY)
-            .on_hover_text("Guardar en biblioteca o playlist")
-            .clicked()
+        if icon_button(
+            ui,
+            Icon::Add,
+            save_w,
+            theme().text_secondary,
+            theme().text_primary,
+        )
+        .on_hover_text("Guardar en biblioteca o playlist")
+        .clicked()
         {
             self.open_save_modal((*tr).clone());
         }
@@ -147,14 +145,15 @@ impl FreePlayGui {
             let total = 32.0 * 4.0 + 40.0 + gap * 4.0;
             ui.add_space(((w - total) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = gap;
-            self.transport_buttons(
-                ui,
-                32.0,
-                40.0,
-                Color32::WHITE,
-                Color32::from_rgb(0x10, 0x10, 0x14),
-                TEXT_SECONDARY,
-            );
+            let tk = theme();
+            let colors = TransportColors {
+                play: tk.selected,
+                on_play: tk.on_selected,
+                idle: tk.text_secondary,
+                strong: tk.text_primary,
+                accent: self.accent(),
+            };
+            self.transport_buttons(ui, 32.0, 40.0, colors);
         });
         ui.add_space(4.0);
         self.progress_row(ui, w.min(620.0), false);
@@ -165,14 +164,18 @@ impl FreePlayGui {
         ui: &mut egui::Ui,
         small: f32,
         big: f32,
-        play_fill: Color32,
-        play_fg: Color32,
-        idle: Color32,
+        colors: TransportColors,
     ) {
+        let TransportColors {
+            play,
+            on_play,
+            idle,
+            strong,
+            accent,
+        } = colors;
         let shuffle = self.cached_status.shuffle;
         let loop_mode = self.cached_status.loop_mode;
         let playing = self.cached_status.is_playing;
-        let accent = self.accent();
 
         let shuffle_col = if shuffle { accent } else { idle };
         if icon_button(
@@ -180,7 +183,7 @@ impl FreePlayGui {
             Icon::Shuffle,
             small,
             shuffle_col,
-            if shuffle { accent } else { TEXT_PRIMARY },
+            if shuffle { accent } else { strong },
         )
         .on_hover_text(if shuffle {
             "Aleatorio: activado"
@@ -191,20 +194,20 @@ impl FreePlayGui {
         {
             self.toggle_shuffle();
         }
-        if icon_button(ui, Icon::Prev, small, TEXT_PRIMARY, Color32::WHITE)
+        if icon_button(ui, Icon::Prev, small, strong, strong)
             .on_hover_text("Anterior")
             .clicked()
         {
             self.prev_track();
         }
         let play_icon = if playing { Icon::Pause } else { Icon::Play };
-        if round_fill_button(ui, play_icon, big, play_fill, play_fg)
+        if round_fill_button(ui, play_icon, big, play, on_play)
             .on_hover_text(if playing { "Pausar" } else { "Reproducir" })
             .clicked()
         {
             self.toggle_pause_or_resume();
         }
-        if icon_button(ui, Icon::Next, small, TEXT_PRIMARY, Color32::WHITE)
+        if icon_button(ui, Icon::Next, small, strong, strong)
             .on_hover_text("Siguiente")
             .clicked()
         {
@@ -221,7 +224,7 @@ impl FreePlayGui {
             small,
             rep_col,
             if loop_mode == LoopMode::Off {
-                TEXT_PRIMARY
+                strong
             } else {
                 accent
             },
@@ -248,7 +251,7 @@ impl FreePlayGui {
         let lbl_col = if immersive {
             Color32::from_white_alpha(170)
         } else {
-            TEXT_SECONDARY
+            theme().text_secondary
         };
         ui.allocate_ui_with_layout(
             vec2(width, 18.0),
@@ -259,13 +262,16 @@ impl FreePlayGui {
                     [time_w, 16.0],
                     egui::Label::new(
                         RichText::new(format_seconds(shown_pos))
-                            .monospace()
-                            .size(11.0)
+                            .size(11.5)
                             .color(lbl_col),
                     ),
                 );
                 let bar_w = (width - 2.0 * time_w - 16.0).max(60.0);
-                let track_col = Color32::from_white_alpha(if immersive { 55 } else { 40 });
+                let track_col = if immersive {
+                    Color32::from_white_alpha(55)
+                } else {
+                    theme().wash(0.18)
+                };
                 let fill = if immersive {
                     Color32::WHITE
                 } else {
@@ -295,19 +301,15 @@ impl FreePlayGui {
                 };
                 ui.add_sized(
                     [time_w, 16.0],
-                    egui::Label::new(
-                        RichText::new(remaining)
-                            .monospace()
-                            .size(11.0)
-                            .color(lbl_col),
-                    ),
+                    egui::Label::new(RichText::new(remaining).size(11.5).color(lbl_col)),
                 );
             },
         );
     }
 
     pub(super) fn bar_actions(&mut self, ui: &mut egui::Ui, right_w: f32) {
-        let compact = right_w < 400.0;
+        let tk = theme();
+        let compact = right_w < 290.0;
         ui.spacing_mut().item_spacing.x = 6.0;
         let muted = self.cached_status.muted;
         let vol = self.cached_status.volume as f32 / 100.0;
@@ -315,8 +317,8 @@ impl FreePlayGui {
             ui,
             if compact { 72.0 } else { 96.0 },
             if muted { 0.0 } else { vol },
-            PAL_CREAM,
-            Color32::from_white_alpha(40),
+            tk.text_primary,
+            tk.wash(0.18),
         );
         vresp.on_hover_text(format!("Volumen {}%", self.cached_status.volume));
         if let Some(v) = picked {
@@ -332,17 +334,21 @@ impl FreePlayGui {
             ui,
             vol_icon,
             30.0,
-            if muted { ACCENT_RED } else { TEXT_SECONDARY },
-            TEXT_PRIMARY,
+            if muted {
+                theme().danger
+            } else {
+                theme().text_secondary
+            },
+            theme().text_primary,
         )
         .on_hover_text(if muted { "Activar sonido" } else { "Silenciar" })
         .clicked()
         {
             self.player.toggle_mute();
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let accent = self.accent();
-        if icon_button(ui, Icon::Mini, 30.0, TEXT_SECONDARY, accent)
+        if icon_button(ui, Icon::Mini, 30.0, theme().text_secondary, accent)
             .on_hover_text(format!(
                 "Mini-reproductor flotante{}",
                 self.shortcut_hint(ShortcutAction::MiniPlayer)
@@ -351,34 +357,66 @@ impl FreePlayGui {
         {
             self.enter_mini_player();
         }
-        let settings_lbl = if compact { "Ajustes" } else { "Configuración" };
-        if soft_button(
-            ui,
-            settings_lbl,
-            self.active_view == ViewKind::Settings,
-            accent,
-        )
-        .clicked()
+        let view = self.active_view;
+        if view_toggle(ui, Icon::Settings, view == ViewKind::Settings, accent)
+            .on_hover_text(format!(
+                "Configuración{}",
+                self.shortcut_hint(ShortcutAction::Settings)
+            ))
+            .clicked()
         {
             self.open_settings();
         }
-        let viz_lbl = if compact { "Visual" } else { "Visualizador" };
-        if soft_button(
-            ui,
-            viz_lbl,
-            self.active_view == ViewKind::Visualizer,
-            accent,
-        )
-        .clicked()
+        if view_toggle(ui, Icon::Bars, view == ViewKind::Visualizer, accent)
+            .on_hover_text(format!(
+                "Visualizador{}",
+                self.shortcut_hint(ShortcutAction::Visualizer)
+            ))
+            .clicked()
         {
             self.active_view = ViewKind::Visualizer;
         }
-        if soft_button(ui, "Letras", self.active_view == ViewKind::Lyrics, accent).clicked() {
-            if self.active_view == ViewKind::Lyrics {
+        if view_toggle(ui, Icon::Mic, view == ViewKind::Lyrics, accent)
+            .on_hover_text(format!(
+                "Letras{}",
+                self.shortcut_hint(ShortcutAction::NowPlaying)
+            ))
+            .clicked()
+        {
+            if view == ViewKind::Lyrics {
                 self.close_now_playing();
             } else {
                 self.open_now_playing();
             }
         }
     }
+}
+
+/// Colores de los controles de reproduccion segun el fondo que los contiene.
+pub(super) struct TransportColors {
+    pub(super) play: Color32,
+    pub(super) on_play: Color32,
+    pub(super) idle: Color32,
+    pub(super) strong: Color32,
+    pub(super) accent: Color32,
+}
+
+/// Acceso directo a una vista; se ilumina mientras esta abierta.
+fn view_toggle(ui: &mut egui::Ui, icon: Icon, active: bool, accent: Color32) -> egui::Response {
+    let tk = theme();
+    let halo = ui.painter().add(egui::Shape::Noop);
+    let resp = icon_button(
+        ui,
+        icon,
+        30.0,
+        if active { accent } else { tk.text_secondary },
+        if active { accent } else { tk.text_primary },
+    );
+    if active {
+        ui.painter().set(
+            halo,
+            egui::Shape::circle_filled(resp.rect.center(), 15.0, accent.gamma_multiply(0.16)),
+        );
+    }
+    resp
 }

@@ -94,10 +94,13 @@ impl FreePlayGui {
             }
         };
         match result {
-            Ok(()) => self.notify("Portada actualizada", ACCENT_GREEN),
+            Ok(()) => self.notify("Portada actualizada", theme().success),
             Err(e) => {
                 remove_custom_cover_file(&new_path);
-                self.notify(&format!("No se pudo guardar la portada: {e}"), ACCENT_RED);
+                self.notify(
+                    &format!("No se pudo guardar la portada: {e}"),
+                    theme().danger,
+                );
             }
         }
         self.reload_custom_covers();
@@ -139,10 +142,10 @@ impl FreePlayGui {
                 self.refresh_visible_collection(None);
                 self.notify(
                     &format!("'{}' eliminada de la biblioteca", track.titulo),
-                    ACCENT_CYAN,
+                    theme().info,
                 );
             }
-            Err(e) => self.notify(&format!("No se pudo eliminar: {e}"), ACCENT_RED),
+            Err(e) => self.notify(&format!("No se pudo eliminar: {e}"), theme().danger),
         }
     }
 
@@ -155,8 +158,8 @@ impl FreePlayGui {
         self.reload_custom_covers();
         self.refresh_playlists();
         match res {
-            Ok(()) => self.notify("Portada restaurada", ACCENT_GREEN),
-            Err(e) => self.notify(&format!("Error al restaurar: {e}"), ACCENT_RED),
+            Ok(()) => self.notify("Portada restaurada", theme().success),
+            Err(e) => self.notify(&format!("Error al restaurar: {e}"), theme().danger),
         }
     }
 }

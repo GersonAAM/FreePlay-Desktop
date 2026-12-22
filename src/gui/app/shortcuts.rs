@@ -345,7 +345,7 @@ impl FreePlayGui {
             _ if combo.is_reserved() => {
                 self.notify(
                     "Esa tecla está reservada; elige otra combinación.",
-                    ACCENT_RED,
+                    theme().danger,
                 );
             }
             _ => self.set_shortcut(action, Some(combo)),
@@ -370,7 +370,7 @@ impl FreePlayGui {
                         combo.display(),
                         action.label()
                     ),
-                    ACCENT_PRIMARY,
+                    theme().accent_text,
                 );
             }
         }

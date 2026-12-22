@@ -13,6 +13,9 @@ use crate::core::audio_fft::{
 };
 use crate::core::database::Track;
 use crate::core::lyrics::{find_active_line_index, LyricWord, LyricsDocument};
+use crate::gui::tactile::paint_rounded_gradient;
+use crate::gui::theme::{readable_on, semibold, theme, R_PANEL};
+use crate::gui::widgets::lerp_color;
 
 pub struct GuiVisualizerState {
     pub shape_mode: ShapeMode,
@@ -31,10 +34,7 @@ impl Default for GuiVisualizerState {
             color_mode: ColorMode::Portada,
             solid_preset: SolidColorPreset::Lavanda,
             physics: SpectrumPhysics::default(),
-            cover: [
-                Color32::from_rgb(0x4a, 0x14, 0x60),
-                Color32::from_rgb(0x20, 0x06, 0x2d),
-            ],
+            cover: theme().stage,
             last_step: None,
         }
     }
@@ -67,30 +67,27 @@ fn rgb32((r, g, b): (u8, u8, u8)) -> Color32 {
 
 /// Fondo del lienzo: liso o, en modo portada, un velo con sus colores.
 fn paint_background(painter: &Painter, rect: Rect, state: &GuiVisualizerState) {
-    let base = Color32::from_rgb(0x20, 0x06, 0x2d);
-    painter.rect_filled(rect, 0.0, base);
+    let [top, bottom] = theme().stage.map(|c| lerp_color(c, Color32::BLACK, 0.45));
+    let radius = f32::from(R_PANEL);
+    let at = |p: Pos2| {
+        (
+            ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+            ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
+        )
+    };
     if state.color_mode != ColorMode::Portada {
+        paint_rounded_gradient(painter, rect, radius, |p| lerp_color(top, bottom, at(p).1));
         return;
     }
     let [a, b] = state.cover;
-    let glow = |c: Color32, alpha: f32| {
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0) as u8)
-    };
     // Mas luminoso cuanto mas pegan los graves.
     let pulse = 0.18 + 0.22 * state.physics.smooth_bass.clamp(0.0, 1.0);
-    let mut mesh = eframe::egui::Mesh::default();
-    let corners = [
-        (rect.left_top(), glow(a, pulse)),
-        (rect.right_top(), glow(b, pulse * 0.7)),
-        (rect.right_bottom(), glow(b, pulse * 0.35)),
-        (rect.left_bottom(), glow(a, pulse * 0.25)),
-    ];
-    for (pos, col) in corners {
-        mesh.colored_vertex(pos, col);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
+    paint_rounded_gradient(painter, rect, radius, |p| {
+        let (x, y) = at(p);
+        let glow = lerp_color(a, b, x);
+        let strength = pulse * (1.0 - 0.3 * x) * (1.0 - 0.7 * y);
+        lerp_color(lerp_color(top, bottom, y), glow, strength)
+    });
 }
 
 fn lerp_band(arr: &[f32; NUM_BANDS], t: f32) -> f32 {
@@ -253,11 +250,7 @@ const KARAOKE_ROW_H: f32 = 28.0;
 /// Texto sin color propio: se elige al pintar, asi que cambiar de color no
 /// obliga a maquetarlo de nuevo.
 fn plain_galley(painter: &Painter, text: &str, size: f32) -> Arc<Galley> {
-    painter.layout_no_wrap(
-        text.to_string(),
-        FontId::proportional(size),
-        Color32::PLACEHOLDER,
-    )
+    painter.layout_no_wrap(text.to_string(), semibold(size), Color32::PLACEHOLDER)
 }
 
 /// Reparte las palabras en renglones que quepan en `max_w`.
@@ -297,9 +290,9 @@ pub fn paint_karaoke_lyrics(
         painter.text(
             center,
             Align2::CENTER_CENTER,
-            ":: Reproduce una cancion para ver su letra en vivo ::",
+            "Reproduce una canción para ver su letra en vivo",
             FontId::proportional(16.0),
-            Color32::from_rgb(0x6c, 0x70, 0x86),
+            Color32::from_white_alpha(190),
         );
         return;
     };
@@ -309,9 +302,9 @@ pub fn paint_karaoke_lyrics(
         painter.text(
             center,
             Align2::CENTER_CENTER,
-            format!(":: Sincronizando letra: {} ::", track.titulo),
+            format!("Sincronizando letra: {}", track.titulo),
             FontId::proportional(16.0),
-            Color32::from_rgb(0x89, 0xdc, 0xeb),
+            Color32::from_white_alpha(190),
         );
         return;
     }
@@ -320,9 +313,9 @@ pub fn paint_karaoke_lyrics(
         painter.text(
             center,
             Align2::CENTER_CENTER,
-            format!(":: Sin letra disponible para '{}' ::", track.titulo),
+            format!("Sin letra disponible para «{}»", track.titulo),
             FontId::proportional(16.0),
-            Color32::from_rgb(0x6c, 0x70, 0x86),
+            Color32::from_white_alpha(190),
         );
         return;
     };
@@ -331,12 +324,12 @@ pub fn paint_karaoke_lyrics(
         ColorMode::Portada => (
             rgb32(vivid_rgb(cover[0])),
             rgb32(vivid_rgb(cover[1])),
-            Color32::from_rgb(0x93, 0x99, 0xb2),
+            Color32::from_white_alpha(165),
         ),
         ColorMode::Solido => {
             let (r, g, b) = solid_preset.rgb();
             let c = Color32::from_rgb(r, g, b);
-            (c, c, Color32::from_rgb(0x93, 0x99, 0xb2))
+            (c, c, Color32::from_white_alpha(165))
         }
         ColorMode::Rgb => {
             let (r1, g1, b1) = hsv_to_rgb((now_t * 0.14).rem_euclid(1.0), 0.72, 1.0);
@@ -344,13 +337,13 @@ pub fn paint_karaoke_lyrics(
             (
                 Color32::from_rgb(r1, g1, b1),
                 Color32::from_rgb(r2, g2, b2),
-                Color32::from_rgb(0x93, 0x99, 0xb2),
+                Color32::from_white_alpha(165),
             )
         }
         ColorMode::Frecuencias => (
             Color32::WHITE,
             Color32::from_rgb(0xcb, 0xa6, 0xf7),
-            Color32::from_rgb(0x93, 0x99, 0xb2),
+            Color32::from_white_alpha(165),
         ),
     };
 
@@ -395,7 +388,7 @@ pub fn paint_karaoke_lyrics(
                     } else if time_pos >= w.start_sec {
                         let pill = Rect::from_min_size(pos, size).expand2(Vec2::new(4.0, 2.0));
                         painter.rect_filled(pill, CornerRadius::same(4), pill_bg);
-                        Color32::from_rgb(0x20, 0x06, 0x2d)
+                        readable_on(pill_bg)
                     } else {
                         upcoming_col
                     };
@@ -406,9 +399,9 @@ pub fn paint_karaoke_lyrics(
         } else {
             let dist = rel.abs();
             let col = match dist {
-                1 => Color32::from_rgb(0x93, 0x99, 0xb2),
-                2 => Color32::from_rgb(0x6c, 0x70, 0x86),
-                _ => Color32::from_rgb(0x45, 0x47, 0x5a),
+                1 => Color32::from_white_alpha(165),
+                2 => Color32::from_white_alpha(120),
+                _ => Color32::from_white_alpha(80),
             };
             painter.text(
                 Pos2::new(center.x, y),

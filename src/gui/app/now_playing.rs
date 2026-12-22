@@ -1,3 +1,4 @@
+use super::player_bar::TransportColors;
 use super::*;
 
 impl FreePlayGui {
@@ -10,35 +11,12 @@ impl FreePlayGui {
     ) {
         let full = ui.max_rect();
         let cur = self.cached_status.current_track.clone();
-        // Siempre la version grande: aqui la portada es la protagonista.
-        let art = cur.as_ref().and_then(|t| self.cover_for(t, 512.0));
-        let (tp, ts) = match &art {
-            Some(a) => (a.primary, a.secondary),
-            None => (PAL_PLUM, PAL_BASE),
-        };
-        self.ambient[0] = approach_color(self.ambient[0], tp, 0.06);
-        self.ambient[1] = approach_color(self.ambient[1], ts, 0.06);
-        self.tint_animating = self.ambient != [tp, ts];
-        let [a0, a1] = self.ambient;
-
-        // Fondo ambiental
-        {
-            let p = ui.painter();
-            paint_gradient(
-                p,
-                full,
-                darken(a0, 0.78),
-                darken(a1, 0.55),
-                darken(a1, 0.38),
-                darken(a0, 0.28),
-            );
-            paint_vertical_gradient(
-                p,
-                Rect::from_min_max(pos2(full.left(), full.center().y), full.max),
-                Color32::TRANSPARENT,
-                Color32::from_black_alpha(120),
-            );
-        }
+        // Siempre la version grande: aqui la portada es la protagonista. El
+        // fondo ambiental ya lo pinto `paint_backdrop` en toda la ventana.
+        let art = cur
+            .as_ref()
+            .and_then(|t| self.cover_for(t, NOW_PLAYING_COVER));
+        let a0 = self.ambient[0];
 
         // Barra superior
         let top = Rect::from_min_size(full.min + vec2(20.0, 14.0), vec2(full.width() - 40.0, 36.0));
@@ -67,18 +45,18 @@ impl FreePlayGui {
                         .size(13.5),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if soft_button(ui, "Re-sincronizar", false, Color32::WHITE).clicked() {
+                    if stage_button(ui, "Re-sincronizar").clicked() {
                         resync = true;
                     }
-                    if soft_button(ui, "+0.5 s", false, Color32::WHITE).clicked() {
+                    if stage_button(ui, "+0.5 s").clicked() {
                         self.lyrics_offset_sec += 0.5;
                     }
                     ui.label(
                         RichText::new(format!("Desfase {:+.1} s", self.lyrics_offset_sec))
-                            .color(Color32::from_white_alpha(150))
+                            .color(Color32::from_white_alpha(200))
                             .size(12.0),
                     );
-                    if soft_button(ui, "-0.5 s", false, Color32::WHITE).clicked() {
+                    if stage_button(ui, "-0.5 s").clicked() {
                         self.lyrics_offset_sec -= 0.5;
                     }
                     let source = self
@@ -90,7 +68,7 @@ impl FreePlayGui {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!("Fuente: {source}"))
-                                .color(Color32::from_white_alpha(110))
+                                .color(Color32::from_white_alpha(180))
                                 .size(12.0),
                         );
                     }
@@ -102,7 +80,7 @@ impl FreePlayGui {
             return;
         }
         if resync && net::is_offline() {
-            self.notify("Sin conexión: no se pueden buscar letras", ACCENT_CYAN);
+            self.notify("Sin conexión: no se pueden buscar letras", theme().info);
         } else if resync {
             if let Some(tr) = self.player.current_track() {
                 let _ = self.db.clear_song_lyrics(&tr.youtube_id);
@@ -139,7 +117,7 @@ impl FreePlayGui {
             )
         };
 
-        let side = 280.0_f32
+        let side = 320.0_f32
             .min(left.width() - 20.0)
             .min(left.height() - 230.0)
             .max(80.0);
@@ -155,13 +133,21 @@ impl FreePlayGui {
                 let r = side * (0.55 + k as f32 * 0.07) + pulse * 6.0;
                 p.circle_filled(cover_rect.center(), r, a0.gamma_multiply(0.035));
             }
-            soft_shadow(p, cover_rect, 14, 56, 180);
+            p.add(
+                egui::epaint::Shadow {
+                    offset: [0, 18],
+                    blur: 56,
+                    spread: 0,
+                    color: Color32::from_black_alpha(170),
+                }
+                .as_shape(cover_rect, CornerRadius::same(R_PANEL)),
+            );
         }
         let seed = cur
             .as_ref()
             .map(|t| t.titulo.clone())
             .unwrap_or_else(|| "FreePlay".into());
-        paint_cover(ui, cover_rect, art.as_ref(), 14, &seed);
+        paint_cover(ui, cover_rect, art.as_ref(), R_PANEL, &seed);
 
         let ctrl_w = side.max(320.0).min(left.width()).max(1.0);
         let ctrl = Rect::from_min_size(
@@ -180,20 +166,12 @@ impl FreePlayGui {
                         "Elige una canción para empezar".to_string(),
                     ),
                 };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .size(22.0)
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .truncate(),
-                );
+                ui.add(egui::Label::new(bold(title, 21.0).color(Color32::WHITE)).truncate());
                 ui.add(
                     egui::Label::new(
                         RichText::new(artist)
                             .size(15.0)
-                            .color(Color32::from_white_alpha(170)),
+                            .color(Color32::from_white_alpha(200)),
                     )
                     .truncate(),
                 );
@@ -208,19 +186,23 @@ impl FreePlayGui {
                         let total = 34.0 * 4.0 + 56.0 + gap * 4.0;
                         ui.add_space(((ctrl_w - total) / 2.0).max(0.0));
                         ui.spacing_mut().item_spacing.x = gap;
-                        self.transport_buttons(
-                            ui,
-                            34.0,
-                            56.0,
-                            Color32::WHITE,
-                            Color32::from_rgb(0x10, 0x10, 0x14),
-                            Color32::from_white_alpha(150),
-                        );
+                        let colors = TransportColors {
+                            play: Color32::WHITE,
+                            on_play: Color32::from_rgb(0x10, 0x10, 0x14),
+                            idle: Color32::from_white_alpha(170),
+                            strong: Color32::WHITE,
+                            accent: self.stage_accent(),
+                        };
+                        self.transport_buttons(ui, 34.0, 56.0, colors);
                     },
                 );
                 if let Some(tr) = cur.clone() {
                     ui.add_space(8.0);
-                    if soft_button(ui, "+  Guardar en playlist", false, Color32::WHITE)
+                    if ui
+                        .add(
+                            TactileButton::new("Guardar en playlist", ButtonKind::Stage)
+                                .icon(Icon::Plus),
+                        )
                         .on_hover_text("Guardar en biblioteca o playlist")
                         .clicked()
                     {
@@ -256,7 +238,7 @@ impl FreePlayGui {
                 Align2::CENTER_CENTER,
                 text,
                 FontId::proportional(18.0),
-                Color32::from_white_alpha(150),
+                Color32::from_white_alpha(200),
             );
         };
         let Some(track) = track else {
@@ -302,7 +284,7 @@ impl FreePlayGui {
 
         let active = find_active_line_index(doc, t);
         let gap = font_size * 0.6;
-        let font = FontId::proportional(font_size);
+        let font = semibold(font_size);
 
         // Las lineas solo se vuelven a maquetar cuando cambia la cancion, el
         // ancho, el tamano de letra o el verso activo.
@@ -456,15 +438,10 @@ impl FreePlayGui {
         smooth_pos: f64,
     ) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Visualizador")
-                    .size(30.0)
-                    .color(TEXT_PRIMARY)
-                    .strong(),
-            );
+            ui.label(bold("Visualizador", 28.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.viz_state.color_mode == ColorMode::Solido
-                    && outline_button(
+                    && secondary_button(
                         ui,
                         &format!("Tono: {}", self.viz_state.solid_preset.as_str()),
                     )
@@ -472,7 +449,7 @@ impl FreePlayGui {
                 {
                     self.viz_state.solid_preset = self.viz_state.solid_preset.cycle();
                 }
-                if outline_button(
+                if secondary_button(
                     ui,
                     &format!("Color: {}", self.viz_state.color_mode.as_str()),
                 )
@@ -480,7 +457,7 @@ impl FreePlayGui {
                 {
                     self.viz_state.color_mode = self.viz_state.color_mode.cycle();
                 }
-                if outline_button(
+                if secondary_button(
                     ui,
                     &format!("Forma: {}", self.viz_state.shape_mode.as_str()),
                 )
@@ -507,4 +484,14 @@ impl FreePlayGui {
             smooth_pos + self.lyrics_offset_sec,
         );
     }
+}
+
+/// Boton pequeno sobre el fondo inmersivo.
+fn stage_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        TactileButton::new(text, ButtonKind::Stage)
+            .text_size(12.0)
+            .padding(11.0)
+            .min_size(vec2(0.0, 28.0)),
+    )
 }

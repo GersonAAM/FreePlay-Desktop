@@ -8,51 +8,80 @@ impl FreePlayGui {
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Configuración")
-                        .size(34.0)
-                        .color(TEXT_PRIMARY)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(
-                        "Ajusta el sonido y personaliza las portadas de tu música offline.",
-                    )
-                    .color(TEXT_SECONDARY)
-                    .size(13.5),
+                page_title(
+                    ui,
+                    "Configuración",
+                    "Ajusta la apariencia, el sonido y las portadas de tu música.",
                 );
                 ui.add_space(20.0);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.settings_sound(ui);
-                });
-                ui.add_space(18.0);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.settings_covers(ui);
-                });
-                ui.add_space(18.0);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.settings_recommendations(ui);
-                });
-                ui.add_space(18.0);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.settings_desktop(ui);
-                });
-                ui.add_space(18.0);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.settings_shortcuts(ui);
-                });
-                ui.add_space(18.0);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.settings_memory(ui);
-                });
+                let sections: [fn(&mut Self, &mut egui::Ui); 7] = [
+                    Self::settings_appearance,
+                    Self::settings_sound,
+                    Self::settings_covers,
+                    Self::settings_recommendations,
+                    Self::settings_desktop,
+                    Self::settings_shortcuts,
+                    Self::settings_memory,
+                ];
+                for section in sections {
+                    // Margen para que la sombra de la tarjeta no se recorte.
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 14,
+                            top: 0,
+                            bottom: 16,
+                        })
+                        .show(ui, |ui| {
+                            card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                section(self, ui);
+                            });
+                        });
+                }
                 ui.add_space(28.0);
             });
+    }
+
+    /// Selector de tema con una vista previa de cada paleta.
+    pub(super) fn settings_appearance(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "Apariencia",
+            "Elige un tema. Se aplica al momento y se recuerda al volver a abrir FreePlay.",
+        );
+        ui.add_space(14.0);
+        const GAP: f32 = 12.0;
+        let width = ui.available_width();
+        let per_row = (((width + GAP) / (150.0 + GAP)) as usize).clamp(1, ThemeId::ALL.len());
+        let card_w = (width - GAP * (per_row - 1) as f32) / per_row as f32;
+        let mut chosen = None;
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        for row in ThemeId::ALL.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for id in row {
+                    if theme_card(ui, *id, card_w, self.prefs.theme == *id).clicked() {
+                        chosen = Some(*id);
+                    }
+                }
+            });
+        }
+        if let Some(id) = chosen {
+            self.set_theme(id);
+        }
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.add_space(12.0);
+        if switch_row(
+            ui,
+            &mut self.prefs.cover_accents,
+            "Teñir la interfaz con los colores de la portada",
+            "La barra del reproductor, la barra de progreso y los botones activos toman el color de la \
+             canción que suena. El visualizador tiene además su propio modo de color «Portada».",
+        )
+        .changed()
+        {
+            self.prefs.save(&self.db.preferences_path());
+        }
     }
 
     pub(super) fn settings_recommendations(&mut self, ui: &mut egui::Ui) {
@@ -65,7 +94,7 @@ impl FreePlayGui {
 
         let mut save = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Modo").color(TEXT_SECONDARY).size(12.5));
+            row_label(ui, "Modo", 30.0);
             ui.add_space(6.0);
             for mode in [
                 WeightMode::Manual,
@@ -88,31 +117,34 @@ impl FreePlayGui {
             }
         };
         ui.add_space(4.0);
-        ui.label(RichText::new(hint).color(TEXT_MUTED).size(12.0));
+        super::components::hint(ui, hint);
         ui.add_space(14.0);
 
         let hybrid = self.rec_settings.mode == WeightMode::Hibrido;
         let learning = self.rec_settings.mode != WeightMode::Manual;
         for i in 0..NUM_DIMS {
             let dim = self.rec_settings.dims[i];
-            egui::Frame::new()
-                .fill(BG_ELEVATED)
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(14, 10))
+            well_frame()
+                .inner_margin(egui::Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let mut active = dim.active;
-                        if ui.checkbox(&mut active, "").changed() {
+                        if switch(ui, &mut active, DIM_NAMES[i]).changed() {
                             self.rec_settings.dims[i].active = active;
                             save = true;
                         }
+                        ui.add_space(6.0);
                         ui.vertical(|ui| {
-                            let color = if dim.active { TEXT_PRIMARY } else { TEXT_MUTED };
-                            ui.label(RichText::new(DIM_NAMES[i]).color(color).size(14.0).strong());
+                            let color = if dim.active {
+                                theme().text_primary
+                            } else {
+                                theme().text_muted
+                            };
+                            ui.label(bold(DIM_NAMES[i], 13.5).color(color));
                             ui.label(
                                 RichText::new(DIM_DESCRIPTIONS[i])
-                                    .color(TEXT_MUTED)
+                                    .color(theme().text_muted)
                                     .size(11.5),
                             );
                         });
@@ -128,9 +160,12 @@ impl FreePlayGui {
                             let share = self.rec_settings.effective_share(i) * 100.0;
                             ui.label(
                                 RichText::new(format!("{share:.0} %"))
-                                    .color(if dim.active { ACCENT_CYAN } else { TEXT_MUTED })
-                                    .size(15.0)
-                                    .strong(),
+                                    .color(if dim.active {
+                                        theme().accent_text
+                                    } else {
+                                        theme().text_muted
+                                    })
+                                    .font(semibold(15.0)),
                             );
                         });
                     });
@@ -138,7 +173,8 @@ impl FreePlayGui {
                     ui.add_enabled_ui(dim.active, |ui| {
                         ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(80.0);
                         let mut w = dim.weight;
-                        let resp = ui.add(
+                        let resp = themed_slider(
+                            ui,
                             egui::Slider::new(&mut w, 0.0..=100.0)
                                 .show_value(false)
                                 .trailing_fill(true),
@@ -161,7 +197,7 @@ impl FreePlayGui {
                                 rect.left() + r + (rect.width() - 2.0 * r) * (cfg as f32 / 100.0);
                             ui.painter().line_segment(
                                 [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
-                                Stroke::new(2.0_f32, TEXT_SECONDARY.gamma_multiply(0.6)),
+                                Stroke::new(2.0_f32, theme().text_secondary.gamma_multiply(0.6)),
                             );
                             let cfg_share = self.rec_settings.configured_share(i) * 100.0;
                             ui.label(
@@ -169,7 +205,7 @@ impl FreePlayGui {
                                     "Tu valor: {cfg_share:.0} % · aprendido: {:.0} %",
                                     self.rec_settings.effective_share(i) * 100.0
                                 ))
-                                .color(TEXT_MUTED)
+                                .color(theme().text_muted)
                                 .size(11.0),
                             );
                         }
@@ -180,13 +216,13 @@ impl FreePlayGui {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if learning && outline_button(ui, "Volver a mis valores").clicked() {
+            if learning && secondary_button(ui, "Volver a mis valores").clicked() {
                 for d in self.rec_settings.dims.iter_mut() {
                     d.weight = d.configured;
                 }
                 save = true;
             }
-            if outline_button(ui, "Restablecer").clicked() {
+            if secondary_button(ui, "Restablecer").clicked() {
                 self.rec_settings = RecommenderSettings::default();
                 save = true;
             }
@@ -214,7 +250,7 @@ impl FreePlayGui {
         let mut changed = false;
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Preset").color(TEXT_SECONDARY).size(12.5));
+            row_label(ui, "Preset", 30.0);
             ui.add_space(6.0);
             for (name, _) in EQ_PRESETS {
                 if chip(ui, name, preset == name).clicked() {
@@ -259,10 +295,10 @@ impl FreePlayGui {
             } else {
                 "Ecualizador detallado (5 bandas)"
             };
-            if outline_button(ui, lbl).clicked() {
+            if secondary_button(ui, lbl).clicked() {
                 self.show_eq_detail = !self.show_eq_detail;
             }
-            if outline_button(ui, "Restablecer").clicked() {
+            if secondary_button(ui, "Restablecer").clicked() {
                 self.player.apply_eq_preset("Plano");
                 self.save_session();
             }
@@ -270,41 +306,38 @@ impl FreePlayGui {
 
         if self.show_eq_detail {
             ui.add_space(12.0);
-            egui::Frame::new()
-                .fill(BG_ELEVATED)
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().slider_width = 150.0;
-                        ui.spacing_mut().slider_rail_height = 6.0;
-                        for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
-                            ui.allocate_ui_with_layout(
-                                vec2(72.0, 210.0),
-                                Layout::top_down(Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(db_label(new_gains[i]))
-                                            .size(12.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    let mut g = new_gains[i];
-                                    let resp = ui.add(
-                                        egui::Slider::new(&mut g, EQ_MIN_DB..=EQ_MAX_DB)
-                                            .vertical()
-                                            .show_value(false)
-                                            .trailing_fill(true),
-                                    );
-                                    if resp.changed() {
-                                        new_gains[i] = g;
-                                        changed = true;
-                                    }
-                                    ui.label(RichText::new(*lbl).size(11.5).color(TEXT_MUTED));
-                                },
-                            );
-                        }
-                    });
+            well_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 150.0;
+                    ui.spacing_mut().slider_rail_height = 6.0;
+                    for (i, lbl) in EQ_BAND_LABELS.iter().enumerate() {
+                        ui.allocate_ui_with_layout(
+                            vec2(72.0, 210.0),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(db_label(new_gains[i]))
+                                        .size(12.5)
+                                        .color(theme().text_primary),
+                                );
+                                let mut g = new_gains[i];
+                                let resp = themed_slider(
+                                    ui,
+                                    egui::Slider::new(&mut g, EQ_MIN_DB..=EQ_MAX_DB)
+                                        .vertical()
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                );
+                                if resp.changed() {
+                                    new_gains[i] = g;
+                                    changed = true;
+                                }
+                                ui.label(RichText::new(*lbl).size(11.5).color(theme().text_muted));
+                            },
+                        );
+                    }
                 });
+            });
         }
 
         if changed {
@@ -330,17 +363,12 @@ impl FreePlayGui {
         );
         ui.add_space(14.0);
 
-        ui.label(
-            RichText::new("Playlists")
-                .size(15.0)
-                .color(TEXT_PRIMARY)
-                .strong(),
-        );
+        ui.label(bold("Playlists", 14.5));
         ui.add_space(4.0);
         if self.playlists.is_empty() {
             ui.label(
                 RichText::new("Aún no tienes playlists.")
-                    .color(TEXT_MUTED)
+                    .color(theme().text_muted)
                     .size(12.5),
             );
         }
@@ -359,20 +387,18 @@ impl FreePlayGui {
         }
 
         ui.add_space(14.0);
-        ui.label(
-            RichText::new(format!(
+        ui.label(bold(
+            format!(
                 "Canciones descargadas ({})",
                 self.settings_offline_songs.len()
-            ))
-            .size(15.0)
-            .color(TEXT_PRIMARY)
-            .strong(),
-        );
+            ),
+            14.5,
+        ));
         ui.add_space(4.0);
         if self.settings_offline_songs.is_empty() {
             ui.label(
                 RichText::new("Descarga una playlist offline para gestionar aquí las portadas de sus canciones.")
-                    .color(TEXT_MUTED)
+                    .color(theme().text_muted)
                     .size(12.5),
             );
         }
@@ -380,9 +406,11 @@ impl FreePlayGui {
         const COVER_ROW_H: f32 = 80.0;
         let total = self.settings_offline_songs.len();
         if total > 0 {
+            let list_h = COVER_ROW_H * total.min(5) as f32;
             egui::ScrollArea::vertical()
                 .id_salt("settings_offline_songs")
-                .max_height((COVER_ROW_H * 6.0).min(COVER_ROW_H * total as f32))
+                .max_height(list_h)
+                .min_scrolled_height(list_h)
                 .auto_shrink([false, true])
                 .show_rows(ui, COVER_ROW_H, total, |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -412,7 +440,7 @@ impl FreePlayGui {
         }
         let painter = ui.painter().clone();
         if ui.rect_contains_pointer(rect) {
-            painter.rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(6));
+            painter.rect_filled(rect, CornerRadius::same(R_CARD), theme().wash(0.05));
         }
         let thumb = Rect::from_min_size(
             pos2(rect.left() + 8.0, rect.center().y - 32.0),
@@ -422,8 +450,8 @@ impl FreePlayGui {
             CoverTarget::Song(t) => self.cover_for(t, thumb.width()),
             CoverTarget::Playlist(id) => self.playlist_art(*id, thumb.width()),
         };
-        soft_shadow(&painter, thumb, 8, 12, 110);
-        paint_cover(ui, thumb, art.as_ref(), 8, title);
+        paint_soft_shadow(&painter, thumb, 10.0, 0.0);
+        paint_cover(ui, thumb, art.as_ref(), 10, title);
 
         let has_custom = self.has_custom_cover(&target);
         let salt = target.file_key();
@@ -438,24 +466,19 @@ impl FreePlayGui {
 
         let mut change_ui =
             ui.new_child(UiBuilder::new().max_rect(r_change).id_salt(("chg", &salt)));
-        let change = change_ui.add_sized(
-            r_change.size(),
-            egui::Button::new(
-                RichText::new("Cambiar Portada...")
-                    .size(12.5)
-                    .color(TEXT_PRIMARY),
-            )
-            .fill(BG_ELEVATED)
-            .corner_radius(CornerRadius::same(15)),
+        let change = change_ui.add(
+            TactileButton::new("Cambiar portada…", ButtonKind::Secondary)
+                .text_size(12.5)
+                .padding(8.0)
+                .min_size(r_change.size()),
         );
         let mut restore_ui =
             ui.new_child(UiBuilder::new().max_rect(r_restore).id_salt(("rst", &salt)));
         let restore = restore_ui.add_enabled(
             has_custom,
-            egui::Button::new(RichText::new("Restaurar").size(12.5))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(50)))
-                .corner_radius(CornerRadius::same(15))
+            TactileButton::new("Restaurar", ButtonKind::Ghost)
+                .text_size(12.5)
+                .padding(8.0)
                 .min_size(r_restore.size()),
         );
 
@@ -463,8 +486,8 @@ impl FreePlayGui {
         let max_w = (r_change.left() - tx - 12.0).max(60.0);
         painter.galley(
             pos2(tx, rect.center().y - 20.0),
-            trunc_galley(ui, title, 14.0, TEXT_PRIMARY, max_w),
-            TEXT_PRIMARY,
+            trunc_galley_font(ui, title, semibold(13.5), theme().text_primary, max_w),
+            theme().text_primary,
         );
         let state = if has_custom {
             "Portada personalizada"
@@ -477,10 +500,10 @@ impl FreePlayGui {
                 ui,
                 &format!("{subtitle} · {state}"),
                 12.0,
-                TEXT_SECONDARY,
+                theme().text_secondary,
                 max_w,
             ),
-            TEXT_SECONDARY,
+            theme().text_secondary,
         );
 
         if change.clicked() {
@@ -500,14 +523,6 @@ impl FreePlayGui {
         let mut changed = false;
         let tray_ok = self.tray_available();
 
-        ui.add_enabled_ui(tray_ok, |ui| {
-            changed |= ui
-                .checkbox(
-                    &mut self.prefs.close_to_tray,
-                    "Al cerrar la ventana, seguir en la bandeja del sistema",
-                )
-                .changed();
-        });
         let tray_note = if tray_ok {
             "La música sigue sonando y la app se recupera desde el icono de la bandeja."
         } else if cfg!(target_os = "linux") {
@@ -515,49 +530,30 @@ impl FreePlayGui {
         } else {
             "La bandeja del sistema no está disponible; cerrar la ventana cierra la app."
         };
-        ui.label(RichText::new(tray_note).color(TEXT_MUTED).size(11.5));
-        ui.add_space(10.0);
-
-        changed |= ui
-            .checkbox(
-                &mut self.prefs.notify_track_change,
-                "Notificar al cambiar de canción",
+        ui.add_enabled_ui(tray_ok, |ui| {
+            changed |= switch_row(
+                ui,
+                &mut self.prefs.close_to_tray,
+                "Al cerrar la ventana, seguir en la bandeja del sistema",
+                tray_note,
             )
             .changed();
-        ui.label(
-            RichText::new(
-                "Solo cuando la ventana está en segundo plano, minimizada o en la bandeja.",
-            )
-            .color(TEXT_MUTED)
-            .size(11.5),
-        );
+        });
         ui.add_space(10.0);
 
-        changed |= ui
-            .checkbox(
-                &mut self.prefs.cover_accents,
-                "Teñir la interfaz con los colores de la portada",
-            )
-            .changed();
-        ui.label(
-            RichText::new(
-                "La barra del reproductor, la barra de progreso y los botones activos toman el color de la \
-                 canción que suena. El visualizador tiene además su propio modo de color «Portada».",
-            )
-            .color(TEXT_MUTED)
-            .size(11.5),
-        );
-        ui.add_space(14.0);
+        changed |= switch_row(
+            ui,
+            &mut self.prefs.notify_track_change,
+            "Notificar al cambiar de canción",
+            "Solo cuando la ventana está en segundo plano, minimizada o en la bandeja.",
+        )
+        .changed();
+        ui.add_space(16.0);
 
-        ui.label(
-            RichText::new("Mini-reproductor flotante")
-                .color(TEXT_PRIMARY)
-                .size(14.0)
-                .strong(),
-        );
+        ui.label(bold("Mini-reproductor flotante", 14.5));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Forma").color(TEXT_SECONDARY).size(12.5));
+            row_label(ui, "Forma", 30.0);
             for (style, label) in [
                 (MiniStyle::Bar, "Barra compacta"),
                 (MiniStyle::Square, "Cuadrado de carátula"),
@@ -569,7 +565,7 @@ impl FreePlayGui {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Esquina").color(TEXT_SECONDARY).size(12.5));
+            row_label(ui, "Esquina", 30.0);
             for corner in ScreenCorner::ALL {
                 if chip(ui, corner.label(), self.prefs.mini_corner == corner).clicked() {
                     self.prefs.mini_corner = corner;
@@ -579,7 +575,7 @@ impl FreePlayGui {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if outline_button(ui, "Abrir mini-reproductor").clicked() {
+            if secondary_icon_button(ui, Icon::Mini, "Abrir mini-reproductor").clicked() {
                 self.enter_mini_player();
             }
             ui.label(
@@ -587,7 +583,7 @@ impl FreePlayGui {
                     "Siempre visible encima de otras ventanas.{}",
                     self.shortcut_hint(ShortcutAction::MiniPlayer)
                 ))
-                .color(TEXT_MUTED)
+                .color(theme().text_muted)
                 .size(11.5),
             );
         });
@@ -596,7 +592,11 @@ impl FreePlayGui {
         } else {
             "Arrástralo para moverlo, clic derecho para cambiar forma o esquina y doble clic para volver."
         };
-        ui.label(RichText::new(mini_note).color(TEXT_MUTED).size(11.5));
+        ui.label(
+            RichText::new(mini_note)
+                .color(theme().text_muted)
+                .size(11.5),
+        );
 
         if changed {
             self.prefs.save(&self.db.preferences_path());
@@ -618,7 +618,11 @@ impl FreePlayGui {
             .spacing(vec2(18.0, 8.0))
             .show(ui, |ui| {
                 for action in ShortcutAction::ALL {
-                    ui.label(RichText::new(action.label()).color(TEXT_PRIMARY).size(13.0));
+                    ui.label(
+                        RichText::new(action.label())
+                            .color(theme().text_primary)
+                            .size(13.0),
+                    );
                     let capturing = self.shortcut_capture == Some(action);
                     let text = if capturing {
                         "Pulsa una combinación…".to_string()
@@ -627,21 +631,14 @@ impl FreePlayGui {
                             .map(|c| c.display())
                             .unwrap_or_else(|| "Sin atajo".to_string())
                     };
-                    let accent = self.accent();
-                    let btn = egui::Button::new(RichText::new(text).monospace().size(12.0).color(
-                        if capturing {
-                            Color32::BLACK
-                        } else {
-                            TEXT_PRIMARY
-                        },
-                    ))
-                    .fill(if capturing {
-                        accent
+                    let kind = if capturing {
+                        ButtonKind::Primary
                     } else {
-                        Color32::from_white_alpha(14)
-                    })
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(170.0, 28.0));
+                        ButtonKind::Secondary
+                    };
+                    let btn = TactileButton::new(&text, kind)
+                        .text_size(12.0)
+                        .min_size(vec2(180.0, 30.0));
                     if ui
                         .add(btn)
                         .on_hover_text(
@@ -652,9 +649,15 @@ impl FreePlayGui {
                         start_capture = Some(action);
                     }
                     if self.binding(action).is_some() && !capturing {
-                        if icon_button(ui, Icon::Close, 24.0, TEXT_MUTED, TEXT_PRIMARY)
-                            .on_hover_text("Quitar atajo")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            24.0,
+                            theme().text_muted,
+                            theme().text_primary,
+                        )
+                        .on_hover_text("Quitar atajo")
+                        .clicked()
                         {
                             clear = Some(action);
                         }
@@ -675,9 +678,132 @@ impl FreePlayGui {
             self.set_shortcut(action, None);
         }
         ui.add_space(10.0);
-        if outline_button(ui, "Restablecer atajos por defecto").clicked() {
+        if secondary_button(ui, "Restablecer atajos por defecto").clicked() {
             self.shortcut_capture = None;
             self.reset_shortcuts();
         }
     }
+}
+
+/// Tarjeta del selector de temas: una ventana en miniatura con la paleta, el
+/// nombre y sus colores.
+fn theme_card(ui: &mut egui::Ui, id: ThemeId, width: f32, active: bool) -> egui::Response {
+    let tk = theme();
+    let pal = theme::palette(id);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 164.0), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, id.label())
+    });
+    let (hover, press) = motion(ui, &resp);
+    let card = rect.translate(vec2(0.0, press - hover));
+    let p = ui.painter();
+    let r = f32::from(R_CARD);
+    paint_soft_shadow(p, card, r, hover - press);
+    p.rect_filled(card, CornerRadius::same(R_CARD), tk.bg_base);
+
+    // Ventana en miniatura.
+    let win = Rect::from_min_size(card.min + vec2(8.0, 8.0), vec2(width - 16.0, 84.0));
+    p.rect_filled(win, CornerRadius::same(9), pal.bg_base);
+    let side = Rect::from_min_size(win.min + vec2(5.0, 5.0), vec2(win.width() * 0.27, 53.0));
+    p.rect_filled(side, CornerRadius::same(5), pal.bg_surface);
+    for k in 0..3 {
+        let line = Rect::from_min_size(
+            side.min + vec2(5.0, 7.0 + 13.0 * k as f32),
+            vec2(side.width() - 10.0, 7.0),
+        );
+        let col = if k == 0 {
+            pal.nav_active
+        } else {
+            pal.text_secondary.gamma_multiply(0.45)
+        };
+        p.rect_filled(line, CornerRadius::same(3), col);
+    }
+    let main_x = side.right() + 6.0;
+    p.rect_filled(
+        Rect::from_min_size(pos2(main_x, win.top() + 8.0), vec2(win.width() * 0.34, 6.0)),
+        CornerRadius::same(3),
+        pal.text_primary,
+    );
+    let tile = (win.right() - 5.0 - main_x - 10.0) / 3.0;
+    for k in 0..3 {
+        let t = Rect::from_min_size(
+            pos2(main_x + (tile + 5.0) * k as f32, win.top() + 21.0),
+            vec2(tile, 37.0),
+        );
+        p.rect_filled(t, CornerRadius::same(5), pal.bg_elevated);
+        p.rect_filled(
+            Rect::from_min_max(pos2(t.left(), t.bottom() - 13.0), t.max),
+            CornerRadius::same(5),
+            pal.bg_control,
+        );
+    }
+    let bar = Rect::from_min_max(
+        pos2(win.left() + 5.0, win.bottom() - 21.0),
+        win.max - vec2(5.0, 5.0),
+    );
+    p.rect_filled(bar, CornerRadius::same(5), pal.bg_surface);
+    p.circle_filled(bar.center(), 5.5, pal.accent);
+    p.rect_stroke(
+        win,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, pal.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let left = card.left() + 12.0;
+    p.galley(
+        pos2(left, win.bottom() + 8.0),
+        trunc_galley_font(
+            ui,
+            id.label(),
+            semibold(13.0),
+            tk.text_primary,
+            width - 24.0,
+        ),
+        tk.text_primary,
+    );
+    p.galley(
+        pos2(left, win.bottom() + 25.0),
+        trunc_galley(ui, id.description(), 11.0, tk.text_secondary, width - 24.0),
+        tk.text_secondary,
+    );
+    for (k, c) in [
+        pal.bg_base,
+        pal.bg_surface,
+        pal.bg_control,
+        pal.text_secondary,
+        pal.accent,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c_pos = pos2(left + 7.0 + 18.0 * k as f32, card.bottom() - 15.0);
+        p.circle_filled(c_pos, 7.0, c);
+        p.circle_stroke(c_pos, 7.0, Stroke::new(1.0_f32, tk.wash(0.35)));
+    }
+
+    let (ring_w, ring) = if active {
+        (2.0_f32, tk.accent_text)
+    } else {
+        (
+            1.0,
+            lerp_color(tk.border_subtle, tk.text_secondary, hover * 0.6),
+        )
+    };
+    p.rect_stroke(
+        card,
+        CornerRadius::same(R_CARD),
+        Stroke::new(ring_w, ring),
+        egui::StrokeKind::Inside,
+    );
+    if active {
+        let badge =
+            Rect::from_center_size(card.right_bottom() - vec2(17.0, 15.0), Vec2::splat(18.0));
+        p.circle_filled(badge.center(), 9.0, tk.accent);
+        paint_icon(p, badge.shrink(4.0), Icon::Check, tk.on_accent);
+    }
+    if resp.has_focus() {
+        paint_focus_ring(p, card, r);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

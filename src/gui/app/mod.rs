@@ -28,7 +28,7 @@ use crate::core::player::{
     AudioPlayer, LoopMode, PlayerEvent, PlayerStatus, QueueItem, QueueSource, EQ_BAND_LABELS,
     EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
 };
-use crate::core::preferences::DesktopPreferences;
+use crate::core::preferences::{DesktopPreferences, ThemeId};
 use crate::core::recommender::{
     artist_key, rank_recommendations, reward_for, DimScores, ListenEvent, RankContext,
     RecommenderSettings, WeightMode, DIM_DESCRIPTIONS, DIM_NAMES, NUM_DIMS,
@@ -39,11 +39,18 @@ use crate::core::youtube::{
 };
 use crate::core::{net, share};
 use crate::gui::covers::{CoverArt, CoverCache};
+use crate::gui::tactile::{
+    motion, paint_focus_ring, paint_raised, paint_rounded_gradient, paint_soft_shadow, switch,
+    ButtonKind, TactileButton,
+};
+use crate::gui::theme::{
+    self, activate, ensure_contrast, install_fonts, semibold, theme, R_CARD, R_CONTROL, R_PANEL,
+};
 use crate::gui::visualizer::{paint_visualizer, GuiVisualizerState};
 use crate::gui::widgets::{
     approach_color, darken, icon_button, lerp_color, paint_cover, paint_gradient, paint_icon,
-    paint_playing_bars, paint_vertical_gradient, pill, round_fill_button, seed_color, soft_button,
-    soft_shadow, thin_slider, trunc_galley, Icon,
+    paint_playing_bars, pill, round_fill_button, seed_color, soft_shadow, thin_slider,
+    trunc_galley, trunc_galley_font, Icon,
 };
 
 mod accent;
@@ -67,7 +74,6 @@ mod search;
 mod settings;
 mod shortcuts;
 mod sidebar;
-mod theme;
 mod tray;
 
 use components::*;
@@ -77,7 +83,6 @@ use mini::{MiniPlayer, FULL_MIN_SIZE};
 use notifications::TrackNotifier;
 use palette::CommandPalette;
 use shortcuts::{ShortcutAction, SEARCH_FIELD_ID};
-use theme::*;
 use tray::{SystemTray, TrayCommand};
 
 const ROW_H: f32 = 58.0;
@@ -86,7 +91,16 @@ const PLAYER_COVER: f32 = 52.0;
 /// Lado de la portada en la cabecera de playlists, albumes y biblioteca.
 const HEADER_COVER: f32 = 148.0;
 /// Lado de la portada en las tarjetas del Inicio.
-const CARD_COVER: f32 = 132.0;
+const CARD_COVER: f32 = 140.0;
+/// Tamano de las tarjetas del Inicio, con el margen de la portada.
+const CARD_SIZE: Vec2 = vec2(160.0, 208.0);
+const CARD_PAD: f32 = 10.0;
+/// Resolucion de la portada en el modo inmersivo.
+const NOW_PLAYING_COVER: f32 = 512.0;
+/// Separacion entre los paneles flotantes y los bordes de la ventana.
+const GUTTER: f32 = 12.0;
+/// Alto del panel del reproductor, sin contar la separacion inferior.
+const PLAYER_BAR_H: f32 = 88.0;
 /// Canciones que se piden a YouTube en cada bloque de resultados.
 const SEARCH_BLOCK: usize = 20;
 /// Canciones de Spotify/Apple Music que se buscan en YouTube a la vez al importar.
@@ -440,6 +454,8 @@ struct FreePlayGui {
     tint_animating: bool,
     /// La paleta de la portada sigue cambiando hacia la de la pista actual.
     palette_animating: bool,
+    /// Transicion de tema en curso: colores de partida e inicio.
+    theme_fade: Option<(theme::Tokens, Instant)>,
     show_eq_detail: bool,
     /// El ecualizador cambio y falta guardarlo en la sesion.
     eq_save_pending: bool,
@@ -596,10 +612,11 @@ impl FreePlayGui {
             start_instant: Instant::now(),
             cached_status,
             seek_drag: None,
-            header_tint: darken(ACCENT_PRIMARY, 0.35),
-            ambient: [PAL_PLUM, PAL_BASE],
+            header_tint: theme().glow,
+            ambient: theme().stage,
             tint_animating: false,
             palette_animating: false,
+            theme_fade: None,
             show_eq_detail: false,
             eq_save_pending: false,
             rec_to_save: Arc::default(),
@@ -881,6 +898,7 @@ impl eframe::App for FreePlayGui {
         self.sample_memory(ctx);
 
         self.handle_shortcuts(ctx);
+        self.sync_theme(ctx);
         self.sync_cover_palette();
 
         if self.mini.is_some() {
@@ -888,6 +906,7 @@ impl eframe::App for FreePlayGui {
         } else {
             let now_t = self.start_instant.elapsed().as_secs_f32();
             let (smooth_track, smooth_pos, _, _) = self.player.get_smooth_playback_state();
+            self.paint_backdrop(ctx);
             self.render_player_bar(ctx);
             self.render_sidebar(ctx);
             self.render_central(ctx, now_t, smooth_track.as_deref(), smooth_pos);
@@ -950,7 +969,12 @@ pub fn run_gui(rt: tokio::runtime::Handle, initial_query: Option<String>) -> Res
         "FreePlay Desktop",
         options,
         Box::new(move |cc| {
-            apply_theme(&cc.egui_ctx);
+            install_fonts(&cc.egui_ctx);
+            activate(&cc.egui_ctx, theme::palette(app.prefs.theme));
+            accent::sync_title_bar(&cc.egui_ctx);
+            app.header_tint = theme().glow;
+            app.ambient = theme().stage;
+            app.viz_state.cover = theme().stage;
             let _ = app.ui_ctx.set(cc.egui_ctx.clone());
             let window = native_window_handle(cc);
             app.is_wayland = window.is_wayland;

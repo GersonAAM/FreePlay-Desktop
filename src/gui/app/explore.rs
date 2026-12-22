@@ -28,16 +28,15 @@ impl FreePlayGui {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Inicio").size(34.0).color(TEXT_PRIMARY).strong());
-                        ui.label(
-                            RichText::new("Lo nuevo de los artistas que escuchas, sus álbumes y tus playlists.")
-                                .color(TEXT_SECONDARY)
-                                .size(13.5),
+                        page_title(
+                            ui,
+                            "Inicio",
+                            "Lo nuevo de los artistas que escuchas, sus álbumes y tus playlists.",
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = if loading { "Actualizando…" } else { "Actualizar" };
-                        let resp = outline_button(ui, label).on_hover_text("Buscar lanzamientos nuevos de tus artistas");
+                        let resp = secondary_icon_button(ui, Icon::Refresh, label).on_hover_text("Buscar lanzamientos nuevos de tus artistas");
                         if resp.clicked() && !loading {
                             refresh = true;
                         }
@@ -99,10 +98,10 @@ impl FreePlayGui {
                             let (resp, play_hit) =
                                 media_card(ui, ("home_pl", pl.id), art, &pl.nombre, &sub);
                             if pl.pinned && ui.is_rect_visible(resp.rect) {
-                                let cover = Rect::from_min_size(resp.rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
+                                let cover = Rect::from_min_size(resp.rect.min + vec2(CARD_PAD, CARD_PAD), Vec2::splat(CARD_COVER));
                                 let badge = Rect::from_center_size(cover.right_top() + vec2(-14.0, 14.0), Vec2::splat(22.0));
                                 ui.painter().circle_filled(badge.center(), 11.0, Color32::from_black_alpha(170));
-                                paint_icon(ui.painter(), badge.shrink(4.0), Icon::Pin, ACCENT_PRIMARY);
+                                paint_icon(ui.painter(), badge.shrink(4.0), Icon::Pin, Color32::WHITE);
                             }
                             self.show_playlist_context_menu(&resp, pl, &mut pl_actions);
                             if play_hit {
@@ -120,7 +119,7 @@ impl FreePlayGui {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| home_section(ui, "Agregadas recientemente", "Lo último que guardaste"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if outline_button(ui, "Ver biblioteca").clicked() {
+                            if secondary_button(ui, "Ver biblioteca").clicked() {
                                 see_library = true;
                             }
                         });
@@ -140,7 +139,7 @@ impl FreePlayGui {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("Busca en YouTube y guarda tus canciones favoritas: tu Inicio se irá llenando con lo que escuchas.")
-                            .color(TEXT_MUTED)
+                            .color(theme().text_muted)
                             .size(13.0),
                     );
                 }
@@ -176,31 +175,29 @@ impl FreePlayGui {
     pub(super) fn home_placeholder(&self, ui: &mut egui::Ui, loading: bool) {
         if loading {
             let t = self.start_instant.elapsed().as_secs_f32();
-            let alpha = (10.0 + 8.0 * (t * 3.0).sin()) as u8;
+            let alpha = 0.07 + 0.03 * (t * 3.0).sin();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for _ in 0..6 {
-                    let (rect, _) = ui.allocate_exact_size(vec2(150.0, 196.0), Sense::hover());
-                    let cover =
-                        Rect::from_min_size(rect.min + vec2(9.0, 9.0), Vec2::splat(CARD_COVER));
-                    let p = ui.painter();
-                    p.rect_filled(
-                        cover,
-                        CornerRadius::same(10),
-                        Color32::from_white_alpha(alpha),
+                    let (rect, _) = ui.allocate_exact_size(CARD_SIZE, Sense::hover());
+                    let cover = Rect::from_min_size(
+                        rect.min + vec2(CARD_PAD, CARD_PAD),
+                        Vec2::splat(CARD_COVER),
                     );
+                    let p = ui.painter();
+                    p.rect_filled(cover, CornerRadius::same(12), theme().wash(alpha));
                     let line = |y: f32, w: f32| {
                         Rect::from_min_size(pos2(cover.left(), cover.bottom() + y), vec2(w, 9.0))
                     };
                     p.rect_filled(
                         line(11.0, 110.0),
                         CornerRadius::same(4),
-                        Color32::from_white_alpha(alpha),
+                        theme().wash(alpha),
                     );
                     p.rect_filled(
                         line(30.0, 70.0),
                         CornerRadius::same(4),
-                        Color32::from_white_alpha(alpha / 2),
+                        theme().wash(alpha * 0.6),
                     );
                 }
             });
@@ -215,7 +212,7 @@ impl FreePlayGui {
             };
             card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(msg).color(TEXT_SECONDARY).size(13.0));
+                ui.label(RichText::new(msg).color(theme().text_secondary).size(13.0));
             });
         }
     }
@@ -236,26 +233,13 @@ impl FreePlayGui {
             .any(|p| p.nombre.eq_ignore_ascii_case(album.title.trim()));
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(HEADER_COVER), Sense::hover());
-            soft_shadow(ui.painter(), rect, 12, 36, 160);
-            paint_cover(ui, rect, art.as_ref(), 12, &album.title);
+            soft_shadow(ui.painter(), rect, 16, 36, 160);
+            paint_cover(ui, rect, art.as_ref(), 16, &album.title);
             ui.add_space(22.0);
             ui.vertical(|ui| {
                 ui.add_space(18.0);
-                ui.label(
-                    RichText::new(album.kind_label().to_uppercase())
-                        .size(11.5)
-                        .color(TEXT_SECONDARY)
-                        .strong(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&album.title)
-                            .size(38.0)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    )
-                    .truncate(),
-                );
+                ui.label(bold(album.kind_label(), 12.0).color(theme().text_secondary));
+                ui.add(egui::Label::new(bold(&album.title, 34.0)).truncate());
                 ui.label(
                     RichText::new(format!(
                         "{} · {} canciones · {}",
@@ -264,12 +248,12 @@ impl FreePlayGui {
                         human_duration(album.total_secs())
                     ))
                     .size(13.0)
-                    .color(TEXT_SECONDARY),
+                    .color(theme().text_secondary),
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    if round_fill_button(ui, Icon::Play, 50.0, ACCENT_PRIMARY, Color32::WHITE)
+                    if round_fill_button(ui, Icon::Play, 50.0, theme().accent, theme().on_accent)
                         .on_hover_text("Reproducir")
                         .clicked()
                     {
@@ -280,7 +264,7 @@ impl FreePlayGui {
                     } else {
                         "Guardar como playlist"
                     };
-                    if outline_button(ui, label).clicked() {
+                    if secondary_icon_button(ui, Icon::Bookmark, label).clicked() {
                         save = true;
                     }
                 });

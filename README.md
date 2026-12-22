@@ -1,6 +1,6 @@
 # FreePlay Desktop
 
-Cliente de escritorio nativo, ligero y multiplataforma (Linux y Windows) para escuchar música de YouTube, escrito en Rust puro con `eframe` / `egui`. Reproduce en streaming o sin conexión, mantiene una biblioteca local en SQLite, muestra letras sincronizadas y ofrece un ecualizador y un visualizador de audio en tiempo real, con una interfaz oscura inspirada en Apple Music y Spotify.
+Cliente de escritorio nativo, ligero y multiplataforma (Linux y Windows) para escuchar música de YouTube, escrito en Rust puro con `eframe` / `egui`. Reproduce en streaming o sin conexión, mantiene una biblioteca local en SQLite, muestra letras sincronizadas y ofrece un ecualizador y un visualizador de audio en tiempo real, con una interfaz de paneles flotantes, controles con relieve y cinco temas de color.
 
 La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. No hace falta iniciar sesión ni tener API keys de Google.
 
@@ -8,6 +8,7 @@ La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. N
 
 - **Vista principal e inmersiva:** inicio con tus playlists, biblioteca, cola de reproducción y barra inferior con portada, controles y progreso; además de un modo inmersivo en dos columnas con la portada en grande sobre un degradado ambiental tomado de sus colores y letras en estilo karaoke a la derecha.
 
+- **Temas:** Oscuro, Minimalista oscuro, Minimalista claro, Claro y Grises, con vista previa en Configuración → Apariencia. El cambio es inmediato y se recuerda entre sesiones. Todos cumplen el contraste WCAG AA en textos y controles.
 - **Sin cuentas ni claves:** búsqueda y reproducción mediante `yt-dlp`, sin inicio de sesión ni API keys de Google.
 - **Búsqueda flexible:** busca en YouTube, filtra tu biblioteca local o pega enlaces directos de videos y playlists (`youtube.com`, `youtu.be`, `music.youtube.com`).
 - **Radio automática sin duplicados:** al reproducir un resultado de búsqueda, la cola se llena sola con el mix de YouTube (`RD{id}`). Las versiones repetidas (en vivo, remix, lyric video, etc.) se descartan comparando títulos con similitud Jaro-Winkler / Levenshtein.
@@ -163,3 +164,5 @@ Los cambios en el esquema de `musica.db` se aplican como migraciones aditivas (c
 Desarrollado por **Gerson Aaron Arjona May** ([GersonAAM](https://github.com/GersonAAM)).
 
 Distribuido bajo la licencia MIT. Consulta el archivo [LICENSE](LICENSE) para más detalles.
+
+La interfaz incluye la tipografía [Inter](https://rsms.me/inter/), distribuida bajo la [SIL Open Font License 1.1](assets/fonts/Inter-LICENSE.txt).

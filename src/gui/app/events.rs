@@ -49,13 +49,13 @@ impl FreePlayGui {
                     if resume && self.player.has_pending_resume() {
                         self.notify(
                             "El motor de audio se cerró: reanudando la canción",
-                            ACCENT_CYAN,
+                            theme().info,
                         );
                         self.toggle_pause_or_resume();
                     } else {
                         self.notify(
                             "El motor de audio se cerró: pulsa reproducir para continuar",
-                            ACCENT_RED,
+                            theme().danger,
                         );
                     }
                 }
@@ -92,12 +92,12 @@ impl FreePlayGui {
                     self.search_is_playlist = is_playlist;
                     self.set_displayed_tracks(tracks);
                     self.active_view = ViewKind::SearchResults;
-                    self.notify(&format!("{count} resultados encontrados"), ACCENT_GREEN);
+                    self.notify(&format!("{count} resultados encontrados"), theme().success);
                 }
                 GuiEvent::SearchError { token, err } => {
                     if token == self.search_token {
                         self.searching = false;
-                        self.notify(&format!("Error de busqueda: {err}"), ACCENT_RED);
+                        self.notify(&format!("Error de busqueda: {err}"), theme().danger);
                     }
                 }
                 GuiEvent::SearchMore { token, tracks } => {
@@ -128,14 +128,14 @@ impl FreePlayGui {
                         self.search_has_more = false;
                         self.notify(
                             &format!("No se pudieron cargar mas resultados: {err}"),
-                            ACCENT_RED,
+                            theme().danger,
                         );
                     }
                 }
                 GuiEvent::ImportProgress { done, total } => {
                     self.notify(
                         &format!("Buscando canciones en YouTube: {done}/{total}"),
-                        ACCENT_CYAN,
+                        theme().info,
                     );
                 }
                 GuiEvent::ImportDone {
@@ -158,11 +158,11 @@ impl FreePlayGui {
                     } else {
                         format!("'{name}' importada: {added} canciones")
                     };
-                    self.notify(&msg, ACCENT_GREEN);
+                    self.notify(&msg, theme().success);
                 }
                 GuiEvent::ImportError(e) => {
                     self.import_busy = false;
-                    self.notify(&format!("No se pudo importar: {e}"), ACCENT_RED);
+                    self.notify(&format!("No se pudo importar: {e}"), theme().danger);
                 }
                 GuiEvent::StreamStarted { token, track } => {
                     if token == self.play_token {
@@ -178,7 +178,7 @@ impl FreePlayGui {
                 } => {
                     if token == self.play_token {
                         self.consecutive_errors += 1;
-                        self.notify(&format!("Error '{track_title}': {err}"), ACCENT_RED);
+                        self.notify(&format!("Error '{track_title}': {err}"), theme().danger);
                         if self.consecutive_errors < 3 {
                             self.next_track();
                         }
@@ -218,7 +218,7 @@ impl FreePlayGui {
                     }
                 }
                 GuiEvent::OfflineProgress { done, total } => {
-                    self.notify(&format!("Offline: {done}/{total}"), ACCENT_CYAN);
+                    self.notify(&format!("Offline: {done}/{total}"), theme().info);
                 }
                 GuiEvent::OfflineComplete {
                     playlist_id,
@@ -235,7 +235,7 @@ impl FreePlayGui {
                     }
                     self.notify(
                         &format!("Offline completado: {ok_count}/{total}"),
-                        ACCENT_GREEN,
+                        theme().success,
                     );
                     if self.active_view == ViewKind::Settings {
                         self.reload_settings_lists();
@@ -247,7 +247,7 @@ impl FreePlayGui {
                         None => {}
                         Some(Ok(path)) => self.apply_custom_cover(target, &path),
                         Some(Err(e)) => {
-                            self.notify(&format!("No se pudo usar la imagen: {e}"), ACCENT_RED)
+                            self.notify(&format!("No se pudo usar la imagen: {e}"), theme().danger)
                         }
                     }
                 }

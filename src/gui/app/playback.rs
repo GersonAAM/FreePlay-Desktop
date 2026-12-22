@@ -113,7 +113,7 @@ impl FreePlayGui {
             if let Some(next) = self.player.step_next(true) {
                 self.notify(
                     &format!("Sin conexión: «{}» no está descargada", track.titulo),
-                    ACCENT_CYAN,
+                    theme().info,
                 );
                 self.start_playback(next, 0.0);
                 return;
@@ -126,7 +126,7 @@ impl FreePlayGui {
         self.player.stop_with_resume(0.0);
         self.notify(
             "Sin conexión: no hay canciones descargadas en la cola",
-            ACCENT_CYAN,
+            theme().info,
         );
     }
 
@@ -150,11 +150,11 @@ impl FreePlayGui {
             }
             self.notify(
                 "Modo sin conexión: solo canciones descargadas, sin uso de red",
-                ACCENT_GREEN,
+                theme().success,
             );
         } else {
             self.covers.retry_failed_youtube();
-            self.notify("Conexión reactivada", ACCENT_CYAN);
+            self.notify("Conexión reactivada", theme().info);
         }
         self.save_session();
     }
@@ -277,7 +277,7 @@ impl FreePlayGui {
         if self.stream_retry_id.as_deref() != Some(track.youtube_id.as_str()) && !net::is_offline()
         {
             self.stream_retry_id = Some(track.youtube_id.clone());
-            self.notify(&format!("Reintentando '{}'…", track.titulo), ACCENT_CYAN);
+            self.notify(&format!("Reintentando '{}'…", track.titulo), theme().info);
             let (_, pos, _, _) = self.player.get_smooth_playback_state();
             let played = self.player.played_seconds();
             if let Some(l) = self.listening_now.as_mut() {
@@ -296,7 +296,7 @@ impl FreePlayGui {
         self.consecutive_errors += 1;
         self.notify(
             &format!("No se pudo reproducir '{}': {message}", track.titulo),
-            ACCENT_RED,
+            theme().danger,
         );
         if self.consecutive_errors < 3 {
             self.next_track();
@@ -331,7 +331,7 @@ impl FreePlayGui {
             self.begin_radio_session(true);
             self.notify(
                 "Fin de la cola: continuando con recomendaciones",
-                ACCENT_CYAN,
+                theme().info,
             );
         }
         self.trigger_radio(seed, true);
@@ -602,7 +602,10 @@ impl FreePlayGui {
             return;
         }
         if net::is_offline() {
-            self.notify("Desactiva el modo sin conexión para descargar", ACCENT_CYAN);
+            self.notify(
+                "Desactiva el modo sin conexión para descargar",
+                theme().info,
+            );
             return;
         }
         let tracks = self.db.get_playlist_songs(pl_id, "").unwrap_or_default();
@@ -612,7 +615,7 @@ impl FreePlayGui {
         let total = tracks.len();
         self.notify(
             &format!("Descargando {total} pistas offline..."),
-            ACCENT_CYAN,
+            theme().info,
         );
         let yt = self.yt.clone();
         let db = self.db.clone();

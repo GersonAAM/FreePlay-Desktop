@@ -11,6 +11,8 @@ use eframe::egui::{
 };
 
 use crate::gui::covers::CoverArt;
+use crate::gui::tactile::{motion, paint_focus_ring, paint_raised, paint_soft_shadow};
+use crate::gui::theme::{semibold, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -31,6 +33,24 @@ pub enum Icon {
     /// Volver a la ventana completa.
     Expand,
     Close,
+    Home,
+    Library,
+    Queue,
+    Mic,
+    Bars,
+    Settings,
+    Search,
+    Download,
+    Edit,
+    Share,
+    Sort,
+    Refresh,
+    Check,
+    Plus,
+    Wifi,
+    WifiOff,
+    Image,
+    Bookmark,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -228,6 +248,190 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
             painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
         }
+        _ => paint_line_icon(painter, rect, icon, color),
+    }
+}
+
+/// Iconos de trazo definidos en una cuadrícula de 24 x 24.
+fn paint_line_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let side = rect.width().min(rect.height());
+    let k = side / 24.0;
+    let origin = rect.center() - Vec2::splat(side / 2.0);
+    let width = (1.9 * k).max(1.3);
+    let stroke = Stroke::new(width, color);
+    let at = |(x, y): (f32, f32)| origin + vec2(x, y) * k;
+    // Los extremos redondeados se logran con un circulo del grosor del trazo.
+    let line = |pts: &[(f32, f32)]| {
+        let pts: Vec<Pos2> = pts.iter().map(|p| at(*p)).collect();
+        for end in [pts[0], pts[pts.len() - 1]] {
+            painter.circle_filled(end, width / 2.0, color);
+        }
+        painter.add(Shape::line(pts, stroke));
+    };
+    let closed = |pts: &[(f32, f32)]| {
+        painter.add(Shape::closed_line(
+            pts.iter().map(|p| at(*p)).collect(),
+            stroke,
+        ));
+    };
+    let ring = |c: (f32, f32), r: f32| {
+        painter.circle_stroke(at(c), r * k, stroke);
+    };
+    let dot = |c: (f32, f32), r: f32| {
+        painter.circle_filled(at(c), r * k, color);
+    };
+    let arc = |c: (f32, f32), r: f32, from: f32, to: f32| {
+        let pts: Vec<(f32, f32)> = (0..=18)
+            .map(|i| {
+                let a = (from + (to - from) * i as f32 / 18.0).to_radians();
+                (c.0 + r * a.cos(), c.1 + r * a.sin())
+            })
+            .collect();
+        line(&pts);
+    };
+    match icon {
+        Icon::Home => {
+            closed(&[
+                (3.0, 10.4),
+                (3.8, 8.6),
+                (11.0, 2.9),
+                (13.0, 2.9),
+                (20.2, 8.6),
+                (21.0, 10.4),
+                (21.0, 19.2),
+                (20.3, 20.6),
+                (19.0, 21.0),
+                (5.0, 21.0),
+                (3.7, 20.6),
+                (3.0, 19.2),
+            ]);
+            line(&[(9.0, 20.6), (9.0, 13.5), (15.0, 13.5), (15.0, 20.6)]);
+        }
+        Icon::Library => {
+            line(&[(4.0, 4.0), (4.0, 20.0)]);
+            line(&[(8.5, 8.0), (8.5, 20.0)]);
+            line(&[(13.0, 5.0), (13.0, 20.0)]);
+            line(&[(16.8, 6.0), (20.6, 19.7)]);
+        }
+        Icon::Queue => {
+            line(&[(3.0, 6.0), (15.5, 6.0)]);
+            line(&[(3.0, 12.0), (12.0, 12.0)]);
+            line(&[(3.0, 18.0), (11.0, 18.0)]);
+            line(&[(20.5, 17.0), (20.5, 6.0)]);
+            ring((17.8, 17.3), 2.7);
+        }
+        Icon::Mic => {
+            let body = Rect::from_min_max(at((8.6, 2.6)), at((15.4, 14.6)));
+            painter.rect_stroke(
+                body,
+                CornerRadius::same((3.4 * k).round() as u8),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            arc((12.0, 11.0), 7.2, 180.0, 0.0);
+            line(&[(12.0, 18.4), (12.0, 21.6)]);
+        }
+        Icon::Bars => {
+            for (x, a, b) in [
+                (3.0, 10.0, 14.0),
+                (7.5, 6.0, 18.0),
+                (12.0, 3.0, 21.0),
+                (16.5, 8.0, 16.0),
+                (21.0, 10.5, 13.5),
+            ] {
+                line(&[(x, a), (x, b)]);
+            }
+        }
+        Icon::Settings => {
+            for (y, x) in [(5.5, 15.5), (12.0, 8.0), (18.5, 14.0)] {
+                line(&[(3.0, y), (x - 2.6, y)]);
+                line(&[(x + 2.6, y), (21.0, y)]);
+                ring((x, y), 2.4);
+            }
+        }
+        Icon::Search => {
+            ring((10.8, 10.8), 7.3);
+            line(&[(16.2, 16.2), (21.0, 21.0)]);
+        }
+        Icon::Download => {
+            line(&[(12.0, 3.0), (12.0, 14.8)]);
+            line(&[(7.2, 10.2), (12.0, 15.0), (16.8, 10.2)]);
+            line(&[
+                (3.5, 15.5),
+                (3.5, 19.2),
+                (5.2, 21.0),
+                (18.8, 21.0),
+                (20.5, 19.2),
+                (20.5, 15.5),
+            ]);
+        }
+        Icon::Edit => {
+            closed(&[
+                (3.4, 20.6),
+                (4.6, 15.8),
+                (16.6, 3.8),
+                (20.2, 7.4),
+                (8.2, 19.4),
+            ]);
+            line(&[(14.0, 6.6), (17.4, 10.0)]);
+        }
+        Icon::Share => {
+            line(&[(8.4, 10.6), (15.6, 6.4)]);
+            line(&[(8.4, 13.4), (15.6, 17.6)]);
+            ring((18.0, 5.0), 2.8);
+            ring((6.0, 12.0), 2.8);
+            ring((18.0, 19.0), 2.8);
+        }
+        Icon::Sort => {
+            line(&[(3.5, 6.0), (20.5, 6.0)]);
+            line(&[(6.5, 12.0), (17.5, 12.0)]);
+            line(&[(10.0, 18.0), (14.0, 18.0)]);
+        }
+        Icon::Refresh => {
+            arc((12.0, 12.0), 8.4, -30.0, -330.0);
+            line(&[(20.6, 3.4), (20.2, 8.3), (15.3, 8.3)]);
+        }
+        Icon::Check => line(&[(4.5, 12.5), (9.8, 17.8), (19.8, 6.8)]),
+        Icon::Plus => {
+            line(&[(12.0, 5.0), (12.0, 19.0)]);
+            line(&[(5.0, 12.0), (19.0, 12.0)]);
+        }
+        Icon::Wifi | Icon::WifiOff => {
+            for r in [5.5, 10.0, 14.5] {
+                arc((12.0, 19.0), r, -135.0, -45.0);
+            }
+            dot((12.0, 19.0), 1.5);
+            if icon == Icon::WifiOff {
+                line(&[(3.5, 3.0), (20.5, 21.0)]);
+            }
+        }
+        Icon::Image => {
+            let frame = Rect::from_min_max(at((3.0, 3.5)), at((21.0, 20.5)));
+            painter.rect_stroke(
+                frame,
+                CornerRadius::same((3.0 * k).round() as u8),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            ring((8.6, 9.0), 1.7);
+            line(&[
+                (4.0, 18.6),
+                (10.2, 13.6),
+                (13.2, 16.0),
+                (16.6, 12.0),
+                (20.4, 15.8),
+            ]);
+        }
+        Icon::Bookmark => closed(&[
+            (6.0, 4.4),
+            (7.2, 3.2),
+            (16.8, 3.2),
+            (18.0, 4.4),
+            (18.0, 20.8),
+            (12.0, 16.6),
+            (6.0, 20.8),
+        ]),
+        _ => {}
     }
 }
 
@@ -238,7 +442,8 @@ fn arrow_head(painter: &Painter, tip: Pos2, dir: Vec2, size: f32, stroke: Stroke
     painter.line_segment([tip, tip - d * size - n * size * 0.75], stroke);
 }
 
-/// Boton de icono circular con fondo sutil al pasar el raton.
+/// Boton de icono circular con fondo sutil al pasar el raton. El velo toma el
+/// color del icono, asi que sirve igual en temas claros y oscuros.
 pub fn icon_button(
     ui: &mut Ui,
     icon: Icon,
@@ -247,13 +452,21 @@ pub fn icon_button(
     hover_color: Color32,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hovered = resp.hovered();
-    if hovered {
-        ui.painter()
-            .circle_filled(rect.center(), size * 0.5, Color32::from_white_alpha(14));
+    let (hover, press) = motion(ui, &resp);
+    let painter = ui.painter();
+    if hover > 0.0 {
+        painter.circle_filled(
+            rect.center(),
+            size * 0.5,
+            hover_color.gamma_multiply(0.11 * hover + 0.05 * press),
+        );
     }
-    let col = if hovered { hover_color } else { color };
-    paint_icon(ui.painter(), rect.shrink(size * 0.18), icon, col);
+    if resp.has_focus() {
+        paint_focus_ring(painter, rect.shrink(2.0), size);
+    }
+    let col = if resp.hovered() { hover_color } else { color };
+    let glyph = rect.shrink(size * (0.20 + 0.02 * press));
+    paint_icon(painter, glyph, icon, col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -266,26 +479,22 @@ pub fn round_fill_button(
     fg: Color32,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let scale = if resp.is_pointer_button_down_on() {
-        0.94
-    } else if resp.hovered() {
-        1.05
+    let (hover, press) = motion(ui, &resp);
+    let side = size * (1.0 + 0.04 * hover - 0.07 * press);
+    let disc = Rect::from_center_size(rect.center() + vec2(0.0, press), Vec2::splat(side));
+    let painter = ui.painter();
+    if fill.a() == 255 {
+        paint_raised(painter, disc, side / 2.0, fill, hover - press * 2.0);
     } else {
-        1.0
-    };
-    let r = size * 0.5 * scale;
-    ui.painter().circle_filled(rect.center(), r, fill);
-    // Sobre el acento frambuesa, un halo violeta simula un degradado
-    if fill == Color32::from_rgb(0xe5, 0x31, 0x74) {
-        ui.painter().circle_filled(
-            rect.center() + vec2(r * 0.18, r * 0.18),
-            r * 0.78,
-            Color32::from_rgba_unmultiplied(0xc4, 0x30, 0xd0, 110),
-        );
+        // Apareciendo o desapareciendo: el relieve no admite transparencia.
+        painter.circle_filled(disc.center(), side / 2.0, fill);
+    }
+    if resp.has_focus() {
+        paint_focus_ring(painter, disc, side);
     }
     paint_icon(
-        ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(r * 1.15)),
+        painter,
+        Rect::from_center_size(disc.center(), Vec2::splat(side * 0.56)),
         icon,
         fg,
     );
@@ -301,10 +510,14 @@ pub fn thin_slider(
     fill: Color32,
     track: Color32,
 ) -> (Response, Option<f32>) {
-    let height = 16.0;
+    let height = 18.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
-    let active = resp.hovered() || resp.dragged();
-    let bar_h = if active { 6.0 } else { 4.0 };
+    let grow = ui.ctx().animate_bool_with_time(
+        resp.id.with("grow"),
+        resp.hovered() || resp.dragged(),
+        0.15,
+    );
+    let bar_h = 4.0 + 2.0 * grow;
     let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), bar_h));
 
     let mut v = value.clamp(0.0, 1.0);
@@ -317,20 +530,25 @@ pub fn thin_slider(
     }
 
     let painter = ui.painter();
-    let radius = CornerRadius::same((bar_h / 2.0) as u8);
+    let radius = CornerRadius::same((bar_h / 2.0).round() as u8);
     painter.rect_filled(bar, radius, track);
     let filled = Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * v, bar.bottom()));
-    painter.rect_filled(
-        filled,
-        radius,
-        if active {
-            fill
-        } else {
-            fill.gamma_multiply(0.85)
-        },
-    );
-    if active {
-        painter.circle_filled(pos2(filled.right(), bar.center().y), 6.5, Color32::WHITE);
+    painter.rect_filled(filled, radius, fill);
+    if grow > 0.0 {
+        let knob = Rect::from_center_size(
+            pos2(filled.right(), bar.center().y),
+            Vec2::splat(14.0 * grow),
+        );
+        paint_soft_shadow(painter, knob, knob.width() / 2.0, -0.4);
+        painter.circle_filled(knob.center(), knob.width() / 2.0, Color32::WHITE);
+        painter.circle_stroke(
+            knob.center(),
+            knob.width() / 2.0 - 0.5,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
+        );
+    }
+    if resp.has_focus() {
+        paint_focus_ring(painter, bar.expand(2.0), 5.0);
     }
     (resp.on_hover_cursor(egui::CursorIcon::PointingHand), picked)
 }
@@ -354,17 +572,12 @@ pub fn paint_gradient(
     painter.add(Shape::mesh(mesh));
 }
 
-/// Degradado vertical simple.
-pub fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
-    paint_gradient(painter, rect, top, top, bottom, bottom);
-}
-
 pub fn soft_shadow(painter: &Painter, rect: Rect, radius: u8, blur: u8, alpha: u8) {
     let shadow = epaint::Shadow {
         offset: [0, (blur / 3) as i8],
         blur,
         spread: 0,
-        color: Color32::from_black_alpha(alpha),
+        color: theme().shadow_soft.gamma_multiply(alpha as f32 / 150.0),
     };
     painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
 }
@@ -446,8 +659,8 @@ pub fn paint_cover(ui: &Ui, rect: Rect, art: Option<&CoverArt>, radius: u8, seed
         rect.center(),
         egui::Align2::CENTER_CENTER,
         initial,
-        FontId::proportional(rect.height() * 0.42),
-        Color32::from_white_alpha(200),
+        semibold(rect.height() * 0.40),
+        Color32::from_white_alpha(215),
     );
 }
 
@@ -474,39 +687,31 @@ pub fn paint_playing_bars(painter: &Painter, rect: Rect, t: f32, playing: bool, 
 
 /// Etiqueta en forma de pildora.
 pub fn pill(painter: &Painter, center_right: Pos2, text: &str, fg: Color32, bg: Color32) -> Rect {
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), fg);
-    let size = galley.size() + vec2(14.0, 6.0);
+    let galley = painter.layout_no_wrap(text.to_string(), semibold(10.5), fg);
+    let size = galley.size() + vec2(16.0, 7.0);
     let rect = Rect::from_min_size(
         pos2(center_right.x - size.x, center_right.y - size.y / 2.0),
         size,
     );
     painter.rect_filled(rect, CornerRadius::same((size.y / 2.0) as u8), bg);
-    painter.galley(rect.min + vec2(7.0, 3.0), galley, fg);
+    painter.galley(rect.min + vec2(8.0, 3.5), galley, fg);
     rect
-}
-
-/// Boton de texto plano con pildora al pasar el raton.
-pub fn soft_button(ui: &mut Ui, text: &str, active: bool, accent: Color32) -> Response {
-    let fg = if active {
-        accent
-    } else {
-        Color32::from_rgb(0xd6, 0xd3, 0xcb)
-    };
-    let btn = egui::Button::new(egui::RichText::new(text).color(fg).size(12.5))
-        .fill(if active {
-            accent.gamma_multiply(0.16)
-        } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(14))
-        .min_size(vec2(0.0, 28.0));
-    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Galeria de texto de una sola linea truncada con "…".
 pub fn trunc_galley(ui: &Ui, text: &str, size: f32, color: Color32, max_w: f32) -> Arc<Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color);
+    trunc_galley_font(ui, text, FontId::proportional(size), color, max_w)
+}
+
+/// Como [`trunc_galley`], con la fuente elegida.
+pub fn trunc_galley_font(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = TextWrapping::truncate_at_width(max_w.max(10.0));
     ui.fonts_mut(|f| f.layout_job(job))
 }

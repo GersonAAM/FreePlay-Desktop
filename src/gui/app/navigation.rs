@@ -141,7 +141,7 @@ impl FreePlayGui {
         {
             self.notify(
                 &format!("Ya tienes una playlist llamada '{}'", pl.nombre),
-                ACCENT_CYAN,
+                theme().info,
             );
             self.load_playlist(&pl, "");
             return;
@@ -149,7 +149,7 @@ impl FreePlayGui {
         let pl = match self.db.create_playlist(&name) {
             Ok(pl) => pl,
             Err(e) => {
-                self.notify(&playlist_name_error(&e, &name), ACCENT_RED);
+                self.notify(&playlist_name_error(&e, &name), theme().danger);
                 return;
             }
         };
@@ -159,7 +159,7 @@ impl FreePlayGui {
                 self.refresh_playlists();
                 self.notify(
                     &format!("No se pudieron guardar las canciones: {e}"),
-                    ACCENT_RED,
+                    theme().danger,
                 );
                 return;
             }
@@ -167,7 +167,7 @@ impl FreePlayGui {
         self.refresh_playlists();
         self.notify(
             &format!("'{}' guardado como playlist · {added} canciones", pl.nombre),
-            ACCENT_GREEN,
+            theme().success,
         );
     }
 
@@ -208,7 +208,7 @@ impl FreePlayGui {
                 if started {
                     self.start_playback(tr, 0.0);
                 } else {
-                    self.notify(&format!("Encolada (#{ahead}): {}", tr.titulo), ACCENT_CYAN);
+                    self.notify(&format!("Encolada (#{ahead}): {}", tr.titulo), theme().info);
                 }
                 if self.active_view == ViewKind::Queue {
                     self.load_queue();
@@ -256,7 +256,7 @@ impl FreePlayGui {
                         self.load_queue();
                     }
                 }
-                self.notify("No volveremos a priorizar canciones así", ACCENT_CYAN);
+                self.notify("No volveremos a priorizar canciones así", theme().info);
             }
             RowAction::Save(tr) => self.open_save_modal(tr),
             RowAction::DeleteFromLibrary(tr) => {
@@ -269,7 +269,7 @@ impl FreePlayGui {
                     if self.db.remove_song_from_playlist(pl_id, song_id).is_ok() {
                         self.refresh_playlists();
                         self.refresh_visible_collection(Some(pl_id));
-                        self.notify("Quitada de la playlist", ACCENT_CYAN);
+                        self.notify("Quitada de la playlist", theme().info);
                     }
                 }
             }
@@ -326,7 +326,7 @@ impl FreePlayGui {
             }
             ui.separator();
             if ui
-                .button(RichText::new("Eliminar playlist…").color(ACCENT_RED))
+                .button(RichText::new("Eliminar playlist…").color(theme().danger))
                 .clicked()
             {
                 actions.push(PlaylistAction::Delete(pl.clone()));
@@ -354,10 +354,10 @@ impl FreePlayGui {
                         "Código de «{}» copiado: pégalo en «Importar playlist»",
                         pl.nombre
                     ),
-                    ACCENT_GREEN,
+                    theme().success,
                 );
             }
-            Err(e) => self.notify(&format!("No se pudo compartir: {e}"), ACCENT_RED),
+            Err(e) => self.notify(&format!("No se pudo compartir: {e}"), theme().danger),
         }
     }
 
@@ -377,10 +377,10 @@ impl FreePlayGui {
                                 } else {
                                     "Playlist desfijada"
                                 },
-                                ACCENT_CYAN,
+                                theme().info,
                             );
                         }
-                        Err(e) => self.notify(&format!("No se pudo fijar: {e}"), ACCENT_RED),
+                        Err(e) => self.notify(&format!("No se pudo fijar: {e}"), theme().danger),
                     }
                 }
                 PlaylistAction::Rename(id, name) => {
