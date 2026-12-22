@@ -1159,6 +1159,17 @@ impl MusicDatabase {
         Ok(out)
     }
 
+    /// Canciones de la playlist cuyo titulo contiene `query`, sin distinguir
+    /// tildes ni mayusculas y en el orden de la playlist.
+    pub fn search_playlist_by_title(&self, playlist_id: i64, query: &str) -> Result<Vec<Track>> {
+        let mut tracks = self.get_playlist_songs(playlist_id, "")?;
+        let needle = normalize_search_text(query.trim());
+        if !needle.is_empty() {
+            tracks.retain(|t| normalize_search_text(&t.titulo).contains(&needle));
+        }
+        Ok(tracks)
+    }
+
     /// Primera cancion de cada playlist, en una sola consulta.
     pub fn playlist_first_tracks(&self) -> Result<HashMap<i64, Track>> {
         let conn = self.conn.lock_safe();
@@ -1386,6 +1397,12 @@ mod tests {
         let pl = db.create_playlist("Favoritas").unwrap();
         assert!(db.add_song_to_playlist(pl.id, &saved).unwrap());
         assert_eq!(db.get_playlist_songs(pl.id, "").unwrap().len(), 1);
+        let hits = |q: &str| db.search_playlist_by_title(pl.id, q).unwrap().len();
+        assert_eq!(hits(""), 1);
+        assert_eq!(hits("  SÓNG "), 1);
+        // Solo mira el titulo, no el artista, y `%` no es un comodin.
+        assert_eq!(hits("artist"), 0);
+        assert_eq!(hits("%"), 0);
 
         assert!(db.ids_with_lyrics(["abc12345678"]).unwrap().is_empty());
         db.save_song_lyrics("abc12345678", "[00:01.00] hola")

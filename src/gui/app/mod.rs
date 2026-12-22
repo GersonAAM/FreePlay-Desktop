@@ -398,6 +398,8 @@ struct FreePlayGui {
     custom_song_covers: HashMap<String, String>,
     active_playlist_id: Option<i64>,
     active_playlist_name: String,
+    /// Texto con el que se filtran por titulo las canciones de la playlist abierta.
+    playlist_search: String,
     displayed_tracks: Vec<Track>,
     /// Identifica la ultima carga de `displayed_tracks`; las anteriores se descartan.
     tracks_token: u64,
@@ -577,6 +579,7 @@ impl FreePlayGui {
             custom_song_covers: HashMap::new(),
             active_playlist_id: None,
             active_playlist_name: String::new(),
+            playlist_search: String::new(),
             displayed_tracks: Vec::new(),
             tracks_token: 0,
             tracks_loading: false,
@@ -701,8 +704,9 @@ impl FreePlayGui {
                 let same =
                     changed_playlist.is_none() || self.active_playlist_id == changed_playlist;
                 if let (true, Some(id)) = (same, self.active_playlist_id) {
+                    let query = self.playlist_search.clone();
                     self.load_tracks(true, move |db| {
-                        db.get_playlist_songs(id, "").unwrap_or_default()
+                        db.search_playlist_by_title(id, &query).unwrap_or_default()
                     });
                 }
             }
@@ -762,6 +766,7 @@ impl FreePlayGui {
         self.active_view = ViewKind::Playlist;
         self.active_playlist_id = Some(pl.id);
         self.active_playlist_name = pl.nombre.clone();
+        self.playlist_search.clear();
         let (id, filter) = (pl.id, filter.to_string());
         self.load_tracks(same, move |db| {
             db.get_playlist_songs(id, &filter).unwrap_or_default()

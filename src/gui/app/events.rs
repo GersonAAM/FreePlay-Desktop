@@ -241,12 +241,8 @@ impl FreePlayGui {
                         continue;
                     }
                     self.refresh_playlists();
-                    if self.active_view == ViewKind::Playlist
-                        && self.active_playlist_id == Some(playlist_id)
-                    {
-                        if let Some(pl) = self.db.get_playlist(playlist_id).ok().flatten() {
-                            self.load_playlist(&pl, "");
-                        }
+                    if self.active_view == ViewKind::Playlist {
+                        self.refresh_visible_collection(Some(playlist_id));
                     }
                     self.notify(
                         &format!("Offline completado: {ok_count}/{total}"),

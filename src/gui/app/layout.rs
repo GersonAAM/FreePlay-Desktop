@@ -100,6 +100,7 @@ impl FreePlayGui {
                         if self.playlist_edit.is_some() {
                             self.render_playlist_edit_list(ui);
                         } else {
+                            self.render_playlist_search(ui);
                             self.render_track_list(ui);
                         }
                     }
