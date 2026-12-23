@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[cfg(any(target_os = "linux", windows))]
@@ -293,6 +294,77 @@ impl Default for MpvSnapshot {
     }
 }
 
+/// Salida de audio que ofrece mpv.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    /// Identificador para mpv: "pipewire/alsa_output…".
+    pub name: String,
+    pub label: String,
+}
+
+/// Salidas entre las que tiene sentido elegir. mpv repite cada una por cada
+/// sistema de sonido que conoce: se deja el primero disponible.
+fn parse_audio_devices(list: &Value) -> Vec<AudioDevice> {
+    const SYSTEMS: [&str; 5] = ["pipewire/", "pulse/", "wasapi/", "coreaudio/", "alsa/"];
+    let all: Vec<AudioDevice> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let name = d.get("name")?.as_str()?;
+            let label = d.get("description").and_then(Value::as_str);
+            Some(AudioDevice {
+                name: name.to_string(),
+                label: label
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(name)
+                    .to_string(),
+            })
+        })
+        .collect();
+    SYSTEMS
+        .iter()
+        .map(|system| -> Vec<AudioDevice> {
+            all.iter()
+                .filter(|d| d.name.starts_with(system))
+                .cloned()
+                .collect()
+        })
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
+}
+
+/// Salida elegida y la que tiene mpv. Si la elegida no esta conectada se usa la
+/// predeterminada hasta que vuelva.
+#[derive(Default)]
+struct OutputState {
+    /// `None` hasta que mpv informa de lo que hay.
+    available: Option<Vec<AudioDevice>>,
+    wanted: Option<String>,
+    /// `None`: la predeterminada, sin haber tocado la configuracion de mpv.
+    applied: Option<String>,
+}
+
+impl OutputState {
+    /// Orden que hay que dar a mpv para que use la salida que corresponde.
+    fn update(&mut self) -> Option<Value> {
+        let available = self.available.as_ref()?;
+        let target = self
+            .wanted
+            .as_ref()
+            .filter(|w| available.iter().any(|d| d.name == **w))
+            .cloned();
+        if target == self.applied {
+            return None;
+        }
+        let name = target.as_deref().unwrap_or("auto");
+        let command = json!(["set_property", "audio-device", name]);
+        self.applied = target;
+        Some(command)
+    }
+}
+
 /// Siguiente pista lista para enlazarse con la que suena.
 #[derive(Debug, Clone)]
 struct Prepared {
@@ -378,12 +450,13 @@ struct EngineAudio {
 }
 
 /// Propiedades que mpv notifica en el canal de eventos.
-const OBSERVED_PROPS: [(u64, &str); 5] = [
+const OBSERVED_PROPS: [(u64, &str); 6] = [
     (1, "pause"),
     (2, "core-idle"),
     (3, "idle-active"),
     (4, "playback-time"),
     (5, "duration"),
+    (6, "audio-device-list"),
 ];
 
 type SeqCallback = Arc<dyn Fn(u64) + Send + Sync>;
@@ -415,6 +488,7 @@ struct IpcMpvBackend {
     shut_down: AtomicBool,
     shared: Arc<Mutex<IpcShared>>,
     eq: Arc<Mutex<EngineAudio>>,
+    output: Arc<Mutex<OutputState>>,
 }
 
 /// Crea (o reutiliza) un directorio accesible solo por el usuario para el
@@ -487,18 +561,6 @@ impl IpcMpvBackend {
             )
         };
 
-        let (child, event_stream) =
-            match launch_mpv(&ipc_addr, (callbacks.audio_settings)(), &audio) {
-                Ok(started) => started,
-                Err(e) => {
-                    #[cfg(unix)]
-                    if let Some(dir) = &ipc_dir {
-                        let _ = std::fs::remove_dir(dir);
-                    }
-                    return Err(e);
-                }
-            };
-
         let running = Arc::new(AtomicBool::new(true));
         let shared = Arc::<Mutex<IpcShared>>::default();
 
@@ -509,21 +571,44 @@ impl IpcMpvBackend {
             .spawn(move || Self::command_loop(&cmd_addr, jobs_rx))
             .context("No se pudo iniciar el hilo IPC de mpv")?;
 
-        let proc = Arc::new(Mutex::new(Some(child)));
+        let proc = Arc::<Mutex<Option<Child>>>::default();
         let eq = Arc::new(Mutex::new(audio));
+        let output = Arc::<Mutex<OutputState>>::default();
         let supervisor = Supervisor {
             ipc_addr: ipc_addr.clone(),
             proc: proc.clone(),
             running: running.clone(),
             shared: shared.clone(),
             eq: eq.clone(),
+            output: output.clone(),
             jobs: jobs_tx.clone(),
             cb: callbacks,
         };
+        // mpv se lanza desde el hilo que lo vigila: el sistema lo termina cuando
+        // acaba el hilo que lo lanzo, y quien llama puede ser uno temporal.
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("mpv-ipc-events".into())
-            .spawn(move || supervisor.run(event_stream))
+            .spawn(move || match supervisor.start(&audio) {
+                Ok(events) => {
+                    let _ = started_tx.send(Ok(()));
+                    supervisor.run(events);
+                }
+                Err(e) => {
+                    let _ = started_tx.send(Err(e));
+                }
+            })
             .context("No se pudo iniciar el hilo de eventos de mpv")?;
+        let started = started_rx
+            .recv()
+            .unwrap_or_else(|_| Err(anyhow!("No se pudo iniciar mpv")));
+        if let Err(e) = started {
+            #[cfg(unix)]
+            if let Some(dir) = &ipc_dir {
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Err(e);
+        }
 
         Ok(Self {
             ipc_addr,
@@ -535,6 +620,7 @@ impl IpcMpvBackend {
             shut_down: AtomicBool::new(false),
             shared,
             eq,
+            output,
         })
     }
 
@@ -551,6 +637,7 @@ impl IpcMpvBackend {
             shut_down: AtomicBool::new(false),
             shared: Arc::default(),
             eq: Arc::default(),
+            output: Arc::default(),
         }
     }
 
@@ -847,6 +934,14 @@ impl IpcMpvBackend {
         self.send(json!(["set_property", "af", af]));
     }
 
+    fn set_output(&self, wanted: Option<String>) {
+        let mut out = self.output.lock_safe();
+        out.wanted = wanted;
+        if let Some(command) = out.update() {
+            self.send(command);
+        }
+    }
+
     fn set_pause(&self, paused: bool) {
         self.shared.lock_safe().snap.pause = paused;
         self.send(json!(["set_property", "pause", paused]));
@@ -1018,11 +1113,19 @@ struct Supervisor {
     running: Arc<AtomicBool>,
     shared: Arc<Mutex<IpcShared>>,
     eq: Arc<Mutex<EngineAudio>>,
+    output: Arc<Mutex<OutputState>>,
     jobs: mpsc::Sender<Value>,
     cb: BackendCallbacks,
 }
 
 impl Supervisor {
+    fn start(&self, audio: &EngineAudio) -> Result<IpcStream> {
+        let settings = (self.cb.audio_settings)();
+        let (child, events) = launch_mpv(&self.ipc_addr, settings, audio)?;
+        *self.proc.lock_safe() = Some(child);
+        Ok(events)
+    }
+
     /// Vive en su propio hilo hasta el cierre de la aplicacion.
     fn run(self, mut events: IpcStream) {
         let mut crashes: Vec<Instant> = Vec::new();
@@ -1089,6 +1192,14 @@ impl Supervisor {
                     {
                         // Ya se oye la pista enlazada.
                         self.finish_linking();
+                    }
+                    if msg.get("name").and_then(Value::as_str) == Some("audio-device-list") {
+                        let mut out = self.output.lock_safe();
+                        out.available = data.map(parse_audio_devices);
+                        if let Some(command) = out.update() {
+                            let _ = self.jobs.send(command);
+                        }
+                        continue;
                     }
                     let mut s = shared.lock_safe();
                     match msg.get("name").and_then(|v| v.as_str()) {
@@ -1236,6 +1347,12 @@ impl Supervisor {
                 eq.property = eq.live;
                 *eq
             };
+            {
+                // El proceso nuevo empieza en la salida predeterminada.
+                let mut out = self.output.lock_safe();
+                out.available = None;
+                out.applied = None;
+            }
             let settings = (self.cb.audio_settings)();
             if let Ok((child, events)) = launch_mpv(&self.ipc_addr, settings, &audio) {
                 *self.proc.lock_safe() = Some(child);
@@ -1811,6 +1928,8 @@ impl AudioPlayer {
             engine.shutdown();
             bail!("El reproductor se esta cerrando.");
         }
+        let wanted = self.backend().output.lock_safe().wanted.clone();
+        engine.set_output(wanted);
         // Por si cambiaron mientras arrancaba.
         let audio = *self.backend().eq.lock_safe();
         engine.set_normalize(audio.normalize);
@@ -1830,6 +1949,21 @@ impl AudioPlayer {
         }
         if let Some(other) = self.decks.other() {
             other.unload();
+        }
+    }
+
+    /// Salidas de audio conectadas.
+    pub fn audio_devices(&self) -> Vec<AudioDevice> {
+        let backend = self.backend();
+        let out = backend.output.lock_safe();
+        out.available.clone().unwrap_or_default()
+    }
+
+    /// Elige la salida de audio por su identificador; `None` es la
+    /// predeterminada del sistema.
+    pub fn set_audio_device(&self, name: Option<&str>) {
+        for engine in self.decks.all() {
+            engine.set_output(name.map(str::to_string));
         }
     }
 
@@ -3292,6 +3426,71 @@ mod tests {
         let sent = commands(&new_jobs);
         assert!(sent.ends_with(&["set_property 75.0".into(), "set_property true".into()]));
         assert!(!player.decks.fade.lock_safe().running);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mpv_sobrevive_al_hilo_que_lo_pide() {
+        if Command::new("mpv").arg("--version").output().is_err() {
+            return;
+        }
+        let callbacks = BackendCallbacks {
+            on_eof: Arc::new(|_| {}),
+            on_playback_restart: Arc::new(|_| {}),
+            on_error: Arc::new(|_, _| {}),
+            on_advance: Arc::new(|_, _| None),
+            on_lost: Arc::new(|_| {}),
+            audio_settings: Arc::new(|| (50, false)),
+        };
+        let start = move || IpcMpvBackend::new(7, EngineAudio::default(), callbacks);
+        let engine = thread::spawn(start).join().unwrap().unwrap();
+        let pid = engine.proc.lock_safe().as_ref().map(Child::id);
+        thread::sleep(Duration::from_millis(1500));
+        // Si se cerro, el vigilante ya puso otro proceso en su lugar.
+        let after = engine.proc.lock_safe().as_ref().map(Child::id);
+        engine.shutdown();
+        assert!(pid.is_some());
+        assert_eq!(pid, after, "mpv se cerro solo");
+    }
+
+    #[test]
+    fn la_salida_elegida_vuelve_al_reconectarse() {
+        let list = |bt: bool| {
+            let mut all = json!([
+                {"name": "auto", "description": "Autoselect device"},
+                {"name": "pipewire", "description": "Default (pipewire)"},
+                {"name": "pipewire/altavoz", "description": "Altavoz"},
+                {"name": "pulse/altavoz", "description": "Altavoz"},
+                {"name": "alsa/hdmi", "description": "HDMI"},
+            ]);
+            if bt {
+                let device = json!({"name": "pipewire/bt", "description": " "});
+                all.as_array_mut().unwrap().push(device);
+            }
+            Some(parse_audio_devices(&all))
+        };
+        let names = |l: Option<Vec<AudioDevice>>| -> Vec<String> {
+            l.unwrap().into_iter().map(|d| d.label).collect()
+        };
+        assert_eq!(names(list(true)), ["Altavoz", "pipewire/bt"]);
+
+        let mut out = OutputState {
+            wanted: Some("pipewire/bt".into()),
+            ..Default::default()
+        };
+        let mut set = |available| {
+            out.available = available;
+            out.update().map(|c| c[2].as_str().unwrap().to_string())
+        };
+        // Aun no se sabe que hay, o no esta: no se toca mpv.
+        assert_eq!(set(None), None);
+        assert_eq!(set(list(false)), None);
+        assert_eq!(set(list(true)).as_deref(), Some("pipewire/bt"));
+        assert_eq!(set(list(true)), None);
+        assert_eq!(set(list(false)).as_deref(), Some("auto"));
+        assert_eq!(set(list(true)).as_deref(), Some("pipewire/bt"));
+        out.wanted = None;
+        assert_eq!(out.update().unwrap()[2], "auto");
     }
 
     #[test]

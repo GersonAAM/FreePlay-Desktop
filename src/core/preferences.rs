@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::player::AudioDevice;
+
 /// Preferencias de integracion con el escritorio y monitoreo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +20,8 @@ pub struct DesktopPreferences {
     pub memory_monitor: bool,
     /// Tine acentos, barra del reproductor y visualizador con la portada.
     pub cover_accents: bool,
+    /// Salida de audio elegida; `None` es la predeterminada del sistema.
+    pub audio_device: Option<AudioDevice>,
     /// Iguala el volumen de todas las canciones.
     pub normalize_volume: bool,
     /// Segundos de fundido cruzado entre canciones; 0 lo desactiva.
@@ -129,6 +133,7 @@ impl Default for DesktopPreferences {
             notify_track_change: true,
             memory_monitor: false,
             cover_accents: true,
+            audio_device: None,
             normalize_volume: false,
             crossfade_secs: 0,
             gapless: false,
@@ -203,6 +208,10 @@ mod tests {
             notify_track_change: false,
             memory_monitor: true,
             cover_accents: false,
+            audio_device: Some(AudioDevice {
+                name: "pipewire/bt".to_string(),
+                label: "Audífonos".to_string(),
+            }),
             normalize_volume: true,
             crossfade_secs: 5,
             gapless: true,

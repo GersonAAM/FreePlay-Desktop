@@ -15,7 +15,7 @@ impl FreePlayGui {
                     "Ajusta la apariencia, el sonido y las portadas de tu música.",
                 );
                 ui.add_space(20.0);
-                let sections: [fn(&mut Self, &mut egui::Ui); 7] = [
+                let sections: [fn(&mut Self, &mut egui::Ui); 8] = [
                     Self::settings_appearance,
                     Self::settings_sound,
                     Self::settings_covers,
@@ -23,6 +23,7 @@ impl FreePlayGui {
                     Self::settings_desktop,
                     Self::settings_shortcuts,
                     Self::settings_memory,
+                    Self::settings_diagnostics,
                 ];
                 for section in sections {
                     // Margen para que la sombra de la tarjeta no se recorte.
@@ -241,8 +242,10 @@ impl FreePlayGui {
         section_title(
             ui,
             "Sonido y ecualización",
-            "Los cambios se aplican en tiempo real al filtro lavfi de mpv.",
+            "Los cambios se aplican al momento, sin parar la música.",
         );
+        ui.add_space(16.0);
+        self.settings_audio_output(ui);
         ui.add_space(16.0);
 
         let gains = self.player.eq_gains();

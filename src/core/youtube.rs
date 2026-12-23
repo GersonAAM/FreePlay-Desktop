@@ -15,11 +15,13 @@ use url::Url;
 
 use crate::core::clock::unix_now;
 use crate::core::database::{app_data_dir, Track};
+use crate::core::diagnostics::record_error;
 use crate::core::net;
 use crate::core::text::{
     brackets_re, channel_suffix_re, label_word_re, normalize, normalize_title, variant_tags,
     video_noise_re, TITLE_SEPARATORS,
 };
+use crate::core::ytdlp_update;
 
 const MAX_STREAM_CACHE: usize = 64;
 /// Datos que se piden a yt-dlp al resolver un video. El JSON completo ocupa
@@ -38,7 +40,21 @@ const OFFLINE_EXTENSIONS: &[&str] = &[
     "opus", "m4a", "ogg", "webm", "mp3", "mp4", "aac", "mka", "mkv", "flac", "wav",
 ];
 
+/// Ejecutable de una herramienta. Para yt-dlp manda la copia que mantiene la
+/// app, si la hay.
 pub fn resolve_tool_bin(name: &str) -> PathBuf {
+    if name == "yt-dlp" {
+        let managed = ytdlp_update::managed_bin();
+        if managed.is_file() {
+            return managed;
+        }
+    }
+    system_tool_bin(name)
+}
+
+/// Como `resolve_tool_bin`, sin contar la copia de la app: junto al ejecutable
+/// o en `PATH`.
+pub fn system_tool_bin(name: &str) -> PathBuf {
     #[cfg(windows)]
     let bin_name = if name.ends_with(".exe") {
         name.to_string()
@@ -777,10 +793,12 @@ impl YouTubeService {
         configure_tokio_cmd(&mut cmd);
         let output = net::run_online_cmd(&mut cmd, YTDLP_QUERY_TIMEOUT)
             .await
-            .context("No se pudo ejecutar 'yt-dlp'. Asegurate de tenerlo instalado en PATH.")?;
+            .context("No se pudo ejecutar 'yt-dlp'. Asegurate de tenerlo instalado en PATH.")
+            .inspect_err(|e| record_error("yt-dlp", &format!("{e:#}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let msg = stderr.trim();
+            record_error("yt-dlp", msg);
             if msg.is_empty() {
                 bail!("yt-dlp fallo con codigo {:?}", output.status.code());
             } else {
@@ -1371,8 +1389,11 @@ impl YouTubeService {
         let output = net::run_online_cmd(&mut cmd, YTDLP_DOWNLOAD_TIMEOUT).await;
         partial.finished = true;
         drop(partial);
-        let output = output.context("No se pudo ejecutar yt-dlp para descarga offline")?;
+        let output = output
+            .context("No se pudo ejecutar yt-dlp para descarga offline")
+            .inspect_err(|e| record_error("Descarga", &format!("{e:#}")))?;
         if !output.status.success() {
+            record_error("Descarga", &String::from_utf8_lossy(&output.stderr));
             bail!("Fallo la descarga offline de '{}'", track.titulo);
         }
 

@@ -19,6 +19,8 @@ La reproducción corre a cargo de `mpv` y la extracción de audio de `yt-dlp`. N
 - **Ecualizador en tiempo real:** 5 bandas (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`, de `-12 dB` a `+12 dB`) aplicadas al vuelo con el filtro `lavfi` de `mpv`. Incluye controles simplificados de graves, medios y agudos, y los presets `Plano`, `Bass Boost`, `Vocal` y `Agudos`.
 - **Volumen parejo (opcional):** iguala la sonoridad de las canciones a -14 LUFS con el filtro `loudnorm` de `mpv`, para que no haya saltos de volumen entre videos. Se activa en Configuración → Sonido.
 - **Fundido cruzado y reproducción sin pausas (opcionales):** mezcla el final de una canción con el principio de la siguiente (de 1 a 8 s) o las une sin silencio, para conciertos y álbumes continuos. El fundido usa un segundo proceso de `mpv`, que solo se arranca si está activado. Ambos funcionan con canciones descargadas y por streaming.
+- **Salida de audio:** elige por dónde suena FreePlay (bocinas, audífonos, Bluetooth) desde el icono de audífonos de la barra inferior o en Configuración → Sonido, sin cambiar la salida del sistema. Si se desconecta, la música sigue por la predeterminada y vuelve a la elegida al reconectarla.
+- **Diagnóstico y actualización de yt-dlp:** Configuración → Diagnóstico muestra las versiones de `mpv`, `yt-dlp` y `ffmpeg`, prueba los servicios y lista los errores recientes con un consejo para cada uno. Si hay un `yt-dlp` más nuevo, lo descarga de su página oficial, verifica su SHA-256 y lo usa solo en FreePlay; el del sistema no se modifica.
 - **Visualizador FFT a 60 FPS:** barras simétricas y círculo de onda dibujados con `egui::Painter`. En Linux analiza el audio real del sistema con `parec` + `rustfft`; si `parec` no está disponible, muestra una animación aproximada basada en la actividad del reproductor. El modo de color «Portada» (por defecto) pinta barras, onda, fondo y karaoke con la paleta dominante de la carátula que suena.
 - **Acentos según la portada:** la barra del reproductor, la barra de progreso y los botones activos se tiñen con los colores de la canción actual, con transiciones suaves. Se desactiva en Configuración → Apariencia.
 - **Mini-reproductor flotante:** la ventana se convierte en una barra compacta o un cuadrado con la carátula, sin bordes y siempre encima, acoplado a la esquina elegida. Los controles y el tiempo aparecen al pasar el ratón; la barra de progreso inferior permite saltar con un clic. Se arrastra para moverlo, clic derecho cambia forma y esquina, y doble clic vuelve a la ventana completa. En Wayland el compositor decide la posición y si queda por encima.
@@ -75,7 +77,7 @@ sudo dnf install mpv yt-dlp ffmpeg pulseaudio-utils
 sudo apt install mpv yt-dlp ffmpeg pulseaudio-utils
 ```
 
-> La versión de `yt-dlp` de los repositorios suele quedarse atrás. Si fallan las búsquedas o la reproducción, actualízalo con `pipx install yt-dlp` o desde su página oficial.
+> La versión de `yt-dlp` de los repositorios suele quedarse atrás. Si fallan las búsquedas o la reproducción, actualízalo desde Configuración → Diagnóstico, con `pipx install yt-dlp` o desde su página oficial.
 
 ### Compilación
 
@@ -155,6 +157,7 @@ cargo test
 | Preferencias de escritorio (`preferencias.json`) | `~/.local/share/freeplay/` | `%APPDATA%\freeplay\` |
 | Portadas personalizadas | `~/.local/share/freeplay/custom_covers/` | `%APPDATA%\freeplay\custom_covers\` |
 | Caché de miniaturas de YouTube | `~/.cache/freeplay/covers/` | `%LOCALAPPDATA%\freeplay\covers\` |
+| Copia propia de `yt-dlp`, si se actualiza desde la app | `~/.local/share/freeplay/bin/` | `%APPDATA%\freeplay\bin\` |
 | Pistas descargadas offline | `~/.local/share/freeplay/offline/` | `%APPDATA%\freeplay\offline\` |
 
 Las descargas hechas por versiones anteriores en `~/.local/share/termusic/offline/` se siguen leyendo, pero las nuevas se guardan en la carpeta `offline/` de FreePlay.

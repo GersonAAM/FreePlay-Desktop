@@ -6,6 +6,7 @@ impl FreePlayGui {
             match ev {
                 GuiEvent::MediaControl(cmd) => self.handle_media_control(cmd),
                 GuiEvent::Tray(cmd) => self.handle_tray_command(cmd),
+                GuiEvent::Diagnostics(event) => self.diagnostics_event(event),
                 GuiEvent::MemoryCleaned { before, after } => self.memory_cleaned(before, after),
                 GuiEvent::PaletteSongs { token, tracks } => {
                     self.palette_songs_loaded(token, tracks)
@@ -46,6 +47,7 @@ impl FreePlayGui {
                     }
                 }
                 GuiEvent::EngineLost { resume } => {
+                    record_error("Motor de audio", "mpv se cerró inesperadamente");
                     if resume && self.player.has_pending_resume() {
                         self.notify(
                             "El motor de audio se cerró: reanudando la canción",

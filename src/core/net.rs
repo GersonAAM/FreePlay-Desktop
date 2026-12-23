@@ -70,6 +70,10 @@ pub async fn run_online_cmd(cmd: &mut Command, timeout: Duration) -> Result<Outp
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) FreePlayDesktop";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// GitHub y el almacen al que redirige las descargas.
+const UPDATE_DOMAINS: &[&str] = &["github.com", "githubusercontent.com"];
 
 /// Dominios a los que se permite llegar (incluidas redirecciones).
 const ALLOWED_DOMAINS: &[&str] = &[
@@ -98,11 +102,11 @@ pub fn is_safe_https_url(url: &Url, domains: &[&str]) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+fn redirect_policy(domains: &'static [&str]) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             attempt.error("demasiadas redirecciones")
-        } else if is_safe_https_url(attempt.url(), ALLOWED_DOMAINS) {
+        } else if is_safe_https_url(attempt.url(), domains) {
             attempt.follow()
         } else {
             attempt.stop()
@@ -118,10 +122,27 @@ pub fn http() -> Result<&'static reqwest::Client> {
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(HTTP_TIMEOUT)
-            .redirect(redirect_policy())
+            .redirect(redirect_policy(ALLOWED_DOMAINS))
             .build()
     });
     // Sin plazo ni control de redirecciones no se usa ningun otro cliente.
+    client
+        .as_ref()
+        .map_err(|e| anyhow!("No se pudo preparar la conexion HTTP: {e}"))
+}
+
+/// Cliente para descargar yt-dlp de GitHub. Va aparte para no ampliar los
+/// dominios a los que puede llegar el resto de la app.
+pub fn updates_http() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Result<reqwest::Client>> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(HTTP_TIMEOUT)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .redirect(redirect_policy(UPDATE_DOMAINS))
+            .build()
+    });
     client
         .as_ref()
         .map_err(|e| anyhow!("No se pudo preparar la conexion HTTP: {e}"))

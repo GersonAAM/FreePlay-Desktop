@@ -21,7 +21,7 @@ impl FreePlayGui {
                 // el ancho disponible sin invertirse ni solaparse.
                 let avail = full.width().max(0.0);
                 let mut left_w = (avail * 0.27).clamp(190.0, 330.0);
-                let mut right_w = (avail * 0.27).clamp(270.0, 330.0);
+                let mut right_w = (avail * 0.29).clamp(290.0, 345.0);
                 let min_center = 220.0;
                 let overflow = left_w + right_w + 32.0 + min_center - avail;
                 if overflow > 0.0 {
@@ -309,13 +309,13 @@ impl FreePlayGui {
 
     pub(super) fn bar_actions(&mut self, ui: &mut egui::Ui, right_w: f32) {
         let tk = theme();
-        let compact = right_w < 290.0;
+        let compact = right_w < 325.0;
         ui.spacing_mut().item_spacing.x = 6.0;
         let muted = self.cached_status.muted;
         let vol = self.cached_status.volume as f32 / 100.0;
         let (vresp, picked) = thin_slider(
             ui,
-            if compact { 72.0 } else { 96.0 },
+            if compact { 58.0 } else { 90.0 },
             if muted { 0.0 } else { vol },
             tk.text_primary,
             tk.wash(0.18),
@@ -346,7 +346,8 @@ impl FreePlayGui {
         {
             self.player.toggle_mute();
         }
-        ui.add_space(6.0);
+        self.audio_output_button(ui);
+        ui.add_space(4.0);
         let accent = self.accent();
         if icon_button(ui, Icon::Mini, 30.0, theme().text_secondary, accent)
             .on_hover_text(format!(

@@ -373,6 +373,7 @@ impl FreePlayGui {
         if !is_current {
             return;
         }
+        record_error("Reproducción", &format!("{}: {message}", track.titulo));
         if self.stream_retry_id.as_deref() != Some(track.youtube_id.as_str()) && !net::is_offline()
         {
             self.stream_retry_id = Some(track.youtube_id.clone());

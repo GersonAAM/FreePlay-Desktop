@@ -51,6 +51,7 @@ pub enum Icon {
     WifiOff,
     Image,
     Bookmark,
+    Headphones,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -330,6 +331,18 @@ fn paint_line_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
             arc((12.0, 11.0), 7.2, 180.0, 0.0);
             line(&[(12.0, 18.4), (12.0, 21.6)]);
+        }
+        Icon::Headphones => {
+            arc((12.0, 12.5), 8.6, 180.0, 360.0);
+            for x in [3.4, 16.6] {
+                let cup = Rect::from_min_max(at((x, 13.2)), at((x + 4.0, 20.4)));
+                painter.rect_stroke(
+                    cup,
+                    CornerRadius::same((1.6 * k).round() as u8),
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
         Icon::Bars => {
             for (x, a, b) in [

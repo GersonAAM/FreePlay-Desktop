@@ -17,6 +17,7 @@ use crate::core::covers::{
     fetch_youtube_cover, import_custom_cover, remove_custom_cover_file, upgrade_youtube_cover,
 };
 use crate::core::database::{format_seconds, MusicDatabase, Playlist, PlaylistSort, Track};
+use crate::core::diagnostics::record_error;
 use crate::core::home::{self, HomeAlbum, HomeFeed};
 use crate::core::importer::{self, ImportSource, ImportedTracks};
 use crate::core::lyrics::{
@@ -54,8 +55,10 @@ use crate::gui::widgets::{
 };
 
 mod accent;
+mod audio_output;
 mod components;
 mod cover_actions;
+mod diagnostics;
 mod events;
 mod explore;
 mod layout;
@@ -77,6 +80,7 @@ mod sidebar;
 mod tray;
 
 use components::*;
+use diagnostics::{Diagnostics, DiagnosticsEvent};
 use media_controls::OsMediaControls;
 use memory::MemoryMonitor;
 use mini::{MiniPlayer, FULL_MIN_SIZE};
@@ -309,6 +313,7 @@ enum GuiEvent {
     MediaControl(souvlaki::MediaControlEvent),
     /// Orden recibida desde el icono de la bandeja.
     Tray(TrayCommand),
+    Diagnostics(DiagnosticsEvent),
     MemoryCleaned {
         before: MemoryUsage,
         after: MemoryUsage,
@@ -373,6 +378,7 @@ struct FreePlayGui {
     notifier: TrackNotifier,
     prefs: DesktopPreferences,
     memory: MemoryMonitor,
+    diagnostics: Diagnostics,
     /// La ventana esta oculta (o minimizada en Wayland) en la bandeja.
     window_hidden: bool,
     /// Se pidio salir de verdad: el cierre no se desvia a la bandeja.
@@ -543,6 +549,7 @@ impl FreePlayGui {
 
         let rec_settings = RecommenderSettings::load(&db.recommender_settings_path());
         let prefs = DesktopPreferences::load(&db.preferences_path());
+        player.set_audio_device(prefs.audio_device.as_ref().map(|d| d.name.as_str()));
         player.set_normalize(prefs.normalize_volume);
         player.set_transitions(prefs.crossfade_secs, prefs.gapless);
         let home_feed = Arc::new(HomeFeed::load(&db.home_feed_path()));
@@ -572,6 +579,7 @@ impl FreePlayGui {
             notifier: TrackNotifier::default(),
             prefs,
             memory: MemoryMonitor::default(),
+            diagnostics: Diagnostics::default(),
             window_hidden: false,
             quitting: false,
             tray_hint_shown: false,

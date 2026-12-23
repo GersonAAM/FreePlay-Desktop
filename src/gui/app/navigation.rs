@@ -7,6 +7,7 @@ impl FreePlayGui {
         }
         self.active_view = ViewKind::Settings;
         self.reload_settings_lists();
+        self.detect_tools();
     }
 
     pub(super) fn open_now_playing(&mut self) {
