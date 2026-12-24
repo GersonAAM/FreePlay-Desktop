@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::core::journal;
+
 impl FreePlayGui {
     pub(super) fn process_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
@@ -48,6 +50,7 @@ impl FreePlayGui {
                 }
                 GuiEvent::EngineLost { resume } => {
                     record_error("Motor de audio", "mpv se cerró inesperadamente");
+                    journal::note("mpv se cerró inesperadamente");
                     if resume && self.player.has_pending_resume() {
                         self.notify(
                             "El motor de audio se cerró: reanudando la canción",

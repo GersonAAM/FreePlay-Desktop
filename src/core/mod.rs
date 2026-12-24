@@ -6,6 +6,7 @@ pub mod database;
 pub mod diagnostics;
 pub mod home;
 pub mod importer;
+pub mod journal;
 pub mod lyrics;
 pub mod memory;
 pub mod net;

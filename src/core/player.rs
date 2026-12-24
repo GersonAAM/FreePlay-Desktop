@@ -45,6 +45,9 @@ const CROSSFADE_MIN: f64 = 0.5;
 const FADE_STEP: Duration = Duration::from_millis(20);
 /// Cada cuanto se mira si toca empezar un fundido ya preparado.
 const FADE_WATCH: Duration = Duration::from_millis(50);
+/// Tiempo que debe seguir conectada una salida que reaparece antes de volver a
+/// ella: un USB que falla puede ir y venir varias veces por segundo.
+const OUTPUT_SETTLE: Duration = Duration::from_millis(1500);
 /// Normalizacion a -14 LUFS, el nivel de las plataformas de streaming.
 /// `loudnorm` trabaja a 192 kHz: hay que volver a una frecuencia normal.
 const NORMALIZE_AF: &str = "@norm:lavfi=[loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000]";
@@ -344,9 +347,28 @@ struct OutputState {
     wanted: Option<String>,
     /// `None`: la predeterminada, sin haber tocado la configuracion de mpv.
     applied: Option<String>,
+    /// Cambia con cada aviso de mpv, para descartar esperas ya superadas.
+    revision: u64,
 }
 
 impl OutputState {
+    /// Anota las salidas que hay. Indica si la elegida acaba de reaparecer: en
+    /// ese caso hay que esperar a que se mantenga conectada antes de `update`.
+    fn devices_changed(&mut self, available: Option<Vec<AudioDevice>>) -> bool {
+        let known = self.available.is_some();
+        self.available = available;
+        self.revision += 1;
+        let wanted = self.wanted.as_deref();
+        known
+            && wanted.is_some()
+            && self.applied.as_deref() != wanted
+            && self
+                .available
+                .iter()
+                .flatten()
+                .any(|d| Some(d.name.as_str()) == wanted)
+    }
+
     /// Orden que hay que dar a mpv para que use la salida que corresponde.
     fn update(&mut self) -> Option<Value> {
         let available = self.available.as_ref()?;
@@ -1195,8 +1217,9 @@ impl Supervisor {
                     }
                     if msg.get("name").and_then(Value::as_str) == Some("audio-device-list") {
                         let mut out = self.output.lock_safe();
-                        out.available = data.map(parse_audio_devices);
-                        if let Some(command) = out.update() {
+                        if out.devices_changed(data.map(parse_audio_devices)) {
+                            self.reconnect_output_later(out.revision);
+                        } else if let Some(command) = out.update() {
                             let _ = self.jobs.send(command);
                         }
                         continue;
@@ -1324,6 +1347,21 @@ impl Supervisor {
             let _ = self.jobs.send(json!(["stop"]));
         }
         (self.cb.on_eof)(seq);
+    }
+
+    /// Vuelve a la salida elegida si en `OUTPUT_SETTLE` no hubo mas cambios.
+    fn reconnect_output_later(&self, revision: u64) {
+        let (output, jobs) = (self.output.clone(), self.jobs.clone());
+        thread::spawn(move || {
+            thread::sleep(OUTPUT_SETTLE);
+            let mut out = output.lock_safe();
+            if out.revision != revision {
+                return;
+            }
+            if let Some(command) = out.update() {
+                let _ = jobs.send(command);
+            }
+        });
     }
 
     fn jobs_gapless(&self, linked: bool) {
@@ -3491,6 +3529,36 @@ mod tests {
         assert_eq!(set(list(true)).as_deref(), Some("pipewire/bt"));
         out.wanted = None;
         assert_eq!(out.update().unwrap()[2], "auto");
+    }
+
+    #[test]
+    fn una_salida_que_reaparece_espera_a_estabilizarse() {
+        let list = |names: &[&str]| {
+            let device = |n: &&str| AudioDevice {
+                name: n.to_string(),
+                label: n.to_string(),
+            };
+            Some(names.iter().map(device).collect::<Vec<_>>())
+        };
+        let mut out = OutputState {
+            wanted: Some("usb".into()),
+            ..Default::default()
+        };
+        // Al arrancar se usa enseguida.
+        assert!(!out.devices_changed(list(&["usb", "hdmi"])));
+        assert_eq!(out.update().unwrap()[2], "usb");
+        // Al desconectarse se pasa sin esperar a la predeterminada.
+        assert!(!out.devices_changed(list(&["hdmi"])));
+        assert_eq!(out.update().unwrap()[2], "auto");
+        // Al volver se espera, y cada aviso nuevo invalida la espera anterior.
+        assert!(out.devices_changed(list(&["usb", "hdmi"])));
+        let waiting = out.revision;
+        assert!(!out.devices_changed(list(&["hdmi"])));
+        assert_eq!(out.update(), None);
+        assert_ne!(out.revision, waiting);
+        // Sin salida elegida no hay nada que esperar.
+        out.wanted = None;
+        assert!(!out.devices_changed(list(&["usb", "hdmi"])));
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub struct DesktopPreferences {
     pub crossfade_secs: u8,
     /// Enlaza las canciones sin silencio entre ellas. Con fundido no aplica.
     pub gapless: bool,
+    /// Sin foco: sin animaciones ni captura de audio.
+    pub background_saver: bool,
     /// Forma del mini-reproductor flotante.
     pub mini_style: MiniStyle,
     /// Esquina de la pantalla en la que se acopla el mini-reproductor.
@@ -137,6 +139,7 @@ impl Default for DesktopPreferences {
             normalize_volume: false,
             crossfade_secs: 0,
             gapless: false,
+            background_saver: true,
             mini_style: MiniStyle::default(),
             mini_corner: ScreenCorner::default(),
             shortcuts: BTreeMap::new(),
@@ -176,7 +179,7 @@ mod tests {
         assert!(!prefs.close_to_tray);
         assert!(prefs.notify_track_change);
         assert!(!prefs.memory_monitor);
-        assert!(prefs.cover_accents);
+        assert!(prefs.cover_accents && prefs.background_saver);
         assert!(!prefs.normalize_volume && !prefs.gapless);
         assert_eq!(prefs.crossfade_secs, 0);
         assert_eq!(prefs.theme, ThemeId::Dark);
@@ -215,6 +218,7 @@ mod tests {
             normalize_volume: true,
             crossfade_secs: 5,
             gapless: true,
+            background_saver: false,
             mini_style: MiniStyle::Square,
             mini_corner: ScreenCorner::TopLeft,
             shortcuts: BTreeMap::from([("play_pause".to_string(), "Ctrl+P".to_string())]),

@@ -619,6 +619,15 @@ impl FreePlayGui {
             "Solo cuando la ventana está en segundo plano, minimizada o en la bandeja.",
         )
         .changed();
+        ui.add_space(10.0);
+
+        changed |= switch_row(
+            ui,
+            &mut self.prefs.background_saver,
+            "Ahorrar recursos en segundo plano",
+            "Mientras usas otra ventana (un juego, por ejemplo) se detienen el visualizador y las animaciones. La música no cambia. Desactívalo para ver el visualizador en otra pantalla.",
+        )
+        .changed();
         ui.add_space(16.0);
 
         ui.label(bold("Mini-reproductor flotante", 14.5));

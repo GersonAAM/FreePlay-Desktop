@@ -23,7 +23,7 @@ impl MemoryMonitor {
 impl FreePlayGui {
     /// Actualiza la medicion si toca. Sin el monitor activado no hace nada.
     pub(super) fn sample_memory(&mut self, ctx: &egui::Context) {
-        if !self.prefs.memory_monitor || self.window_invisible(ctx) {
+        if !self.prefs.memory_monitor || self.window_invisible(ctx) || self.saving_power() {
             return;
         }
         if self

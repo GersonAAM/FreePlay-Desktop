@@ -114,6 +114,8 @@ const REPAINT_ANIMATION: Duration = Duration::from_millis(16);
 const REPAINT_PLAYING: Duration = Duration::from_millis(250);
 /// Con la ventana oculta solo hay que seguir el estado del reproductor.
 const REPAINT_HIDDEN: Duration = Duration::from_secs(1);
+/// Letras en segundo plano: basta con cambiar de verso a tiempo.
+const REPAINT_LYRICS_BACKGROUND: Duration = Duration::from_millis(250);
 /// Margen sin sonido (cargando la siguiente) antes de detener la captura.
 const CAPTURE_GRACE: Duration = Duration::from_secs(5);
 /// Segundos de reproduccion tras los que se prepara la siguiente cancion.
@@ -690,6 +692,12 @@ impl FreePlayGui {
             && self.viz_state.shape_mode != ShapeMode::Karaoke
     }
 
+    /// En segundo plano (por ejemplo, detras de un juego) no se anima nada.
+    /// Wayland no avisa de que otra ventana tapa a esta: solo se sabe el foco.
+    fn saving_power(&self) -> bool {
+        self.prefs.background_saver && self.in_background()
+    }
+
     /// Captura audio solo mientras el espectro esta a la vista y hay musica en
     /// marcha. Se llama en cada frame: repetir el mismo estado no hace nada.
     fn sync_capture_engine(&mut self, ctx: &egui::Context) {
@@ -702,7 +710,7 @@ impl FreePlayGui {
             && self
                 .last_playing
                 .is_some_and(|at| at.elapsed() < CAPTURE_GRACE);
-        if self.spectrum_view() && active && !self.window_invisible(ctx) {
+        if self.spectrum_view() && active && !self.window_invisible(ctx) && !self.saving_power() {
             self.audio_engine.start();
         } else {
             self.audio_engine.stop();
@@ -908,8 +916,16 @@ impl FreePlayGui {
             && matches!(self.active_view, ViewKind::Lyrics | ViewKind::Visualizer);
         // Al pausar, las barras terminan de caer antes de dejar de repintar.
         let settling = self.spectrum_view() && !self.viz_state.physics.is_settled();
-        if (playing && animated_view) || settling {
+        let saving = self.saving_power();
+        if (playing && animated_view && !saving) || settling {
             ctx.request_repaint_after(REPAINT_ANIMATION);
+        } else if saving && (playing || active) {
+            // El espectro ya no se mueve; las letras siguen la cancion.
+            ctx.request_repaint_after(if animated_view && !self.spectrum_view() {
+                REPAINT_LYRICS_BACKGROUND
+            } else {
+                REPAINT_HIDDEN
+            });
         } else if playing || active {
             ctx.request_repaint_after(REPAINT_PLAYING);
         }

@@ -18,7 +18,7 @@ pub(super) struct TrackNotifier {
 
 impl FreePlayGui {
     /// La ventana no esta a la vista: oculta en la bandeja, minimizada o sin foco.
-    fn in_background(&self) -> bool {
+    pub(super) fn in_background(&self) -> bool {
         if self.window_hidden {
             return true;
         }
