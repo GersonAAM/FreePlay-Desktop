@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::f32::consts::PI;
 #[cfg(target_os = "linux")]
 use std::io::Read;
@@ -14,10 +15,14 @@ use rustfft::FftPlanner;
 
 use crate::core::sync::LockExt;
 
-pub const SAMPLE_RATE: usize = 44_100;
-pub const FFT_WINDOW_SIZE: usize = 2048;
-pub const CHUNK_SAMPLES: usize = 735; // ~16.67 ms a 44.1 kHz (~60 FPS)
-pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2; // s16le mono
+#[cfg(target_os = "linux")]
+const SAMPLE_RATE: usize = 44_100;
+#[cfg(target_os = "linux")]
+const FFT_WINDOW_SIZE: usize = 2048;
+#[cfg(target_os = "linux")]
+const CHUNK_SAMPLES: usize = 735; // ~16.67 ms a 44.1 kHz (~60 FPS)
+#[cfg(target_os = "linux")]
+const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2; // s16le mono
 pub const NUM_BANDS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

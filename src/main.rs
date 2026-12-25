@@ -6,7 +6,7 @@ mod gui;
 use anyhow::Result;
 use clap::Parser;
 
-use crate::core::journal;
+use crate::core::{journal, memory};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -19,8 +19,13 @@ struct Cli {
     query: Vec<String>,
 }
 
+fn main() -> Result<()> {
+    memory::limit_retained_memory();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let initial_query = {
         let joined = cli.query.join(" ").trim().to_string();

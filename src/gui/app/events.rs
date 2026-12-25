@@ -41,6 +41,7 @@ impl FreePlayGui {
                     if let Some(feed) = feed {
                         self.home_feed = Arc::new(*feed);
                     }
+                    self.trim_memory();
                 }
                 GuiEvent::PlaybackFailed { track, message } => {
                     self.handle_playback_failure(track, message);
@@ -103,6 +104,7 @@ impl FreePlayGui {
                     self.set_displayed_tracks(tracks);
                     self.active_view = ViewKind::SearchResults;
                     self.notify(&format!("{count} resultados encontrados"), theme().success);
+                    self.trim_memory();
                 }
                 GuiEvent::SearchError { token, err } => {
                     if token == self.search_token {
@@ -169,6 +171,7 @@ impl FreePlayGui {
                         format!("'{name}' importada: {added} canciones")
                     };
                     self.notify(&msg, theme().success);
+                    self.trim_memory();
                 }
                 GuiEvent::ImportError(e) => {
                     self.import_busy = false;

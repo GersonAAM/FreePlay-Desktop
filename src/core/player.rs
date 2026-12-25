@@ -1078,7 +1078,9 @@ fn launch_mpv(
     let _ = std::fs::remove_file(ipc_addr);
 
     let mut cmd = Command::new(resolve_tool_bin("mpv"));
+    // Sin video, los controles en pantalla de mpv solo gastarian memoria.
     cmd.args(["--no-video", "--no-terminal", "--idle=yes", "--ytdl=no"])
+        .arg("--osc=no")
         .arg(format!("--volume={volume}"))
         .arg(format!("--mute={}", if muted { "yes" } else { "no" }))
         .arg(format!(

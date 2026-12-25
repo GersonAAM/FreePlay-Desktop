@@ -237,9 +237,6 @@ impl FreePlayGui {
                         Some((_, None)) => self.continue_with_radio(),
                         None => self.next_track(),
                     }
-                    if self.active_view == ViewKind::Queue {
-                        self.load_queue();
-                    }
                 } else {
                     let after = self.player.current_index().map(|i| i + 1).unwrap_or(0);
                     if let Some(idx) = self
@@ -253,9 +250,9 @@ impl FreePlayGui {
                     {
                         self.player.remove_from_queue(idx);
                     }
-                    if self.active_view == ViewKind::Queue {
-                        self.load_queue();
-                    }
+                }
+                if self.active_view == ViewKind::Queue {
+                    self.load_queue();
                 }
                 self.notify("No volveremos a priorizar canciones así", theme().info);
             }

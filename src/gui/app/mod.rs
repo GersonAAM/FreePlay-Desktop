@@ -967,6 +967,7 @@ impl eframe::App for FreePlayGui {
         }
         // Al final: las vistas deciden en este frame si hay algo que animar.
         self.sync_capture_engine(ctx);
+        self.release_when_hidden(ctx);
         self.schedule_repaint(ctx);
     }
 

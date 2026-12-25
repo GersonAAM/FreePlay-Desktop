@@ -11,6 +11,8 @@ pub(super) struct MemoryMonitor {
     pub(super) usage: MemoryUsage,
     sampled_at: Option<Instant>,
     pub(super) cleaning: bool,
+    /// Ya se solto memoria desde que se oculto la ventana.
+    released_hidden: bool,
 }
 
 impl MemoryMonitor {
@@ -35,6 +37,32 @@ impl FreePlayGui {
                 .set(MemoryUsage::measure(&self.player.engine_pids()));
         }
         ctx.request_repaint_after(SAMPLE_EVERY);
+    }
+
+    /// Al ocultar la ventana suelta, una sola vez, las portadas que no estaban
+    /// en pantalla. Va tras pintar: las visibles se conservan y no parpadean al
+    /// volver.
+    pub(super) fn release_when_hidden(&mut self, ctx: &egui::Context) {
+        let hidden = self.window_invisible(ctx);
+        if hidden && !self.memory.released_hidden {
+            self.covers.release_unused();
+            self.trim_memory();
+        }
+        self.memory.released_hidden = hidden;
+    }
+
+    /// Devuelve al sistema, en segundo plano, lo que quedo libre tras una tarea
+    /// pesada.
+    pub(super) fn trim_memory(&self) {
+        let db = self.db.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(RELEASE_DELAY).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                db.release_memory();
+                release_free_memory();
+            })
+            .await;
+        });
     }
 
     /// Suelta lo que se puede volver a generar (portadas fuera de pantalla,

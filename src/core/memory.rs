@@ -77,6 +77,22 @@ fn process_memory(_pid: u32) -> Option<u64> {
     None
 }
 
+/// Hace que los bloques grandes (imagenes, respuestas JSON) vuelvan al sistema
+/// al liberarse. Por defecto glibc sube ese umbral sobre la marcha y acaba
+/// reteniendolos. Se llama una vez, antes de crear otros hilos.
+pub fn limit_retained_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const THRESHOLD: libc::c_int = 1024 * 1024;
+        // SAFETY: mallopt solo cambia parametros del asignador; un valor que no
+        // acepte lo ignora.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, THRESHOLD);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, THRESHOLD);
+        }
+    }
+}
+
 /// Devuelve al sistema la memoria libre que retiene el asignador. Puede tardar
 /// unos milisegundos: conviene llamarla fuera del hilo de la interfaz.
 pub fn release_free_memory() {

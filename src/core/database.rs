@@ -1565,7 +1565,7 @@ mod tests {
         );
         db.set_playlist_offline(pl_b.id, true).unwrap();
         assert_eq!(
-            db.add_songs_to_playlist(pl_b.id, &[nueva.clone(), bad.clone(), nueva])
+            db.add_songs_to_playlist(pl_b.id, &[nueva.clone(), bad, nueva])
                 .unwrap(),
             1
         );
